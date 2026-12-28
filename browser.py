@@ -61,7 +61,7 @@ from downloads_dialog import DownloadsDialog
 from extensions import ExtensionManager
 from history_dialog import HistoryDialog, HistoryPageWidget
 from i18n import tr, translate_ui_text
-from power_tools import AutomationManager, SiteScheduler, StatsManager
+from power_tools import APP_VERSION, AutomationManager, SiteScheduler, StatsManager
 from security_data import DomainRulesManager, PasswordManager
 from settings_dialog import OnboardingDialog, OnboardingPageWidget, SettingsDialog, SettingsPageWidget
 from suggestions import HistoryManager, SuggestWorker, get_cached_suggestions
@@ -308,7 +308,7 @@ class BrowserWebPage(QWebEnginePage):
 class BrowserWindow(QMainWindow):
     """Aveor / Material 3 Expressive browser with rounded frameless chrome and Split View."""
 
-    RESIZE_MARGIN = 6
+    RESIZE_MARGIN = 12
 
     def __init__(self, start_url: str | None = None, incognito: bool = False, first_run: bool = False):
         super().__init__()
@@ -663,10 +663,11 @@ class BrowserWindow(QMainWindow):
                 QWebEngineProfile.PersistentPermissionsPolicy.StoreOnDisk
             )
             QTimer.singleShot(800, self.profile, lambda p=self.profile: enable_extensions(p))
-        # Без пометки QtWebEngine сайты видят обычный Chrome
-        self.profile.setHttpUserAgent(
-            re.sub(r"QtWebEngine/\S+ ", "", self.profile.httpUserAgent())
-        )
+        # Без пометки QtWebEngine + фирменная подпись Aveor в User-Agent
+        base_ua = re.sub(r"QtWebEngine/\S+ ", "", self.profile.httpUserAgent()).strip()
+        if "Aveor/" not in base_ua:
+            base_ua = f"{base_ua} Aveor/{APP_VERSION}"
+        self.profile.setHttpUserAgent(base_ua)
         self.profile.downloadRequested.connect(self._handle_download)
         self._apply_web_settings()
 
@@ -778,11 +779,14 @@ class BrowserWindow(QMainWindow):
         self.sidebar = QFrame(body_host)
         self.sidebar.setObjectName("ZenSidebar")
         side_layout = QVBoxLayout(self.sidebar)
+        self._side_layout = side_layout
         side_layout.setContentsMargins(14, 16, 14, 14)
         side_layout.setSpacing(10)
 
         brand_host = QWidget(self.sidebar)
+        self._brand_host = brand_host
         brand_lay = QHBoxLayout(brand_host)
+        self._brand_lay = brand_lay
         brand_lay.setContentsMargins(4, 0, 4, 0)
         brand_lay.setSpacing(10)
         self.side_brand_icon = QLabel(brand_host)
@@ -822,7 +826,8 @@ class BrowserWindow(QMainWindow):
 
         self.v_tab_list = DraggableTabListWidget(self.sidebar)
         self.v_tab_list.setObjectName("ZenTabList")
-        self.v_tab_list.setSpacing(4)
+        self.v_tab_list.setSpacing(0)
+        self.v_tab_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.v_tab_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.v_tab_list.customContextMenuRequested.connect(self._on_v_tab_context_menu)
         self.v_tab_list.currentRowChanged.connect(self._on_v_tab_selected)
@@ -850,6 +855,7 @@ class BrowserWindow(QMainWindow):
         self.btn_ws_switcher.setToolTip("Переключить рабочее пространство")
         self.btn_ws_switcher.clicked.connect(lambda: self._open_workspace_menu(from_sidebar=True))
         ws_btn_lay = QHBoxLayout(self.btn_ws_switcher)
+        self._ws_btn_lay = ws_btn_lay
         ws_btn_lay.setContentsMargins(10, 8, 12, 8)
         ws_btn_lay.setSpacing(10)
         self.lbl_ws_icon = QLabel(self.btn_ws_switcher)
@@ -925,6 +931,7 @@ class BrowserWindow(QMainWindow):
 
         self.lbl_kbd_hint = QLabel("Ctrl K", self.omnibox)
         self.lbl_kbd_hint.setObjectName("KbdBadge")
+        self.lbl_kbd_hint.setVisible(False)
 
         omni_lay.addWidget(self.btn_security)
         omni_lay.addWidget(self.url_bar, 1)
@@ -1715,6 +1722,32 @@ class BrowserWindow(QMainWindow):
             self.lbl_ws_header.setVisible(not compact)
             self.lbl_ws_name.setVisible(not compact)
             self.lbl_ws_chevrons.setVisible(not compact)
+            if compact:
+                self._brand_lay.setContentsMargins(0, 0, 0, 0)
+                self._brand_lay.setSpacing(0)
+                self._brand_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.side_brand_icon.setFixedSize(44, 44)
+                self.btn_new_tab_side.setFixedSize(44, 44)
+                self._ws_btn_lay.setContentsMargins(0, 0, 0, 0)
+                self._ws_btn_lay.setSpacing(0)
+                self._ws_btn_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.lbl_ws_icon.setStyleSheet("background: transparent; border: none;")
+                self.btn_ws_switcher.setFixedSize(44, 44)
+                self.ws_layout.setAlignment(self.btn_ws_switcher, Qt.AlignmentFlag.AlignHCenter)
+            else:
+                self._brand_lay.setContentsMargins(4, 0, 4, 0)
+                self._brand_lay.setSpacing(10)
+                self._brand_lay.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+                self.side_brand_icon.setFixedSize(36, 36)
+                self.btn_new_tab_side.setMinimumSize(0, 38)
+                self.btn_new_tab_side.setMaximumSize(16777215, 38)
+                self._ws_btn_lay.setContentsMargins(10, 8, 12, 8)
+                self._ws_btn_lay.setSpacing(10)
+                self._ws_btn_lay.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+                self.lbl_ws_icon.setStyleSheet("")
+                self.btn_ws_switcher.setMinimumSize(0, 44)
+                self.btn_ws_switcher.setMaximumSize(16777215, 44)
+                self.ws_layout.setAlignment(self.btn_ws_switcher, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
             self.btn_new_tab_side.setProperty("compact", "true" if compact else "false")
             self.btn_new_tab_side.style().unpolish(self.btn_new_tab_side)
             self.btn_new_tab_side.style().polish(self.btn_new_tab_side)
@@ -2995,7 +3028,7 @@ class BrowserWindow(QMainWindow):
         self.url_bar.setText(url_str)
         self.url_bar.setCursorPosition(0)
         if hasattr(self, "lbl_kbd_hint"):
-            self.lbl_kbd_hint.setVisible(not bool(url_str.strip()))
+            self.lbl_kbd_hint.setVisible(False)
         self._update_security_pill("" if url.isLocalFile() else url.scheme())
 
     def _on_v_tab_selected(self, row: int):
@@ -3018,16 +3051,9 @@ class BrowserWindow(QMainWindow):
         if url_str and not url_str.startswith("file://"):
             self._closed_tabs.append(url_str)
 
-        ws_tabs = [
-            i for i in range(self.stack.count())
-            if self._pane_workspace.get(self.stack.widget(i)) == self.current_workspace
-        ]
-        if len(ws_tabs) <= 1 and self.stack.count() <= 1:
-            if pane.is_internal():
-                self.add_new_tab(self._new_tab_url(), label="Новая вкладка", switch=False)
-            else:
-                self.current_view().setUrl(self._new_tab_url())
-                return
+        if self.stack.count() <= 1:
+            self.close()
+            return
 
         self._syncing_tabs = True
         try:
@@ -3242,7 +3268,7 @@ class BrowserWindow(QMainWindow):
     def _on_url_edited(self, text: str):
         q = text.strip()
         if hasattr(self, "lbl_kbd_hint"):
-            self.lbl_kbd_hint.setVisible(not bool(q))
+            self.lbl_kbd_hint.setVisible(False)
         if not q:
             self._update_local_suggestions("")
             return
@@ -3451,6 +3477,9 @@ class BrowserWindow(QMainWindow):
                 if (
                     child is None
                     or child is self.lbl_zen_title
+                    or child is self.h_tab_strip
+                    or child is self.h_tab_strip.scroll
+                    or child is self.h_tab_strip.scroll.viewport()
                     or child is self.h_tab_strip.container
                 ):
                     if self.windowHandle() is not None:

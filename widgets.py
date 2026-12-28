@@ -394,7 +394,7 @@ class HorizontalTabPill(QFrame):
     def _sync_visibility(self):
         show_audio = (self._audible or self._muted) and not self._pinned
         self.btn_audio.setVisible(show_audio)
-        self.btn_close.setVisible(not self._pinned and (self._active or self._hovered))
+        self.btn_close.setVisible(not self._pinned)
 
     def enterEvent(self, event):
         self._hovered = True
@@ -585,11 +585,13 @@ class ZenTabRow(QWidget):
         self.is_audible = False
         self._active = False
         self._compact = False
+        self._hovered = False
         self._has_custom_icon = False
         self._theme_mode = theme_mode
         self._accent = accent
 
         layout = QHBoxLayout(self)
+        self._layout = layout
         layout.setContentsMargins(12, 6, 8, 6)
         layout.setSpacing(10)
 
@@ -676,13 +678,42 @@ class ZenTabRow(QWidget):
 
     def set_compact(self, compact: bool):
         self._compact = compact
+        if compact:
+            self._layout.setContentsMargins(0, 6, 0, 6)
+            self._layout.setSpacing(0)
+            self._layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        else:
+            self._layout.setContentsMargins(12, 6, 8, 6)
+            self._layout.setSpacing(10)
+            self._layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
         self._sync_visibility()
 
     def _sync_visibility(self):
-        self.label.setVisible(not self._compact)
-        self.pin_icon.setVisible(self.is_pinned and not self._compact)
-        self.btn_mute.setVisible((self.is_muted or self.is_audible) and not self._compact)
-        self.btn_close.setVisible(not self._compact and not self.is_pinned)
+        if self._compact:
+            show_close = self._hovered and not self.is_pinned
+            self.icon_lbl.setVisible(not show_close)
+            self.btn_close.setVisible(show_close)
+            self.label.setVisible(False)
+            self.pin_icon.setVisible(False)
+            self.btn_mute.setVisible(False)
+        else:
+            self.icon_lbl.setVisible(True)
+            self.label.setVisible(True)
+            self.pin_icon.setVisible(self.is_pinned)
+            self.btn_mute.setVisible(self.is_muted or self.is_audible)
+            self.btn_close.setVisible(not self.is_pinned)
+
+    def enterEvent(self, event):
+        self._hovered = True
+        if self._compact:
+            self._sync_visibility()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        if self._compact:
+            self._sync_visibility()
+        super().leaveEvent(event)
 
 
 class CrashOverlayWidget(QFrame):

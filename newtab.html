@@ -679,18 +679,19 @@
         layer.style.backgroundSize = fit === "center" ? "auto" : fit;
         layer.style.backgroundPosition = "center";
         layer.style.backgroundRepeat = "no-repeat";
-        if (blur > 0) {
-          layer.style.filter = `blur(${blur}px)`;
-          layer.style.transform = "scale(1.04)";
-        }
-        if (scrim) {
-          scrim.style.background = `rgba(0, 0, 0, ${(dim / 100).toFixed(2)})`;
-        }
       } else if (col && /^#[0-9a-fA-F]{3,8}$/.test(col)) {
         document.body.classList.add("has-custom-bg");
         layer.style.backgroundColor = col;
       } else {
         document.body.classList.remove("has-custom-bg");
+      }
+
+      if (blur > 0) {
+        layer.style.filter = `blur(${blur}px)`;
+        layer.style.transform = "scale(1.04)";
+      }
+      if (scrim && (img || dim !== 28)) {
+        scrim.style.background = `rgba(0, 0, 0, ${(dim / 100).toFixed(2)})`;
       }
     }
 

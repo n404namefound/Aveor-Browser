@@ -233,6 +233,7 @@ def build_stylesheet(
     pad_v = 4 if is_compact else 6
     omni_h = 36 if is_compact else 40
     icon_btn_sz = 34 if is_compact else 36
+    btn_rad = 8 if shape_style == "sharp" else (12 if shape_style == "balanced" else 16)
 
     ARROW_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     arrow_path = ARROW_CACHE_DIR / f"_arrow_{mode}.svg"
@@ -433,9 +434,11 @@ QPushButton#TonalButton {{
     background-color: {p["primary_container"]};
     color: {p["on_primary_container"]};
     border: 1px solid transparent;
-    border-radius: 16px;
-    min-height: 30px;
-    padding: {max(pad_v - 1, 2)}px 14px;
+    border-radius: {btn_rad}px;
+    min-height: 34px;
+    max-height: 34px;
+    padding: 0px 14px;
+    font-size: {font_size}px;
     font-weight: 500;
 }}
 QPushButton#TonalButton:hover {{
@@ -445,9 +448,11 @@ QPushButton#FilledButton {{
     background-color: {p["primary"]};
     color: {p["on_primary"]};
     border: 1px solid transparent;
-    border-radius: 16px;
-    min-height: 30px;
-    padding: 4px 14px;
+    border-radius: {btn_rad}px;
+    min-height: 34px;
+    max-height: 34px;
+    padding: 0px 14px;
+    font-size: {font_size}px;
     font-weight: 500;
 }}
 QPushButton#FilledButton:hover {{
@@ -507,9 +512,11 @@ QPushButton#DangerButton {{
     background-color: {p["danger_container"]};
     color: {p["danger"]};
     border: 1px solid transparent;
-    border-radius: 16px;
-    min-height: 30px;
-    padding: {max(pad_v - 1, 2)}px 14px;
+    border-radius: {btn_rad}px;
+    min-height: 34px;
+    max-height: 34px;
+    padding: 0px 14px;
+    font-size: {font_size}px;
     font-weight: 500;
 }}
 QPushButton#DangerButton:hover {{
@@ -520,11 +527,12 @@ QPushButton#EssentialTile {{
     background-color: {p["surface_container"]};
     color: {p["on_surface"]};
     border: 1px solid {p["outline_variant"]};
-    border-radius: {s["tile"]}px;
-    padding: {pad_v}px 8px;
-    font-size: {max(11, font_size - 1)}px;
-    font-weight: 400;
-    text-align: left;
+    border-radius: {btn_rad}px;
+    min-height: 34px;
+    max-height: 34px;
+    padding: 0px 14px;
+    font-size: {font_size}px;
+    font-weight: 500;
 }}
 QPushButton#EssentialTile:hover {{
     background-color: {p["surface_container_high"]};
@@ -635,16 +643,17 @@ QLabel#KbdBadge {{
 
 /* Horizontal Custom Tab Pills */
 QFrame#HTabPill {{
-    background-color: transparent;
-    border: 1px solid transparent;
-    border-radius: 14px;
+    background-color: {p["surface"]};
+    border: 1px solid {p["outline_variant"]};
+    border-radius: {s["tile"]}px;
 }}
 QFrame#HTabPill:hover {{
     background-color: {p["surface_container"]};
+    border: 1px solid {p["outline"]};
 }}
 QFrame#HTabPill[active="true"] {{
     background-color: {p["surface_container_high"]};
-    border: 1px solid {p["outline_variant"]};
+    border: 1px solid {p["primary_container"]};
 }}
 QLabel#HTabTitle {{
     background-color: transparent;
@@ -666,9 +675,9 @@ QListWidget#ZenTabList {{
 QListWidget#ZenTabList::item {{
     background-color: transparent;
     color: {p["on_surface_variant"]};
-    border-radius: {s["tab"]}px;
+    border-radius: 12px;
     padding: 0px;
-    margin: 1px 0px;
+    margin: 2px 0px;
 }}
 QListWidget#ZenTabList::item:hover {{
     background-color: {p["surface_container_high"]};
@@ -709,6 +718,28 @@ QPushButton#TabCloseBtn:hover {{
     background-color: {p["surface_container_highest"]};
 }}
 
+/* Sliders */
+QSlider::groove:horizontal {{
+    height: 6px;
+    background: {p["surface_container_high"]};
+    border-radius: 3px;
+}}
+QSlider::sub-page:horizontal {{
+    background: {p["primary"]};
+    border-radius: 3px;
+}}
+QSlider::handle:horizontal {{
+    background: {p["primary"]};
+    border: 2px solid {p["surface"]};
+    width: 16px;
+    height: 16px;
+    margin: -5px 0px;
+    border-radius: 9px;
+}}
+QSlider::handle:horizontal:hover {{
+    background: {_mix(accent, "#ffffff", 0.16)};
+}}
+
 /* Inputs & Controls */
 QLineEdit, QComboBox, QSpinBox, QPlainTextEdit, QTextEdit {{
     background-color: {p["surface"]};
@@ -740,6 +771,15 @@ QComboBox QAbstractItemView {{
     selection-background-color: {p["primary_container"]};
     selection-color: {p["on_primary_container"]};
     outline: none;
+}}
+QComboBox QAbstractItemView::item {{
+    padding: 6px 10px;
+    border-radius: 6px;
+}}
+QComboBox QAbstractItemView::item:hover,
+QComboBox QAbstractItemView::item:selected {{
+    background-color: {p["primary_container"]};
+    color: {p["on_primary_container"]};
 }}
 QSpinBox::up-button, QSpinBox::down-button {{
     background-color: transparent;

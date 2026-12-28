@@ -75,5 +75,6 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    version=str(root / "version_info.txt"),
     icon=str(root / "icons" / "aveor.ico"),
 )

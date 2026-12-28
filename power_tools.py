@@ -5,8 +5,11 @@ from datetime import datetime
 import json
 from pathlib import Path
 import platform
+import re
 import socket
 import sys
+import urllib.error
+import urllib.request
 import uuid
 
 from PySide6 import __version__ as PYSIDE_VERSION
@@ -343,3 +346,81 @@ def run_diagnostics(check_network: bool = True, lang: str = "ru") -> dict[str, s
         "network_dns": dns_status,
         "startup_log": last_log,
     }
+
+
+def _parse_version(ver: str) -> tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\d+", ver or "")]
+    return tuple(nums) if nums else (0,)
+
+
+def check_github_updates(
+    repo: str = "n404namefound/Aveor-Browser",
+    timeout: int = 8,
+) -> dict[str, object]:
+    """Query GitHub Releases API for the latest release of Aveor Browser."""
+    api_url = f"https://api.github.com/repos/{repo}/releases/latest"
+    req = urllib.request.Request(
+        api_url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": f"AveorBrowser/{APP_VERSION}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return {
+                "ok": True,
+                "has_update": False,
+                "no_releases": True,
+                "current_version": APP_VERSION,
+                "latest_version": APP_VERSION,
+                "notes": "",
+                "download_url": "",
+                "html_url": f"https://github.com/{repo}/releases",
+            }
+        return {"ok": False, "error": f"HTTP {exc.code}"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+    tag = str(data.get("tag_name") or data.get("name") or "").strip()
+    latest = tag.lstrip("vV") or APP_VERSION
+    has_update = _parse_version(latest) > _parse_version(APP_VERSION)
+    download_url = ""
+    for asset in data.get("assets") or []:
+        name = str(asset.get("name") or "").lower()
+        url = str(asset.get("browser_download_url") or "")
+        if url.startswith("https://") and (name.endswith(".exe") or name.endswith(".zip")):
+            download_url = url
+            if name.endswith(".exe"):
+                break
+    return {
+        "ok": True,
+        "has_update": has_update,
+        "no_releases": False,
+        "current_version": APP_VERSION,
+        "latest_version": latest,
+        "notes": str(data.get("body") or "").strip(),
+        "download_url": download_url,
+        "html_url": str(data.get("html_url") or f"https://github.com/{repo}/releases"),
+    }
+
+
+def download_update_asset(url: str, dest_dir: Path | None = None, timeout: int = 60) -> Path:
+    """Download a release asset over HTTPS into DATA_DIR/updates."""
+    if not url.startswith("https://"):
+        raise ValueError("Only HTTPS download URLs are allowed")
+    target_dir = dest_dir or (app_config.DATA_DIR / "updates")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    filename = Path(url.split("?")[0]).name or "Aveor-Update.exe"
+    dest = target_dir / filename
+    req = urllib.request.Request(url, headers={"User-Agent": f"AveorBrowser/{APP_VERSION}"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, "wb") as out:
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            out.write(chunk)
+    return dest

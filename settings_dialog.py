@@ -1,13 +1,15 @@
 import json
 import os
 import shutil
+import threading
 from dataclasses import fields as dc_fields
 from pathlib import Path
 
-from PySide6.QtCore import QBuffer, QIODevice, QSize, Qt, QUrl, Signal
+from PySide6.QtCore import QBuffer, QEvent, QIODevice, QObject, QSize, Qt, QUrl, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWebEngineCore import QWebEnginePermission
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QCheckBox,
     QColorDialog,
@@ -51,6 +53,8 @@ from power_tools import (
     AutomationManager,
     SiteScheduler,
     StatsManager,
+    check_github_updates,
+    download_update_asset,
     format_changelog,
     run_diagnostics,
 )
@@ -535,6 +539,16 @@ class UIBuilderPreview(QFrame):
                 self.tb_lay.addWidget(lbl)
 
 
+class _NoWheelFilter(QObject):
+    """Prevent accidental value changes on wheel scroll inside settings pages."""
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.Wheel:
+            event.ignore()
+            return True
+        return super().eventFilter(obj, event)
+
+
 class SettingsPageWidget(QWidget):
     """In-browser organized Settings Studio embedded directly inside a browser tab."""
 
@@ -543,11 +557,15 @@ class SettingsPageWidget(QWidget):
     proxy_changed = Signal()
     close_requested = Signal()
     macro_run_requested = Signal(dict)
+    _update_check_done = Signal(dict)
+    _update_download_done = Signal(str, str)
 
     SECTION_KEYS = (
+        "general",
         "appearance",
         "newtab",
         "tabs",
+        "ui_builder",
         "search",
         "performance",
         "extensions",
@@ -556,7 +574,7 @@ class SettingsPageWidget(QWidget):
         "domain_rules",
         "sync_backup",
         "power_tools",
-        "ui_builder",
+        "updates",
         "system",
     )
 
@@ -580,9 +598,14 @@ class SettingsPageWidget(QWidget):
         self._custom_bg_image = config.newtab_bg_image
         self._build_ui()
         self._last_preview_key: tuple | None = self._visual_state_key()
-        self.ext_manager.profile.clearHttpCacheCompleted.connect(self._on_http_cache_cleared)
+        self._update_check_done.connect(self._on_update_check_done)
+        self._update_download_done.connect(self._on_update_download_done)
+        if self.ext_manager is not None:
+            self.ext_manager.profile.clearHttpCacheCompleted.connect(self._on_http_cache_cleared)
 
     def cleanup(self):
+        if self.ext_manager is None:
+            return
         try:
             self.ext_manager.profile.clearHttpCacheCompleted.disconnect(self._on_http_cache_cleared)
         except (RuntimeError, TypeError):
@@ -610,8 +633,24 @@ class SettingsPageWidget(QWidget):
         return card, layout
 
     def _wrap_scroll(self, widget: QWidget) -> QScrollArea:
+        if not hasattr(self, "_no_wheel_filter"):
+            self._no_wheel_filter = _NoWheelFilter(self)
+        for cb in widget.findChildren(QComboBox):
+            cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            cb.setMinimumWidth(90)
+            cb.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            cb.installEventFilter(self._no_wheel_filter)
+        for sp in widget.findChildren(QSpinBox):
+            sp.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            sp.installEventFilter(self._no_wheel_filter)
+        for sl in widget.findChildren(QSlider):
+            sl.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            sl.installEventFilter(self._no_wheel_filter)
+        for le in widget.findChildren(QLineEdit):
+            le.setMinimumWidth(60)
         sa = QScrollArea(self)
         sa.setWidgetResizable(True)
+        sa.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         sa.setFrameShape(QFrame.Shape.NoFrame)
         sa.setWidget(widget)
         return sa
@@ -628,9 +667,11 @@ class SettingsPageWidget(QWidget):
         self.nav.setObjectName("SettingsNav")
         self.nav.setFixedWidth(205)
         for label in (
+            "Главное",
             "Внешний вид",
             "Новая вкладка",
             "Вкладки и пространства",
+            "Конструктор интерфейса",
             "Поиск",
             "Производительность и сеть",
             "Расширения",
@@ -638,16 +679,18 @@ class SettingsPageWidget(QWidget):
             "Пароли",
             "Правила доменов",
             "Бэкап и синхронизация",
-            "Автоматизация и диагностика",
-            "Конструктор интерфейса",
+            "Автоматизация и статистика",
+            "Обновления и диагностика",
             "Система и клавиши",
         ):
             self.nav.addItem(label)
 
         self.pages = QStackedWidget(self)
+        self.pages.addWidget(self._wrap_scroll(self._build_general_tab()))
         self.pages.addWidget(self._wrap_scroll(self._build_appearance_tab()))
         self.pages.addWidget(self._wrap_scroll(self._build_newtab_tab()))
         self.pages.addWidget(self._wrap_scroll(self._build_layout_tab()))
+        self.pages.addWidget(self._wrap_scroll(self._build_ui_builder_tab()))
         self.pages.addWidget(self._wrap_scroll(self._build_search_tab()))
         self.pages.addWidget(self._wrap_scroll(self._build_performance_tab()))
         self.pages.addWidget(self._wrap_scroll(self._build_extensions_tab()))
@@ -656,7 +699,7 @@ class SettingsPageWidget(QWidget):
         self.pages.addWidget(self._wrap_scroll(self._build_domain_rules_tab()))
         self.pages.addWidget(self._wrap_scroll(self._build_sync_backup_tab()))
         self.pages.addWidget(self._wrap_scroll(self._build_power_tools_tab()))
-        self.pages.addWidget(self._wrap_scroll(self._build_ui_builder_tab()))
+        self.pages.addWidget(self._wrap_scroll(self._build_updates_tab()))
         self.pages.addWidget(self._wrap_scroll(self._build_system_tab()))
 
         self.nav.currentRowChanged.connect(self._on_nav_changed)
@@ -700,6 +743,53 @@ class SettingsPageWidget(QWidget):
         footer.addWidget(self.btn_save)
         root.addLayout(footer)
         self.retranslate_ui(getattr(self.config, "language", "ru"))
+
+    def _build_general_tab(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("SettingsPage")
+        lay = QVBoxLayout(page)
+        lay.setSpacing(12)
+
+        lang_card, l_lay = self._make_card(page, "Язык и основные настройки")
+        r_lang = QHBoxLayout()
+        r_lang.addWidget(QLabel("Язык интерфейса:", lang_card))
+        self.combo_language = QComboBox(lang_card)
+        self.combo_language.addItem("Русский (RU)", "ru")
+        self.combo_language.addItem("English (EN)", "en")
+        lang_idx = self.combo_language.findData(getattr(self.config, "language", "ru"))
+        if lang_idx >= 0:
+            self.combo_language.setCurrentIndex(lang_idx)
+        self.combo_language.currentIndexChanged.connect(self._on_ui_builder_changed)
+        r_lang.addWidget(self.combo_language, 1)
+        l_lay.addLayout(r_lang)
+
+        r_search = QHBoxLayout()
+        r_search.addWidget(QLabel("Поисковик по умолчанию:", lang_card))
+        self.combo_search = QComboBox(lang_card)
+        for name in SEARCH_ENGINES:
+            self.combo_search.addItem(name)
+        s_idx = self.combo_search.findText(self.config.search_engine)
+        if s_idx >= 0:
+            self.combo_search.setCurrentIndex(s_idx)
+        r_search.addWidget(self.combo_search, 1)
+        l_lay.addLayout(r_search)
+        lay.addWidget(lang_card)
+
+        start_card, s_lay = self._make_card(page, "Запуск и домашняя страница")
+        self.chk_restore = QCheckBox("Восстанавливать открытые вкладки после перезапуска (фоновые — лениво)", start_card)
+        self.chk_restore.setChecked(self.config.restore_session)
+        s_lay.addWidget(self.chk_restore)
+
+        r_home = QHBoxLayout()
+        r_home.addWidget(QLabel("Кнопка «Домой»:", start_card))
+        self.edit_home = QLineEdit(self.config.home_url, start_card)
+        self.edit_home.setPlaceholderText("Пусто — открывать новую вкладку")
+        r_home.addWidget(self.edit_home, 1)
+        s_lay.addLayout(r_home)
+        lay.addWidget(start_card)
+
+        lay.addStretch(1)
+        return page
 
     def _build_appearance_tab(self) -> QWidget:
         page = QWidget()
@@ -817,26 +907,82 @@ class SettingsPageWidget(QWidget):
         self.combo_wallpaper.setCurrentIndex(
             max(0, self.combo_wallpaper.findData(self.config.newtab_wallpaper))
         )
+        self.combo_wallpaper.currentIndexChanged.connect(lambda: (self._sync_ui_builder_preview(), self._live_preview()))
         r_wp.addWidget(self.combo_wallpaper, 1)
         c_lay.addLayout(r_wp)
 
-        r_bg_custom = QHBoxLayout()
-        self.lbl_bg_status = QLabel(self._describe_custom_bg(), card)
-        self.lbl_bg_status.setObjectName("MutedText")
-        btn_bg_col = QPushButton("Свой цвет…")
-        btn_bg_col.setObjectName("TonalButton")
-        btn_bg_col.clicked.connect(self._pick_newtab_bg_color)
-        btn_bg_img = QPushButton("Картинка с диска…")
+        wp_btns = QHBoxLayout()
+        wp_btns.setSpacing(6)
+        btn_bg_img = QPushButton("Загрузить с диска…", card)
         btn_bg_img.setObjectName("TonalButton")
         btn_bg_img.clicked.connect(self._pick_newtab_bg_image)
-        btn_bg_reset = QPushButton("Сбросить фон")
+        btn_bg_clip = QPushButton("Из буфера обмена", card)
+        btn_bg_clip.setObjectName("TonalButton")
+        btn_bg_clip.clicked.connect(self._paste_wallpaper_from_clipboard)
+        btn_bg_col = QPushButton("Свой цвет…", card)
+        btn_bg_col.setObjectName("EssentialTile")
+        btn_bg_col.clicked.connect(self._pick_newtab_bg_color)
+        btn_bg_reset = QPushButton("Сбросить фон", card)
         btn_bg_reset.setObjectName("EssentialTile")
         btn_bg_reset.clicked.connect(self._reset_newtab_bg)
-        r_bg_custom.addWidget(self.lbl_bg_status, 1)
-        r_bg_custom.addWidget(btn_bg_col)
-        r_bg_custom.addWidget(btn_bg_img)
-        r_bg_custom.addWidget(btn_bg_reset)
-        c_lay.addLayout(r_bg_custom)
+        wp_btns.addWidget(btn_bg_img)
+        wp_btns.addWidget(btn_bg_clip)
+        wp_btns.addWidget(btn_bg_col)
+        wp_btns.addWidget(btn_bg_reset)
+        c_lay.addLayout(wp_btns)
+
+        wp_url_row = QHBoxLayout()
+        self.edit_wp_url = QLineEdit(card)
+        self.edit_wp_url.setPlaceholderText("Вставьте прямую ссылку на картинку (https://...)")
+        if self._custom_bg_image.startswith("http"):
+            self.edit_wp_url.setText(self._custom_bg_image)
+        btn_wp_url = QPushButton("Применить URL", card)
+        btn_wp_url.setObjectName("EssentialTile")
+        btn_wp_url.clicked.connect(self._apply_wallpaper_url)
+        wp_url_row.addWidget(self.edit_wp_url, 1)
+        wp_url_row.addWidget(btn_wp_url)
+        c_lay.addLayout(wp_url_row)
+
+        wp_fx = QGridLayout()
+        wp_fx.setSpacing(8)
+        self.slider_bg_dim = QSlider(Qt.Orientation.Horizontal, card)
+        self.slider_bg_dim.setRange(0, 80)
+        self.slider_bg_dim.setValue(int(getattr(self.config, "newtab_bg_dim", 28)))
+        self.lbl_bg_dim_val = QLabel(f"{self.slider_bg_dim.value()}%", card)
+        self.lbl_bg_dim_val.setMinimumWidth(42)
+        self.lbl_bg_dim_val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.slider_bg_dim.valueChanged.connect(self._on_bg_fx_changed)
+
+        self.slider_bg_blur = QSlider(Qt.Orientation.Horizontal, card)
+        self.slider_bg_blur.setRange(0, 24)
+        self.slider_bg_blur.setValue(int(getattr(self.config, "newtab_bg_blur", 0)))
+        self.lbl_bg_blur_val = QLabel(f"{self.slider_bg_blur.value()} px", card)
+        self.lbl_bg_blur_val.setMinimumWidth(42)
+        self.lbl_bg_blur_val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.slider_bg_blur.valueChanged.connect(self._on_bg_fx_changed)
+
+        self.combo_bg_fit = QComboBox(card)
+        self.combo_bg_fit.addItem("Заполнить экран (cover)", "cover")
+        self.combo_bg_fit.addItem("Вместить целиком (contain)", "contain")
+        self.combo_bg_fit.addItem("По центру (оригинал)", "center")
+        fit_idx = self.combo_bg_fit.findData(getattr(self.config, "newtab_bg_fit", "cover"))
+        if fit_idx >= 0:
+            self.combo_bg_fit.setCurrentIndex(fit_idx)
+        self.combo_bg_fit.currentIndexChanged.connect(self._on_bg_fx_changed)
+
+        wp_fx.addWidget(QLabel("Затемнение обоев:", card), 0, 0)
+        wp_fx.addWidget(self.slider_bg_dim, 0, 1)
+        wp_fx.addWidget(self.lbl_bg_dim_val, 0, 2)
+        wp_fx.addWidget(QLabel("Размытие (Blur):", card), 1, 0)
+        wp_fx.addWidget(self.slider_bg_blur, 1, 1)
+        wp_fx.addWidget(self.lbl_bg_blur_val, 1, 2)
+        wp_fx.addWidget(QLabel("Масштаб картинки:", card), 2, 0)
+        wp_fx.addWidget(self.combo_bg_fit, 2, 1, 1, 2)
+        c_lay.addLayout(wp_fx)
+
+        self.lbl_bg_status = QLabel(self._describe_custom_bg(), card)
+        self.lbl_bg_status.setObjectName("MutedText")
+        c_lay.addWidget(self.lbl_bg_status)
 
         self.chk_show_clock = QCheckBox("Показывать часы и дату по центру")
         self.chk_show_clock.setChecked(self.config.newtab_show_clock)
@@ -845,13 +991,6 @@ class SettingsPageWidget(QWidget):
         self.chk_show_links = QCheckBox("Показывать панель «Быстрые ссылки»")
         self.chk_show_links.setChecked(self.config.newtab_show_bookmarks)
         c_lay.addWidget(self.chk_show_links)
-
-        r_home = QHBoxLayout()
-        r_home.addWidget(QLabel("Кнопка «Домой»:"))
-        self.edit_home = QLineEdit(self.config.home_url)
-        self.edit_home.setPlaceholderText("Пусто — открывать новую вкладку")
-        r_home.addWidget(self.edit_home, 1)
-        c_lay.addLayout(r_home)
         lay.addWidget(card)
 
         bm_card, b_lay = self._make_card(page, "Быстрые ссылки и закладки")
@@ -1002,10 +1141,6 @@ class SettingsPageWidget(QWidget):
         self.chk_bookmarks_bar = QCheckBox("Показывать панель закладок под адресной строкой (Ctrl+Shift+B)")
         self.chk_bookmarks_bar.setChecked(self.config.show_bookmarks_bar)
         c_lay.addWidget(self.chk_bookmarks_bar)
-
-        self.chk_restore = QCheckBox("Восстанавливать открытые вкладки после перезапуска (фоновые — лениво)")
-        self.chk_restore.setChecked(self.config.restore_session)
-        c_lay.addWidget(self.chk_restore)
         lay.addWidget(card)
 
         ws_card, ws_lay = self._make_card(page, "Рабочие пространства (Workspaces)")
@@ -1055,15 +1190,6 @@ class SettingsPageWidget(QWidget):
         desc.setWordWrap(True)
         c_lay.addWidget(desc)
 
-        r2 = QHBoxLayout()
-        r2.addWidget(QLabel("Поисковик по умолчанию:"))
-        self.combo_search = QComboBox()
-        for name in SEARCH_ENGINES:
-            self.combo_search.addItem(name)
-        self.combo_search.setCurrentText(self.config.search_engine)
-        r2.addWidget(self.combo_search, 1)
-        c_lay.addLayout(r2)
-
         r_zb = QHBoxLayout()
         r_zb.addWidget(QLabel("Источник выдачи Zenit:"))
         self.combo_zenit_backend = QComboBox()
@@ -1109,7 +1235,8 @@ class SettingsPageWidget(QWidget):
         r_sleep.addWidget(self.combo_sleep, 1)
         p_lay.addLayout(r_sleep)
 
-        self.chk_hw_accel = QCheckBox("Аппаратное ускорение GPU (снимите галочку для снижения нагрузки на видеокарту; нужен перезапуск)")
+        self.chk_hw_accel = QCheckBox("Аппаратное ускорение GPU (нужен перезапуск)")
+        self.chk_hw_accel.setToolTip("Снимите галочку для снижения нагрузки на видеокарту; нужен перезапуск")
         self.chk_hw_accel.setChecked(self.config.hardware_acceleration)
         p_lay.addWidget(self.chk_hw_accel)
 
@@ -1182,7 +1309,8 @@ class SettingsPageWidget(QWidget):
         c_lay.addLayout(row_btns)
 
         lay.addWidget(card)
-        lay.addWidget(ChromeExtensionsCard(self.ext_manager.profile, page))
+        if self.ext_manager is not None:
+            lay.addWidget(ChromeExtensionsCard(self.ext_manager.profile, page))
         lay.addStretch(1)
         return page
 
@@ -1337,8 +1465,8 @@ class SettingsPageWidget(QWidget):
         self.pw_list.setMinimumHeight(180)
         c_lay.addWidget(self.pw_list)
 
-        add_row = QHBoxLayout()
-        add_row.setSpacing(6)
+        add_grid = QGridLayout()
+        add_grid.setSpacing(8)
         self.edit_pw_domain = QLineEdit(card)
         self.edit_pw_domain.setPlaceholderText("Домен (например, github.com)")
         self.edit_pw_user = QLineEdit(card)
@@ -1349,11 +1477,11 @@ class SettingsPageWidget(QWidget):
         btn_pw_add = QPushButton("Добавить", card)
         btn_pw_add.setObjectName("TonalButton")
         btn_pw_add.clicked.connect(self._add_password_entry)
-        add_row.addWidget(self.edit_pw_domain, 1)
-        add_row.addWidget(self.edit_pw_user, 1)
-        add_row.addWidget(self.edit_pw_pass, 1)
-        add_row.addWidget(btn_pw_add)
-        c_lay.addLayout(add_row)
+        add_grid.addWidget(self.edit_pw_domain, 0, 0)
+        add_grid.addWidget(self.edit_pw_user, 0, 1)
+        add_grid.addWidget(self.edit_pw_pass, 1, 0)
+        add_grid.addWidget(btn_pw_add, 1, 1)
+        c_lay.addLayout(add_grid)
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
@@ -1609,7 +1737,50 @@ class SettingsPageWidget(QWidget):
         st_lay.addLayout(st_btns)
         self._refresh_stats_label()
         stat_diag_row.addWidget(stat_card, 1)
+        lay.addLayout(stat_diag_row)
 
+        lay.addStretch(1)
+        return page
+
+    def _build_updates_tab(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("SettingsPage")
+        lay = QVBoxLayout(page)
+        lay.setSpacing(12)
+
+        # 1) Updates & Changelog
+        self.upd_card, u_lay = self._make_card(page, f"Обновления и Changelog (Aveor v{APP_VERSION})")
+        self.lbl_upd_title = self.upd_card.findChild(QLabel, "AccentTitle")
+        self.lbl_update_status = QLabel(f"Установлена актуальная сборка v{APP_VERSION}.", self.upd_card)
+        self.lbl_update_status.setObjectName("MutedText")
+        u_lay.addWidget(self.lbl_update_status)
+
+        upd_btns = QHBoxLayout()
+        upd_btns.setSpacing(8)
+        self.btn_check_upd = QPushButton("Проверить обновления", self.upd_card)
+        self.btn_check_upd.setObjectName("TonalButton")
+        self.btn_check_upd.clicked.connect(self._start_update_check)
+        self.btn_download_upd = QPushButton("Скачать обновление", self.upd_card)
+        self.btn_download_upd.setObjectName("FilledButton")
+        self.btn_download_upd.setVisible(False)
+        self.btn_download_upd.clicked.connect(self._start_update_download)
+        self._pending_update_url = ""
+        btn_releases = QPushButton("GitHub Releases", self.upd_card)
+        btn_releases.setObjectName("EssentialTile")
+        btn_releases.clicked.connect(lambda: os.startfile("https://github.com/n404namefound/Aveor-Browser/releases"))
+        upd_btns.addWidget(self.btn_check_upd)
+        upd_btns.addWidget(self.btn_download_upd)
+        upd_btns.addWidget(btn_releases)
+        upd_btns.addStretch(1)
+        u_lay.addLayout(upd_btns)
+
+        self.lbl_changelog = QLabel(format_changelog(getattr(self.config, "language", "ru")), self.upd_card)
+        self.lbl_changelog.setWordWrap(True)
+        self.lbl_changelog.setObjectName("MutedText")
+        u_lay.addWidget(self.lbl_changelog)
+        lay.addWidget(self.upd_card)
+
+        # 2) Diagnostics
         diag_card, dg_lay = self._make_card(page, "Диагностика")
         self.lbl_diag = QLabel("", diag_card)
         self.lbl_diag.setWordWrap(True)
@@ -1627,35 +1798,70 @@ class SettingsPageWidget(QWidget):
         dg_btns.addStretch(1)
         dg_lay.addLayout(dg_btns)
         self._refresh_diagnostics_label(check_net=False)
-        stat_diag_row.addWidget(diag_card, 1)
-        lay.addLayout(stat_diag_row)
-
-        # 4) Updates & Changelog
-        self.upd_card, u_lay = self._make_card(page, f"Обновления и Changelog (Aveor v{APP_VERSION})")
-        self.lbl_upd_title = self.upd_card.findChild(QLabel, "AccentTitle")
-        self.lbl_update_status = QLabel(f"Установлена актуальная сборка v{APP_VERSION}.", self.upd_card)
-        self.lbl_update_status.setObjectName("MutedText")
-        u_lay.addWidget(self.lbl_update_status)
-
-        btn_check_upd = QPushButton("Проверить обновления", self.upd_card)
-        btn_check_upd.setObjectName("TonalButton")
-        btn_check_upd.clicked.connect(
-            lambda: self.lbl_update_status.setText(
-                f"Aveor v{APP_VERSION} — up to date."
-                if (self.combo_language.currentData() if hasattr(self, "combo_language") else "ru") == "en"
-                else f"Aveor v{APP_VERSION} — новейшая версия (актуально)."
-            )
-        )
-        u_lay.addWidget(btn_check_upd, 0, Qt.AlignmentFlag.AlignLeft)
-
-        self.lbl_changelog = QLabel(format_changelog(getattr(self.config, "language", "ru")), self.upd_card)
-        self.lbl_changelog.setWordWrap(True)
-        self.lbl_changelog.setObjectName("MutedText")
-        u_lay.addWidget(self.lbl_changelog)
-        lay.addWidget(self.upd_card)
+        lay.addWidget(diag_card)
 
         lay.addStretch(1)
         return page
+
+    def _start_update_check(self):
+        is_en = (self.combo_language.currentData() if hasattr(self, "combo_language") else "ru") == "en"
+        self.btn_check_upd.setEnabled(False)
+        self.btn_download_upd.setVisible(False)
+        self.lbl_update_status.setText("Checking GitHub Releases…" if is_en else "Проверка обновлений на GitHub…")
+        threading.Thread(
+            target=lambda: self._update_check_done.emit(check_github_updates()),
+            daemon=True,
+        ).start()
+
+    def _on_update_check_done(self, info: dict):
+        self.btn_check_upd.setEnabled(True)
+        is_en = (self.combo_language.currentData() if hasattr(self, "combo_language") else "ru") == "en"
+        if not info.get("ok"):
+            err = info.get("error", "unknown")
+            self.lbl_update_status.setText(f"Update check failed: {err}" if is_en else f"Ошибка проверки: {err}")
+            return
+        if info.get("has_update"):
+            ver = info.get("latest_version", "")
+            dl = str(info.get("download_url") or "")
+            self._pending_update_url = dl
+            self.lbl_update_status.setText(
+                f"New version available: v{ver}!" if is_en else f"Доступна новая версия: v{ver}!"
+            )
+            if dl:
+                self.btn_download_upd.setText(f"Download v{ver}" if is_en else f"Скачать v{ver}")
+                self.btn_download_upd.setVisible(True)
+        else:
+            self.lbl_update_status.setText(
+                f"Aveor v{APP_VERSION} — up to date." if is_en else f"Aveor v{APP_VERSION} — новейшая версия (актуально)."
+            )
+
+    def _start_update_download(self):
+        url = getattr(self, "_pending_update_url", "")
+        if not url:
+            return
+        is_en = (self.combo_language.currentData() if hasattr(self, "combo_language") else "ru") == "en"
+        self.btn_download_upd.setEnabled(False)
+        self.lbl_update_status.setText("Downloading update…" if is_en else "Загрузка обновления…")
+
+        def _worker():
+            try:
+                path = download_update_asset(url)
+                self._update_download_done.emit(str(path), "")
+            except Exception as exc:
+                self._update_download_done.emit("", str(exc))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_update_download_done(self, path_str: str, err: str):
+        self.btn_download_upd.setEnabled(True)
+        is_en = (self.combo_language.currentData() if hasattr(self, "combo_language") else "ru") == "en"
+        if err:
+            self.lbl_update_status.setText(f"Download failed: {err}" if is_en else f"Ошибка загрузки: {err}")
+            return
+        self.lbl_update_status.setText(
+            f"Downloaded: {Path(path_str).name}" if is_en else f"Загружено: {Path(path_str).name}"
+        )
+        os.startfile(path_str)
 
     def _build_ui_builder_tab(self) -> QWidget:
         page = QWidget()
@@ -1684,17 +1890,9 @@ class SettingsPageWidget(QWidget):
         pr_lay.addLayout(pr_row)
         lay.addWidget(presets_card)
 
-        lang_card, l_lay = self._make_card(page, "Язык, макет и форма")
+        lang_card, l_lay = self._make_card(page, "Расположение боковой панели")
         grid = QGridLayout()
         grid.setSpacing(10)
-        self.combo_language = QComboBox(lang_card)
-        self.combo_language.addItem("Русский (RU)", "ru")
-        self.combo_language.addItem("English (EN)", "en")
-        lang_idx = self.combo_language.findData(getattr(self.config, "language", "ru"))
-        if lang_idx >= 0:
-            self.combo_language.setCurrentIndex(lang_idx)
-        self.combo_language.currentIndexChanged.connect(self._on_ui_builder_changed)
-
         self.combo_sidebar_pos = QComboBox(lang_card)
         self.combo_sidebar_pos.addItem("Боковая панель слева", "left")
         self.combo_sidebar_pos.addItem("Боковая панель справа", "right")
@@ -1703,116 +1901,10 @@ class SettingsPageWidget(QWidget):
             self.combo_sidebar_pos.setCurrentIndex(sp_idx)
         self.combo_sidebar_pos.currentIndexChanged.connect(self._on_ui_builder_changed)
 
-        self.combo_builder_layout = QComboBox(lang_card)
-        self.combo_builder_layout.addItem("Вертикально (боковая панель)", "vertical")
-        self.combo_builder_layout.addItem("Горизонтально (вкладки сверху)", "horizontal")
-        bl_idx = self.combo_builder_layout.findData(getattr(self.config, "tab_layout", "vertical"))
-        if bl_idx >= 0:
-            self.combo_builder_layout.setCurrentIndex(bl_idx)
-        self.combo_builder_layout.currentIndexChanged.connect(self._on_builder_layout_changed)
-
-        self.combo_builder_shape = QComboBox(lang_card)
-        self.combo_builder_shape.addItem("Мягкие капсулы (Pill)", "expressive")
-        self.combo_builder_shape.addItem("Скруглённые", "balanced")
-        self.combo_builder_shape.addItem("Строгие углы", "sharp")
-        bs_idx = self.combo_builder_shape.findData(getattr(self.config, "shape_style", "expressive"))
-        if bs_idx >= 0:
-            self.combo_builder_shape.setCurrentIndex(bs_idx)
-        self.combo_builder_shape.currentIndexChanged.connect(self._on_builder_shape_changed)
-
-        grid.addWidget(QLabel("Язык интерфейса:", lang_card), 0, 0)
-        grid.addWidget(self.combo_language, 0, 1)
-        grid.addWidget(QLabel("Расположение вкладок:", lang_card), 1, 0)
-        grid.addWidget(self.combo_builder_layout, 1, 1)
-        grid.addWidget(QLabel("Сторона панели вкладок:", lang_card), 2, 0)
-        grid.addWidget(self.combo_sidebar_pos, 2, 1)
-        grid.addWidget(QLabel("Стиль скругления:", lang_card), 3, 0)
-        grid.addWidget(self.combo_builder_shape, 3, 1)
+        grid.addWidget(QLabel("Сторона панели вкладок:", lang_card), 0, 0)
+        grid.addWidget(self.combo_sidebar_pos, 0, 1)
         l_lay.addLayout(grid)
         lay.addWidget(lang_card)
-
-        wp_card, w_lay = self._make_card(page, "Обои и фон новой вкладки")
-        wp_top = QHBoxLayout()
-        wp_top.addWidget(QLabel("Атмосфера:", wp_card))
-        self.combo_builder_wp = QComboBox(wp_card)
-        for key, label in NEWTAB_WALLPAPERS.items():
-            self.combo_builder_wp.addItem(label, key)
-        bwp_idx = self.combo_builder_wp.findData(self.config.newtab_wallpaper)
-        if bwp_idx >= 0:
-            self.combo_builder_wp.setCurrentIndex(bwp_idx)
-        self.combo_builder_wp.currentIndexChanged.connect(self._on_builder_wp_changed)
-        wp_top.addWidget(self.combo_builder_wp, 1)
-        w_lay.addLayout(wp_top)
-
-        wp_btns = QHBoxLayout()
-        wp_btns.setSpacing(6)
-        btn_wp_file = QPushButton("Загрузить с диска…", wp_card)
-        btn_wp_file.setObjectName("TonalButton")
-        btn_wp_file.clicked.connect(self._pick_newtab_bg_image)
-        btn_wp_clip = QPushButton("Из буфера обмена", wp_card)
-        btn_wp_clip.setObjectName("TonalButton")
-        btn_wp_clip.clicked.connect(self._paste_wallpaper_from_clipboard)
-        btn_wp_col = QPushButton("Свой цвет…", wp_card)
-        btn_wp_col.setObjectName("EssentialTile")
-        btn_wp_col.clicked.connect(self._pick_newtab_bg_color)
-        btn_wp_rst = QPushButton("Сбросить", wp_card)
-        btn_wp_rst.setObjectName("EssentialTile")
-        btn_wp_rst.clicked.connect(self._reset_newtab_bg)
-        wp_btns.addWidget(btn_wp_file)
-        wp_btns.addWidget(btn_wp_clip)
-        wp_btns.addWidget(btn_wp_col)
-        wp_btns.addWidget(btn_wp_rst)
-        w_lay.addLayout(wp_btns)
-
-        wp_url_row = QHBoxLayout()
-        self.edit_wp_url = QLineEdit(wp_card)
-        self.edit_wp_url.setPlaceholderText("Вставьте прямую ссылку на картинку (https://...)")
-        if self._custom_bg_image.startswith("http"):
-            self.edit_wp_url.setText(self._custom_bg_image)
-        btn_wp_url = QPushButton("Применить URL", wp_card)
-        btn_wp_url.setObjectName("EssentialTile")
-        btn_wp_url.clicked.connect(self._apply_wallpaper_url)
-        wp_url_row.addWidget(self.edit_wp_url, 1)
-        wp_url_row.addWidget(btn_wp_url)
-        w_lay.addLayout(wp_url_row)
-
-        wp_fx = QGridLayout()
-        wp_fx.setSpacing(8)
-        self.slider_bg_dim = QSlider(Qt.Orientation.Horizontal, wp_card)
-        self.slider_bg_dim.setRange(0, 80)
-        self.slider_bg_dim.setValue(int(getattr(self.config, "newtab_bg_dim", 28)))
-        self.lbl_bg_dim_val = QLabel(f"{self.slider_bg_dim.value()}%", wp_card)
-        self.slider_bg_dim.valueChanged.connect(self._on_bg_fx_changed)
-
-        self.slider_bg_blur = QSlider(Qt.Orientation.Horizontal, wp_card)
-        self.slider_bg_blur.setRange(0, 24)
-        self.slider_bg_blur.setValue(int(getattr(self.config, "newtab_bg_blur", 0)))
-        self.lbl_bg_blur_val = QLabel(f"{self.slider_bg_blur.value()} px", wp_card)
-        self.slider_bg_blur.valueChanged.connect(self._on_bg_fx_changed)
-
-        self.combo_bg_fit = QComboBox(wp_card)
-        self.combo_bg_fit.addItem("Заполнить экран (cover)", "cover")
-        self.combo_bg_fit.addItem("Вместить целиком (contain)", "contain")
-        self.combo_bg_fit.addItem("По центру (оригинал)", "center")
-        fit_idx = self.combo_bg_fit.findData(getattr(self.config, "newtab_bg_fit", "cover"))
-        if fit_idx >= 0:
-            self.combo_bg_fit.setCurrentIndex(fit_idx)
-        self.combo_bg_fit.currentIndexChanged.connect(self._on_bg_fx_changed)
-
-        wp_fx.addWidget(QLabel("Затемнение обоев:", wp_card), 0, 0)
-        wp_fx.addWidget(self.slider_bg_dim, 0, 1)
-        wp_fx.addWidget(self.lbl_bg_dim_val, 0, 2)
-        wp_fx.addWidget(QLabel("Размытие (Blur):", wp_card), 1, 0)
-        wp_fx.addWidget(self.slider_bg_blur, 1, 1)
-        wp_fx.addWidget(self.lbl_bg_blur_val, 1, 2)
-        wp_fx.addWidget(QLabel("Масштаб картинки:", wp_card), 2, 0)
-        wp_fx.addWidget(self.combo_bg_fit, 2, 1, 1, 2)
-        w_lay.addLayout(wp_fx)
-
-        self.lbl_builder_bg_status = QLabel(self._describe_custom_bg(), wp_card)
-        self.lbl_builder_bg_status.setObjectName("MutedText")
-        w_lay.addWidget(self.lbl_builder_bg_status)
-        lay.addWidget(wp_card)
 
         tb_card, t_lay = self._make_card(page, "Кнопки и порядок верхней панели")
         preset_row = QHBoxLayout()
@@ -1852,27 +1944,17 @@ class SettingsPageWidget(QWidget):
             "menu": "Главное меню",
         }
 
-        tb_split = QHBoxLayout()
         self.tb_order_list = QListWidget(tb_card)
         self.tb_order_list.setObjectName("ZenTabList")
-        self.tb_order_list.setMinimumHeight(185)
+        self.tb_order_list.setSpacing(2)
+        self.tb_order_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.tb_order_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.tb_order_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.tb_order_list.setDefaultDropAction(Qt.DropAction.MoveAction)
         self._populate_toolbar_order_list(getattr(self.config, "toolbar_buttons", list(self._toolbar_btn_labels.keys())))
-
-        order_btns = QVBoxLayout()
-        order_btns.setSpacing(6)
-        btn_up = QPushButton("Выше ↑", tb_card)
-        btn_up.setObjectName("EssentialTile")
-        btn_up.clicked.connect(lambda: self._move_toolbar_row(-1))
-        btn_down = QPushButton("Ниже ↓", tb_card)
-        btn_down.setObjectName("EssentialTile")
-        btn_down.clicked.connect(lambda: self._move_toolbar_row(1))
-        order_btns.addWidget(btn_up)
-        order_btns.addWidget(btn_down)
-        order_btns.addStretch(1)
-
-        tb_split.addWidget(self.tb_order_list, 1)
-        tb_split.addLayout(order_btns)
-        t_lay.addLayout(tb_split)
+        self.tb_order_list.setFixedHeight(max(220, self.tb_order_list.count() * 42 + 8))
+        self.tb_order_list.model().rowsMoved.connect(lambda *_: self._on_ui_builder_changed())
+        t_lay.addWidget(self.tb_order_list)
         lay.addWidget(tb_card)
 
         self._sync_ui_builder_preview()
@@ -1994,6 +2076,8 @@ class SettingsPageWidget(QWidget):
             if item.widget():
                 item.widget().deleteLater()
         self._ext_checks.clear()
+        if self.ext_manager is None:
+            return
         for ext in self.ext_manager.list_extensions():
             chk = QCheckBox(ext.name)
             chk.setToolTip(ext.description)
@@ -2002,6 +2086,8 @@ class SettingsPageWidget(QWidget):
             self._ext_list_lay.addWidget(chk)
 
     def _install_extension(self):
+        if self.ext_manager is None:
+            return
         path, _ = QFileDialog.getOpenFileName(
             self, "Выберите скрипт расширения", "", "JavaScript (*.js *.user.js)"
         )
@@ -2017,10 +2103,14 @@ class SettingsPageWidget(QWidget):
 
     def _refresh_permissions_list(self):
         self.perm_list.clear()
-        perms = [
-            p for p in self.ext_manager.profile.listAllPermissions()
-            if p.state() in (QWebEnginePermission.State.Granted, QWebEnginePermission.State.Denied)
-        ]
+        perms = (
+            [
+                p for p in self.ext_manager.profile.listAllPermissions()
+                if p.state() in (QWebEnginePermission.State.Granted, QWebEnginePermission.State.Denied)
+            ]
+            if self.ext_manager is not None
+            else []
+        )
         if not perms:
             lang = self.combo_language.currentData() if hasattr(self, "combo_language") else getattr(self.config, "language", "ru")
             empty = QListWidgetItem(translate_ui_text("Сохранённых разрешений сайтов пока нет.", lang))
@@ -2061,21 +2151,29 @@ class SettingsPageWidget(QWidget):
             self._refresh_permissions_list()
 
     def _clear_all_permissions(self):
+        if self.ext_manager is None:
+            return
         for perm in self.ext_manager.profile.listAllPermissions():
             if perm.isValid():
                 perm.reset()
         self._refresh_permissions_list()
 
     def _clear_cookies(self):
+        if self.ext_manager is None:
+            return
         self.ext_manager.profile.cookieStore().deleteAllCookies()
         self.lbl_clear_status.setText("Все cookie-файлы очищены.")
 
     def _clear_cache(self):
+        if self.ext_manager is None:
+            return
         self._cache_clearing_with_cookies = False
         self.lbl_clear_status.setText("Очистка HTTP-кэша…")
         self.ext_manager.profile.clearHttpCache()
 
     def _clear_cookies_and_cache(self):
+        if self.ext_manager is None:
+            return
         self._cache_clearing_with_cookies = True
         self.ext_manager.profile.cookieStore().deleteAllCookies()
         self.lbl_clear_status.setText("Очистка cookie и HTTP-кэша…")
@@ -2353,7 +2451,7 @@ class SettingsPageWidget(QWidget):
         row_w = QWidget()
         row_w.setStyleSheet("background: transparent;")
         lay = QHBoxLayout(row_w)
-        lay.setContentsMargins(8, 3, 8, 3)
+        lay.setContentsMargins(10, 4, 18, 4)
         lay.setSpacing(8)
         lang = self.combo_language.currentData() if hasattr(self, "combo_language") else getattr(self.config, "language", "ru")
         ru_lbl = self._toolbar_btn_labels.get(key, key)
@@ -2383,7 +2481,7 @@ class SettingsPageWidget(QWidget):
         for k in ordered:
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, k)
-            item.setSizeHint(QSize(0, 34))
+            item.setSizeHint(QSize(0, 38))
             self.tb_order_list.addItem(item)
             self.tb_order_list.setItemWidget(item, self._make_tb_row_widget(k, k in enabled_set))
 
@@ -2413,7 +2511,7 @@ class SettingsPageWidget(QWidget):
         for k in cur_order:
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, k)
-            item.setSizeHint(QSize(0, 34))
+            item.setSizeHint(QSize(0, 38))
             self.tb_order_list.addItem(item)
             self.tb_order_list.setItemWidget(item, self._make_tb_row_widget(k, k in checked_set))
         self.tb_order_list.setCurrentRow(new_row)
@@ -2421,23 +2519,23 @@ class SettingsPageWidget(QWidget):
 
     def _apply_ui_preset(self, preset_id: str):
         if preset_id == "minimal":
-            self._set_combo_data(self.combo_builder_layout, "vertical")
+            self._set_combo_data(self.combo_layout, "vertical")
             self._set_combo_data(self.combo_sidebar_pos, "left")
-            self._set_combo_data(self.combo_builder_shape, "expressive")
+            self._set_combo_data(self.combo_shape, "expressive")
             self._populate_toolbar_order_list(["back", "forward", "reload", "settings", "menu"])
         elif preset_id == "compact":
-            self._set_combo_data(self.combo_builder_layout, "vertical")
+            self._set_combo_data(self.combo_layout, "vertical")
             self._set_combo_data(self.combo_sidebar_pos, "left")
-            self._set_combo_data(self.combo_builder_shape, "balanced")
+            self._set_combo_data(self.combo_shape, "balanced")
             self._populate_toolbar_order_list(["back", "forward", "reload", "home", "downloads", "settings", "menu"])
         elif preset_id == "classic_top":
-            self._set_combo_data(self.combo_builder_layout, "horizontal")
-            self._set_combo_data(self.combo_builder_shape, "balanced")
+            self._set_combo_data(self.combo_layout, "horizontal")
+            self._set_combo_data(self.combo_shape, "balanced")
             self._populate_toolbar_order_list(["back", "forward", "reload", "home", "new_tab", "downloads", "extensions", "settings", "menu"])
         else:  # studio
-            self._set_combo_data(self.combo_builder_layout, "vertical")
+            self._set_combo_data(self.combo_layout, "vertical")
             self._set_combo_data(self.combo_sidebar_pos, "left")
-            self._set_combo_data(self.combo_builder_shape, "expressive")
+            self._set_combo_data(self.combo_shape, "expressive")
             self._populate_toolbar_order_list(list(self._toolbar_btn_labels.keys()))
         self._on_ui_builder_changed()
 
@@ -2448,21 +2546,6 @@ class SettingsPageWidget(QWidget):
             combo.blockSignals(True)
             combo.setCurrentIndex(idx)
             combo.blockSignals(False)
-
-    def _on_builder_layout_changed(self, *_args):
-        if hasattr(self, "combo_layout") and hasattr(self, "combo_builder_layout"):
-            self._set_combo_data(self.combo_layout, self.combo_builder_layout.currentData())
-        self._on_ui_builder_changed()
-
-    def _on_builder_shape_changed(self, *_args):
-        if hasattr(self, "combo_shape") and hasattr(self, "combo_builder_shape"):
-            self._set_combo_data(self.combo_shape, self.combo_builder_shape.currentData())
-        self._on_ui_builder_changed()
-
-    def _on_builder_wp_changed(self, *_args):
-        if hasattr(self, "combo_wallpaper") and hasattr(self, "combo_builder_wp"):
-            self._set_combo_data(self.combo_wallpaper, self.combo_builder_wp.currentData())
-        self._on_ui_builder_changed()
 
     def _on_bg_fx_changed(self, *_args):
         if hasattr(self, "lbl_bg_dim_val") and hasattr(self, "slider_bg_dim"):
@@ -2475,12 +2558,8 @@ class SettingsPageWidget(QWidget):
     def _reset_ui_builder(self):
         self.combo_language.setCurrentIndex(0)
         self.combo_sidebar_pos.setCurrentIndex(0)
-        if hasattr(self, "combo_builder_layout"):
-            self._set_combo_data(self.combo_builder_layout, "vertical")
-            self._set_combo_data(self.combo_layout, "vertical")
-        if hasattr(self, "combo_builder_shape"):
-            self._set_combo_data(self.combo_builder_shape, "expressive")
-            self._set_combo_data(self.combo_shape, "expressive")
+        self._set_combo_data(self.combo_layout, "vertical")
+        self._set_combo_data(self.combo_shape, "expressive")
         self._populate_toolbar_order_list(BrowserConfig().toolbar_buttons)
         self._on_ui_builder_changed()
 
@@ -2491,9 +2570,9 @@ class SettingsPageWidget(QWidget):
         accent = self.combo_accent.currentData() if hasattr(self, "combo_accent") else self.config.accent_color
         pos = self.combo_sidebar_pos.currentData() or "left"
         lang = self.combo_language.currentData() or "ru"
-        tab_layout = self.combo_builder_layout.currentData() if hasattr(self, "combo_builder_layout") else self.config.tab_layout
-        shape_style = self.combo_builder_shape.currentData() if hasattr(self, "combo_builder_shape") else self.config.shape_style
-        wp = self.combo_builder_wp.currentData() if hasattr(self, "combo_builder_wp") else self.config.newtab_wallpaper
+        tab_layout = self.combo_layout.currentData() if hasattr(self, "combo_layout") else self.config.tab_layout
+        shape_style = self.combo_shape.currentData() if hasattr(self, "combo_shape") else self.config.shape_style
+        wp = self.combo_wallpaper.currentData() if hasattr(self, "combo_wallpaper") else self.config.newtab_wallpaper
         dim = self.slider_bg_dim.value() if hasattr(self, "slider_bg_dim") else getattr(self.config, "newtab_bg_dim", 28)
         self.ui_builder_preview.apply_state(
             mode,
@@ -2521,9 +2600,11 @@ class SettingsPageWidget(QWidget):
 
     def retranslate_ui(self, lang: str):
         sec_nav_keys = [
+            "sec_general",
             "sec_appearance",
             "sec_newtab",
             "sec_tabs",
+            "sec_ui_builder",
             "sec_search",
             "sec_performance",
             "sec_extensions",
@@ -2532,7 +2613,7 @@ class SettingsPageWidget(QWidget):
             "sec_domain_rules",
             "sec_sync_backup",
             "sec_power_tools",
-            "sec_ui_builder",
+            "sec_updates",
             "sec_system",
         ]
         if hasattr(self, "nav"):

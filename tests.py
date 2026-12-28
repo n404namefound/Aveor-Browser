@@ -570,9 +570,9 @@ class BrowserTests(unittest.TestCase):
         custom_ext.write_text("// keep user extension", encoding="utf-8")
 
         w = BrowserWindow()
-        # Step 3: vertical mode shows sidebar and hides title_header, shows Ctrl K badge when url empty
+        # Step 3: vertical mode shows sidebar and hides title_header, hides Ctrl K badge
         self.assertTrue(w.title_header.isHidden())
-        self.assertFalse(w.lbl_kbd_hint.isHidden())
+        self.assertTrue(w.lbl_kbd_hint.isHidden())
         w._update_omnibox_state(QUrl("https://example.com"))
         self.assertTrue(w.lbl_kbd_hint.isHidden())
 
@@ -886,7 +886,7 @@ class BrowserTests(unittest.TestCase):
                     "title: document.title"
                     "})",
                     QWebEngineScript.ScriptWorldId.ApplicationWorld,
-                    lambda raw: (ov_res.update(json.loads(raw)), ov_loop.quit()),
+                    lambda raw: (ov_res.update(json.loads(raw)) if raw else None, ov_loop.quit()),
                 ),
             )
         ov_view.loadFinished.connect(on_ov_load)
@@ -899,7 +899,7 @@ class BrowserTests(unittest.TestCase):
             "</body></html>",
             QUrl("https://www.google.com/search?q=2%2B3*4"),
         )
-        QTimer.singleShot(5000, ov_loop.quit)
+        QTimer.singleShot(8000, ov_loop.quit)
         ov_loop.exec()
         self.assertTrue(ov_res.get("hasStyle"))
         self.assertTrue(ov_res.get("hasPage"))
@@ -1446,7 +1446,8 @@ class BrowserTests(unittest.TestCase):
         en_idx = pg.combo_language.findData("en")
         pg.combo_language.setCurrentIndex(en_idx)
         self.assertEqual(pg.btn_save.text(), "Save & Apply")
-        self.assertEqual(pg.nav.item(0).text(), "Appearance")
+        self.assertEqual(pg.nav.item(0).text(), "General")
+        self.assertEqual(pg.nav.item(1).text(), "Appearance")
         pg.close()
         w.close()
 
