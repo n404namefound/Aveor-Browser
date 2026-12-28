@@ -275,18 +275,19 @@ def _dir_size_mb(path: Path) -> float:
     return round(total / (1024 * 1024), 2)
 
 
-def run_diagnostics(check_network: bool = True) -> dict[str, str]:
+def run_diagnostics(check_network: bool = True, lang: str = "ru") -> dict[str, str]:
     """Collect runtime diagnostics for Aveor Browser."""
-    dns_status = "Пропущено"
+    is_en = (lang or "ru").lower().startswith("en")
+    dns_status = "Skipped" if is_en else "Пропущено"
     if check_network:
         try:
             socket.getaddrinfo("example.com", 443, proto=socket.IPPROTO_TCP)
-            dns_status = "OK (DNS доступен)"
+            dns_status = "OK (DNS available)" if is_en else "OK (DNS доступен)"
         except Exception as exc:
-            dns_status = f"Ошибка DNS: {exc}"
+            dns_status = f"DNS error: {exc}" if is_en else f"Ошибка DNS: {exc}"
 
     startup_log = app_config.DATA_DIR / "startup.log"
-    last_log = "Ошибок старта не зафиксировано"
+    last_log = "No startup errors recorded" if is_en else "Ошибок старта не зафиксировано"
     if startup_log.exists():
         try:
             lines = [ln for ln in startup_log.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
@@ -295,6 +296,7 @@ def run_diagnostics(check_network: bool = True) -> dict[str, str]:
         except OSError:
             pass
 
+    size_unit = "MB" if is_en else "МБ"
     return {
         "app_version": APP_VERSION,
         "python": sys.version.split()[0],
@@ -302,7 +304,7 @@ def run_diagnostics(check_network: bool = True) -> dict[str, str]:
         "chromium": qWebEngineChromiumVersion(),
         "os": f"{platform.system()} {platform.release()}",
         "data_dir": str(app_config.DATA_DIR),
-        "profile_size_mb": f"{_dir_size_mb(app_config.DATA_DIR / 'profile_data')} МБ",
+        "profile_size_mb": f"{_dir_size_mb(app_config.DATA_DIR / 'profile_data')} {size_unit}",
         "network_dns": dns_status,
         "startup_log": last_log,
     }

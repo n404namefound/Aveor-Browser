@@ -684,6 +684,7 @@
       if (linksSec) linksSec.style.display = state.showBookmarks === false ? "none" : "";
       const qEl = document.getElementById("q");
       const isEn = state.lang === "en";
+      document.title = isEn ? "New Tab — Aveor" : "Новая вкладка — Aveor";
       if (qEl) {
         qEl.placeholder = isEn
           ? `Search with ${state.searchEngine || "Zenit"} or enter URL`

@@ -1450,6 +1450,7 @@ class SettingsPageWidget(QWidget):
 
         # 4) Updates & Changelog
         self.upd_card, u_lay = self._make_card(page, f"Обновления и Changelog (Aveor v{APP_VERSION})")
+        self.lbl_upd_title = self.upd_card.findChild(QLabel, "AccentTitle")
         self.lbl_update_status = QLabel(f"Установлена актуальная сборка v{APP_VERSION}.", self.upd_card)
         self.lbl_update_status.setObjectName("MutedText")
         u_lay.addWidget(self.lbl_update_status)
@@ -1724,7 +1725,8 @@ class SettingsPageWidget(QWidget):
             if p.state() in (QWebEnginePermission.State.Granted, QWebEnginePermission.State.Denied)
         ]
         if not perms:
-            empty = QListWidgetItem("Сохранённых разрешений сайтов пока нет.")
+            lang = self.combo_language.currentData() if hasattr(self, "combo_language") else getattr(self.config, "language", "ru")
+            empty = QListWidgetItem(translate_ui_text("Сохранённых разрешений сайтов пока нет.", lang))
             empty.setFlags(Qt.ItemFlag.NoItemFlags)
             self.perm_list.addItem(empty)
             return
@@ -2032,8 +2034,8 @@ class SettingsPageWidget(QWidget):
     def _refresh_diagnostics_label(self, check_net: bool = True):
         if not hasattr(self, "lbl_diag"):
             return
-        info = run_diagnostics(check_network=check_net)
         lang = self.combo_language.currentData() if hasattr(self, "combo_language") else getattr(self.config, "language", "ru")
+        info = run_diagnostics(check_network=check_net, lang=lang)
         is_en = (lang or "ru").lower().startswith("en")
         if is_en:
             self.lbl_diag.setText(
@@ -2218,6 +2220,13 @@ class SettingsPageWidget(QWidget):
             self.lbl_update_status.setText(
                 f"Installed latest build v{APP_VERSION}." if is_en else f"Установлена актуальная сборка v{APP_VERSION}."
             )
+        if hasattr(self, "lbl_upd_title") and self.lbl_upd_title is not None:
+            is_en = (lang or "ru").lower().startswith("en")
+            self.lbl_upd_title.setText(
+                f"Updates & Changelog (Aveor v{APP_VERSION})" if is_en else f"Обновления и Changelog (Aveor v{APP_VERSION})"
+            )
+        if hasattr(self, "perm_list"):
+            self._refresh_permissions_list()
 
     def _export_settings_json(self):
         self._collect_into_config()

@@ -366,6 +366,13 @@ RU_TO_EN: dict[str, str] = {
     "Поиск по истории (название или URL)…": "Search history (title or URL)…",
     "Создать пространство…": "Create workspace…",
     "Удалить пространство": "Delete workspace",
+    "Адрес:": "Address:",
+    "http://127.0.0.1:10809 или socks5://127.0.0.1:1080": "http://127.0.0.1:10809 or socks5://127.0.0.1:1080",
+    "Применить": "Apply",
+    "Расширения Chrome (Manifest V3)": "Chrome Extensions (Manifest V3)",
+    "Из файла .zip / .crx…": "From .zip / .crx…",
+    "Из папки…": "From folder…",
+    "Сохранённых разрешений сайтов пока нет.": "No saved site permissions yet.",
 }
 
 
