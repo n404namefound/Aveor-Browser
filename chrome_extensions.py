@@ -167,3 +167,15 @@ class ChromeExtensionsCard(QFrame):
         view.load(url)
         view.show()
         self._popups.append(view)
+
+    def set_lang(self, lang: str):
+        is_en = (lang or "ru").lower().startswith("en")
+        txt = self.status.text()
+        if "PySide6" in txt:
+            self.status.setText(
+                "In this PySide6 (6.10.2) build, Chrome extension listing is unavailable due to binding issues. "
+                "Use the built-in JS extensions above or update PySide6 via update.bat."
+                if is_en
+                else "В текущей версии PySide6 (6.10.2) список Chrome-расширений недоступен из-за ошибки биндингов. "
+                "Используйте встроенные JS-расширения выше или обновите PySide6 через update.bat."
+            )

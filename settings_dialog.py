@@ -48,6 +48,7 @@ from power_tools import (
     AutomationManager,
     SiteScheduler,
     StatsManager,
+    format_changelog,
     run_diagnostics,
 )
 import register_windows
@@ -1466,12 +1467,7 @@ class SettingsPageWidget(QWidget):
         )
         u_lay.addWidget(btn_check_upd, 0, Qt.AlignmentFlag.AlignLeft)
 
-        ch_lines = []
-        for rel in CHANGELOG:
-            ch_lines.append(f"v{rel['version']} ({rel['date']}):")
-            for item_txt in rel["items"]:
-                ch_lines.append(f"  • {item_txt}")
-        self.lbl_changelog = QLabel("\n".join(ch_lines), self.upd_card)
+        self.lbl_changelog = QLabel(format_changelog(getattr(self.config, "language", "ru")), self.upd_card)
         self.lbl_changelog.setWordWrap(True)
         self.lbl_changelog.setObjectName("MutedText")
         u_lay.addWidget(self.lbl_changelog)
@@ -2225,6 +2221,11 @@ class SettingsPageWidget(QWidget):
             self.lbl_upd_title.setText(
                 f"Updates & Changelog (Aveor v{APP_VERSION})" if is_en else f"Обновления и Changelog (Aveor v{APP_VERSION})"
             )
+        if hasattr(self, "lbl_changelog"):
+            self.lbl_changelog.setText(format_changelog(lang))
+        if hasattr(self, "pages"):
+            for card in self.pages.findChildren(ChromeExtensionsCard):
+                card.set_lang(lang)
         if hasattr(self, "perm_list"):
             self._refresh_permissions_list()
 

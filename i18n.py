@@ -373,6 +373,13 @@ RU_TO_EN: dict[str, str] = {
     "Из файла .zip / .crx…": "From .zip / .crx…",
     "Из папки…": "From folder…",
     "Сохранённых разрешений сайтов пока нет.": "No saved site permissions yet.",
+    "Боковая панель вкладок": "Tabs sidebar",
+    "Плавные анимации стартовой страницы и переходов": "Smooth start page & transition animations",
+    "Zenit поверх Google (живые ответы Google с резервом)": "Zenit over Google (live Google answers with fallback)",
+    "Zenit поверх Google (всегда через Google)": "Zenit over Google (always via Google)",
+    "Яндекс + панель Zenit": "Yandex + Zenit panel",
+    "На базе DuckDuckGo": "Powered by DuckDuckGo",
+    "Локальная справка Zenit (Википедия + калькулятор)": "Local Zenit answers (Wikipedia + calculator)",
 }
 
 

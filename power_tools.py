@@ -41,6 +41,41 @@ CHANGELOG: list[dict[str, object]] = [
     },
 ]
 
+CHANGELOG_EN: list[dict[str, object]] = [
+    {
+        "version": "1.1.0",
+        "date": "2026-12-28",
+        "items": [
+            "Tab cloning (Ctrl+Shift+D), closed windows history (Ctrl+Alt+N) and crash recovery",
+            "Floating window mode (Ctrl+Alt+F) and drag-and-drop for tabs, links and files",
+            "Password manager (DPAPI/PBKDF2), domain rules and default permission policies",
+            "Profile backup (.zip) and encrypted sync bundle (.aveor)",
+            "Action automation macros, site scheduler, statistics and diagnostics",
+            "UI Builder with live preview, RU/EN localization and search commands",
+            "Fix Google 429 (/sorry/index) fallback and cross-PC startup compatibility",
+        ],
+    },
+    {
+        "version": "1.0.0",
+        "date": "2026-12-27",
+        "items": [
+            "First stable Aveor Browser release with built-in Zenit search",
+            "In-tab overlays for Settings, History and Downloads",
+            "Aveor-themed DevTools, AdBlock and userscript extensions",
+        ],
+    },
+]
+
+
+def format_changelog(lang: str = "ru") -> str:
+    src = CHANGELOG_EN if (lang or "ru").lower().startswith("en") else CHANGELOG
+    lines = []
+    for rel in src:
+        lines.append(f"v{rel['version']} ({rel['date']}):")
+        for item_txt in rel["items"]:
+            lines.append(f"  • {item_txt}")
+    return "\n".join(lines)
+
 
 class AutomationManager:
     """Stores and manages user action automation macros in DATA_DIR / 'automations.json'."""
