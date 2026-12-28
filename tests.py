@@ -1419,6 +1419,15 @@ class BrowserTests(unittest.TestCase):
         self.assertTrue(w.btn_forward.isHidden())
         self.assertTrue(w.btn_downloads.isHidden())
         self.assertFalse(w.btn_settings.isHidden())
+
+        # Settings UI Builder live preview, retranslation & toolbar reordering
+        pg = SettingsDialog(w.config, w.ext_manager, w).page_widget
+        self.assertTrue(hasattr(pg, "ui_builder_preview"))
+        en_idx = pg.combo_language.findData("en")
+        pg.combo_language.setCurrentIndex(en_idx)
+        self.assertEqual(pg.btn_save.text(), "Save & Apply")
+        self.assertEqual(pg.nav.item(0).text(), "Appearance")
+        pg.close()
         w.close()
 
 

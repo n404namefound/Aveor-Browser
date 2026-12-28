@@ -1,8 +1,10 @@
+import json
 import os
 import shutil
+from dataclasses import fields as dc_fields
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWebEngineCore import QWebEnginePermission
 from PySide6.QtWidgets import (
     QApplication,
@@ -57,7 +59,7 @@ from security_data import (
     import_sync_bundle,
     restore_profile_backup_zip,
 )
-from theme import THEME_PRESETS, build_m3_palette, build_stylesheet
+from theme import THEME_PRESETS, build_m3_palette, build_stylesheet, load_m3_icon
 from widgets import permission_type_label
 
 
@@ -298,6 +300,119 @@ class MiniBrowserPreview(QFrame):
         self.lbl_meta.setStyleSheet(f"color:{p['on_surface_variant']}; font-size:10px; border:none; background:transparent;")
 
 
+class UIBuilderPreview(QFrame):
+    """Interactive live preview for the UI Builder showing sidebar side, toolbar button order, and language."""
+
+    _ICON_FOR_KEY = {
+        "back": "back",
+        "forward": "forward",
+        "reload": "refresh",
+        "home": "home",
+        "new_tab": "plus",
+        "split": "split",
+        "palette": "command",
+        "screenshot": "camera",
+        "notes": "notes",
+        "downloads": "download",
+        "extensions": "puzzle",
+        "settings": "settings",
+        "menu": "more",
+    }
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("PreviewShell")
+        self.setFixedHeight(195)
+
+        self._shell_lay = QHBoxLayout(self)
+        self._shell_lay.setContentsMargins(10, 10, 10, 10)
+        self._shell_lay.setSpacing(8)
+
+        self.side_col = QFrame(self)
+        self.side_col.setFixedWidth(128)
+        s_lay = QVBoxLayout(self.side_col)
+        s_lay.setContentsMargins(8, 8, 8, 8)
+        s_lay.setSpacing(5)
+        self.lbl_brand = QLabel("✦ Aveor", self.side_col)
+        self.lbl_newtab = QLabel("", self.side_col)
+        self.lbl_tab1 = QLabel("", self.side_col)
+        self.lbl_ws = QLabel("", self.side_col)
+        s_lay.addWidget(self.lbl_brand)
+        s_lay.addWidget(self.lbl_newtab)
+        s_lay.addWidget(self.lbl_tab1)
+        s_lay.addStretch(1)
+        s_lay.addWidget(self.lbl_ws)
+
+        self.main_col = QWidget(self)
+        m_lay = QVBoxLayout(self.main_col)
+        m_lay.setContentsMargins(0, 0, 0, 0)
+        m_lay.setSpacing(6)
+
+        self.toolbar = QFrame(self.main_col)
+        self.tb_lay = QHBoxLayout(self.toolbar)
+        self.tb_lay.setContentsMargins(6, 4, 6, 4)
+        self.tb_lay.setSpacing(4)
+        self._tb_widgets: list[QWidget] = []
+
+        self.content = QFrame(self.main_col)
+        c_lay = QVBoxLayout(self.content)
+        c_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_content = QLabel("Aveor Viewport", self.content)
+        self.lbl_content.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        c_lay.addWidget(self.lbl_content)
+
+        m_lay.addWidget(self.toolbar)
+        m_lay.addWidget(self.content, 1)
+
+        self._shell_lay.addWidget(self.side_col)
+        self._shell_lay.addWidget(self.main_col, 1)
+
+    def apply_state(self, mode: str, accent: str, sidebar_pos: str, buttons: list[str], lang: str):
+        p = build_m3_palette(mode, accent)
+        want_idx = 0 if sidebar_pos == "left" else 1
+        if self._shell_lay.indexOf(self.side_col) != want_idx:
+            self._shell_lay.removeWidget(self.side_col)
+            self._shell_lay.insertWidget(want_idx, self.side_col)
+
+        self.setStyleSheet(f"background:{p['shell']}; border:1px solid {p['outline']}; border-radius:16px;")
+        self.side_col.setStyleSheet(f"background:{p['surface_container_lowest']}; border:1px solid {p['outline_variant']}; border-radius:12px;")
+        self.lbl_brand.setStyleSheet(f"color:{p['on_surface']}; font-weight:700; font-size:12px; border:none;")
+        self.lbl_newtab.setText(f"+ {tr('new_tab', lang)}")
+        self.lbl_newtab.setStyleSheet(f"background:{p['primary']}; color:{p['on_primary']}; border-radius:9px; padding:4px 8px; font-weight:600; font-size:10px; border:none;")
+        self.lbl_tab1.setText(tr("tabs_title", lang))
+        self.lbl_tab1.setStyleSheet(f"background:{p['primary_container']}; color:{p['on_primary_container']}; border-radius:8px; padding:4px 8px; font-size:10px; border:none;")
+        self.lbl_ws.setText(tr("workspace_title", lang))
+        self.lbl_ws.setStyleSheet(f"background:{p['surface_container_high']}; color:{p['on_surface_variant']}; border-radius:8px; padding:4px 8px; font-size:10px; border:none;")
+        self.toolbar.setStyleSheet(f"background:{p['surface_container']}; border:1px solid {p['outline_variant']}; border-radius:10px;")
+        self.content.setStyleSheet(f"background:{p['surface']}; border:1px solid {p['outline_variant']}; border-radius:12px;")
+        self.lbl_content.setText(tr("search_placeholder", lang))
+        self.lbl_content.setStyleSheet(f"color:{p['on_surface_variant']}; font-size:11px; border:none;")
+
+        while self.tb_lay.count():
+            it = self.tb_lay.takeAt(0)
+            if it.widget() is not None:
+                it.widget().deleteLater()
+
+        left_keys = {"back", "forward", "reload", "home"}
+        for k in buttons:
+            if k in left_keys:
+                lbl = QLabel(self.toolbar)
+                lbl.setPixmap(load_m3_icon(self._ICON_FOR_KEY.get(k, "spark"), p["on_surface"], 13).pixmap(13, 13))
+                lbl.setStyleSheet("border:none; background:transparent;")
+                self.tb_lay.addWidget(lbl)
+
+        omni = QLabel(tr("search_placeholder", lang), self.toolbar)
+        omni.setStyleSheet(f"background:{p['surface']}; color:{p['on_surface_variant']}; border:1px solid {p['outline']}; border-radius:8px; padding:2px 8px; font-size:10px;")
+        self.tb_lay.addWidget(omni, 1)
+
+        for k in buttons:
+            if k not in left_keys:
+                lbl = QLabel(self.toolbar)
+                lbl.setPixmap(load_m3_icon(self._ICON_FOR_KEY.get(k, "spark"), p["on_surface"], 13).pixmap(13, 13))
+                lbl.setStyleSheet("border:none; background:transparent;")
+                self.tb_lay.addWidget(lbl)
+
+
 class SettingsPageWidget(QWidget):
     """In-browser organized Settings Studio embedded directly inside a browser tab."""
 
@@ -426,28 +541,39 @@ class SettingsPageWidget(QWidget):
         root.addLayout(body, 1)
 
         footer = QHBoxLayout()
-        btn_open_cfg = QPushButton("Открыть config.json")
-        btn_open_cfg.setObjectName("EssentialTile")
-        btn_open_cfg.clicked.connect(lambda: (self.config.save() if not app_config.CONFIG_PATH.exists() else None, os.startfile(str(app_config.CONFIG_PATH))))
+        self.btn_open_cfg = QPushButton("Открыть config.json")
+        self.btn_open_cfg.setObjectName("EssentialTile")
+        self.btn_open_cfg.clicked.connect(lambda: (self.config.save() if not app_config.CONFIG_PATH.exists() else None, os.startfile(str(app_config.CONFIG_PATH))))
 
-        btn_preview = QPushButton("Предпросмотр")
-        btn_preview.setObjectName("TonalButton")
-        btn_preview.clicked.connect(self._live_preview)
+        self.btn_export_cfg = QPushButton("Экспорт настроек")
+        self.btn_export_cfg.setObjectName("EssentialTile")
+        self.btn_export_cfg.clicked.connect(self._export_settings_json)
+
+        self.btn_import_cfg = QPushButton("Импорт настроек")
+        self.btn_import_cfg.setObjectName("EssentialTile")
+        self.btn_import_cfg.clicked.connect(self._import_settings_json)
+
+        self.btn_preview = QPushButton("Предпросмотр")
+        self.btn_preview.setObjectName("TonalButton")
+        self.btn_preview.clicked.connect(self._live_preview)
 
         self.btn_cancel = QPushButton("Отмена")
         self.btn_cancel.clicked.connect(self.close_requested.emit)
         self.btn_cancel.setVisible(self._dialog_mode)
 
-        btn_save = QPushButton("Применить и сохранить")
-        btn_save.setObjectName("FilledButton")
-        btn_save.clicked.connect(self._apply_and_save)
+        self.btn_save = QPushButton("Применить и сохранить")
+        self.btn_save.setObjectName("FilledButton")
+        self.btn_save.clicked.connect(self._apply_and_save)
 
-        footer.addWidget(btn_open_cfg)
-        footer.addWidget(btn_preview)
+        footer.addWidget(self.btn_open_cfg)
+        footer.addWidget(self.btn_export_cfg)
+        footer.addWidget(self.btn_import_cfg)
+        footer.addWidget(self.btn_preview)
         footer.addStretch(1)
         footer.addWidget(self.btn_cancel)
-        footer.addWidget(btn_save)
+        footer.addWidget(self.btn_save)
         root.addLayout(footer)
+        self.retranslate_ui(getattr(self.config, "language", "ru"))
 
     def _build_appearance_tab(self) -> QWidget:
         page = QWidget()
@@ -1355,6 +1481,11 @@ class SettingsPageWidget(QWidget):
         lay = QVBoxLayout(page)
         lay.setSpacing(12)
 
+        prev_card, p_lay = self._make_card(page, "Живое превью конструктора")
+        self.ui_builder_preview = UIBuilderPreview(prev_card)
+        p_lay.addWidget(self.ui_builder_preview)
+        lay.addWidget(prev_card)
+
         lang_card, l_lay = self._make_card(page, "Язык и расположение (RU / EN)")
         grid = QGridLayout()
         grid.setSpacing(10)
@@ -1364,6 +1495,7 @@ class SettingsPageWidget(QWidget):
         lang_idx = self.combo_language.findData(getattr(self.config, "language", "ru"))
         if lang_idx >= 0:
             self.combo_language.setCurrentIndex(lang_idx)
+        self.combo_language.currentIndexChanged.connect(self._on_ui_builder_changed)
 
         self.combo_sidebar_pos = QComboBox(lang_card)
         self.combo_sidebar_pos.addItem("Боковая панель слева", "left")
@@ -1371,6 +1503,7 @@ class SettingsPageWidget(QWidget):
         sp_idx = self.combo_sidebar_pos.findData(getattr(self.config, "sidebar_position", "left"))
         if sp_idx >= 0:
             self.combo_sidebar_pos.setCurrentIndex(sp_idx)
+        self.combo_sidebar_pos.currentIndexChanged.connect(self._on_ui_builder_changed)
 
         grid.addWidget(QLabel("Язык интерфейса:", lang_card), 0, 0)
         grid.addWidget(self.combo_language, 0, 1)
@@ -1379,7 +1512,7 @@ class SettingsPageWidget(QWidget):
         l_lay.addLayout(grid)
         lay.addWidget(lang_card)
 
-        tb_card, t_lay = self._make_card(page, "Конструктор кнопок верхней панели")
+        tb_card, t_lay = self._make_card(page, "Кнопки и порядок верхней панели")
         preset_row = QHBoxLayout()
         preset_row.setSpacing(6)
         btn_min = QPushButton("Минимализм", tb_card)
@@ -1390,39 +1523,58 @@ class SettingsPageWidget(QWidget):
         btn_std.clicked.connect(lambda: self._apply_toolbar_preset(["back", "forward", "reload", "home", "downloads", "extensions", "settings", "menu"]))
         btn_full = QPushButton("Все кнопки", tb_card)
         btn_full.setObjectName("EssentialTile")
-        btn_full.clicked.connect(lambda: self._apply_toolbar_preset(list(self._toolbar_checks.keys())))
+        btn_full.clicked.connect(lambda: self._apply_toolbar_preset(list(self._toolbar_btn_labels.keys())))
+        btn_reset_ui = QPushButton("Сбросить макет", tb_card)
+        btn_reset_ui.setObjectName("EssentialTile")
+        btn_reset_ui.clicked.connect(self._reset_ui_builder)
         preset_row.addWidget(btn_min)
         preset_row.addWidget(btn_std)
         preset_row.addWidget(btn_full)
         preset_row.addStretch(1)
+        preset_row.addWidget(btn_reset_ui)
         t_lay.addLayout(preset_row)
 
-        tb_grid = QGridLayout()
-        tb_grid.setSpacing(8)
-        btn_defs = [
-            ("back", "Назад"),
-            ("forward", "Вперёд"),
-            ("reload", "Обновить"),
-            ("home", "Домой"),
-            ("new_tab", "Новая вкладка (+)"),
-            ("split", "Split View"),
-            ("palette", "Командная палитра"),
-            ("screenshot", "Скриншот"),
-            ("notes", "Заметки и панель"),
-            ("downloads", "Загрузки"),
-            ("extensions", "Расширения"),
-            ("settings", "Настройки"),
-            ("menu", "Главное меню"),
-        ]
-        cur_enabled = set(getattr(self.config, "toolbar_buttons", [k for k, _ in btn_defs]))
-        for idx_b, (bkey, blabel) in enumerate(btn_defs):
-            chk = QCheckBox(blabel, tb_card)
-            chk.setChecked(bkey in cur_enabled)
-            self._toolbar_checks[bkey] = chk
-            tb_grid.addWidget(chk, idx_b // 2, idx_b % 2)
-        t_lay.addLayout(tb_grid)
+        self._toolbar_btn_labels = {
+            "back": "Назад",
+            "forward": "Вперёд",
+            "reload": "Обновить",
+            "home": "Домой",
+            "new_tab": "Новая вкладка (+)",
+            "split": "Split View",
+            "palette": "Командная палитра",
+            "screenshot": "Скриншот",
+            "notes": "Заметки и панель",
+            "downloads": "Загрузки",
+            "extensions": "Расширения",
+            "settings": "Настройки",
+            "menu": "Главное меню",
+        }
+
+        tb_split = QHBoxLayout()
+        self.tb_order_list = QListWidget(tb_card)
+        self.tb_order_list.setObjectName("ZenTabList")
+        self.tb_order_list.setMinimumHeight(185)
+        self._populate_toolbar_order_list(getattr(self.config, "toolbar_buttons", list(self._toolbar_btn_labels.keys())))
+        self.tb_order_list.itemChanged.connect(self._on_ui_builder_changed)
+
+        order_btns = QVBoxLayout()
+        order_btns.setSpacing(6)
+        btn_up = QPushButton("Выше ↑", tb_card)
+        btn_up.setObjectName("EssentialTile")
+        btn_up.clicked.connect(lambda: self._move_toolbar_row(-1))
+        btn_down = QPushButton("Ниже ↓", tb_card)
+        btn_down.setObjectName("EssentialTile")
+        btn_down.clicked.connect(lambda: self._move_toolbar_row(1))
+        order_btns.addWidget(btn_up)
+        order_btns.addWidget(btn_down)
+        order_btns.addStretch(1)
+
+        tb_split.addWidget(self.tb_order_list, 1)
+        tb_split.addLayout(order_btns)
+        t_lay.addLayout(tb_split)
         lay.addWidget(tb_card)
 
+        self._sync_ui_builder_preview()
         lay.addStretch(1)
         return page
 
@@ -1875,10 +2027,139 @@ class SettingsPageWidget(QWidget):
             f"Лог старта: {info['startup_log']}"
         )
 
+    def _populate_toolbar_order_list(self, enabled_order: list[str]):
+        self.tb_order_list.blockSignals(True)
+        self.tb_order_list.clear()
+        enabled_set = set(enabled_order)
+        ordered = [k for k in enabled_order if k in self._toolbar_btn_labels]
+        for k in self._toolbar_btn_labels:
+            if k not in ordered:
+                ordered.append(k)
+        for k in ordered:
+            item = QListWidgetItem(self._toolbar_btn_labels[k])
+            item.setData(Qt.ItemDataRole.UserRole, k)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if k in enabled_set else Qt.CheckState.Unchecked)
+            self.tb_order_list.addItem(item)
+        self.tb_order_list.blockSignals(False)
+
+    def _current_toolbar_buttons(self) -> list[str]:
+        if not hasattr(self, "tb_order_list"):
+            return list(getattr(self.config, "toolbar_buttons", []))
+        res = []
+        for i in range(self.tb_order_list.count()):
+            it = self.tb_order_list.item(i)
+            if it.checkState() == Qt.CheckState.Checked:
+                res.append(it.data(Qt.ItemDataRole.UserRole))
+        return res
+
+    def _move_toolbar_row(self, delta: int):
+        row = self.tb_order_list.currentRow()
+        new_row = row + delta
+        if row < 0 or not (0 <= new_row < self.tb_order_list.count()):
+            return
+        self.tb_order_list.blockSignals(True)
+        it = self.tb_order_list.takeItem(row)
+        self.tb_order_list.insertItem(new_row, it)
+        self.tb_order_list.setCurrentRow(new_row)
+        self.tb_order_list.blockSignals(False)
+        self._on_ui_builder_changed()
+
+    def _reset_ui_builder(self):
+        self.combo_language.setCurrentIndex(0)
+        self.combo_sidebar_pos.setCurrentIndex(0)
+        self._populate_toolbar_order_list(BrowserConfig().toolbar_buttons)
+        self._on_ui_builder_changed()
+
+    def _sync_ui_builder_preview(self):
+        if not hasattr(self, "ui_builder_preview"):
+            return
+        mode = self.combo_theme.currentData() if hasattr(self, "combo_theme") else self.config.theme_mode
+        accent = self.combo_accent.currentData() if hasattr(self, "combo_accent") else self.config.accent_color
+        pos = self.combo_sidebar_pos.currentData() or "left"
+        lang = self.combo_language.currentData() or "ru"
+        self.ui_builder_preview.apply_state(mode, accent, pos, self._current_toolbar_buttons(), lang)
+
+    def _on_ui_builder_changed(self, *_args):
+        lang = self.combo_language.currentData() or "ru"
+        self.retranslate_ui(lang)
+        self._sync_ui_builder_preview()
+        self._live_preview()
+
     def _apply_toolbar_preset(self, keys: list[str]):
-        wanted = set(keys)
-        for k, chk in self._toolbar_checks.items():
-            chk.setChecked(k in wanted)
+        self._populate_toolbar_order_list(keys)
+        self._on_ui_builder_changed()
+
+    def retranslate_ui(self, lang: str):
+        sec_nav_keys = [
+            "sec_appearance",
+            "sec_newtab",
+            "sec_tabs",
+            "sec_search",
+            "sec_performance",
+            "sec_extensions",
+            "sec_privacy",
+            "sec_passwords",
+            "sec_domain_rules",
+            "sec_sync_backup",
+            "sec_power_tools",
+            "sec_ui_builder",
+            "sec_system",
+        ]
+        if hasattr(self, "nav"):
+            for i, k in enumerate(sec_nav_keys):
+                if i < self.nav.count():
+                    self.nav.item(i).setText(tr(k, lang))
+        if hasattr(self, "btn_open_cfg"):
+            self.btn_open_cfg.setText(tr("open_config", lang))
+        if hasattr(self, "btn_export_cfg"):
+            self.btn_export_cfg.setText(tr("export_settings", lang))
+        if hasattr(self, "btn_import_cfg"):
+            self.btn_import_cfg.setText(tr("import_settings", lang))
+        if hasattr(self, "btn_save"):
+            self.btn_save.setText(tr("save_apply", lang))
+        if hasattr(self, "btn_cancel"):
+            self.btn_cancel.setText(tr("close", lang))
+
+    def _export_settings_json(self):
+        self._collect_into_config()
+        path, _ = QFileDialog.getSaveFileName(self, "Экспорт настроек", "aveor_settings.json", "JSON (*.json)")
+        if not path:
+            return
+        Path(path).write_text(json.dumps(self.config.__dict__, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def _import_settings_json(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Импорт настроек", "", "JSON (*.json)")
+        if not path:
+            return
+        try:
+            raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(raw, dict):
+            return
+        known = {f.name for f in dc_fields(BrowserConfig)}
+        for k, v in raw.items():
+            if k in known:
+                setattr(self.config, k, v)
+        self.config.save()
+        if hasattr(self, "combo_language"):
+            idx = self.combo_language.findData(self.config.language)
+            if idx >= 0:
+                self.combo_language.blockSignals(True)
+                self.combo_language.setCurrentIndex(idx)
+                self.combo_language.blockSignals(False)
+        if hasattr(self, "combo_sidebar_pos"):
+            idx = self.combo_sidebar_pos.findData(self.config.sidebar_position)
+            if idx >= 0:
+                self.combo_sidebar_pos.blockSignals(True)
+                self.combo_sidebar_pos.setCurrentIndex(idx)
+                self.combo_sidebar_pos.blockSignals(False)
+        if hasattr(self, "tb_order_list"):
+            self._populate_toolbar_order_list(self.config.toolbar_buttons)
+        self.retranslate_ui(self.config.language)
+        self._sync_ui_builder_preview()
+        self.config_applied.emit(self.config)
 
     def _remove_whitelist_domain(self):
         row = self.wl_list.currentRow()
@@ -1950,10 +2231,8 @@ class SettingsPageWidget(QWidget):
             self.config.language = self.combo_language.currentData() or "ru"
         if hasattr(self, "combo_sidebar_pos"):
             self.config.sidebar_position = self.combo_sidebar_pos.currentData() or "left"
-        if self._toolbar_checks:
-            self.config.toolbar_buttons = [
-                k for k, chk in self._toolbar_checks.items() if chk.isChecked()
-            ]
+        if hasattr(self, "tb_order_list"):
+            self.config.toolbar_buttons = self._current_toolbar_buttons()
 
     def _visual_state_key(self) -> tuple:
         return (
@@ -1973,6 +2252,9 @@ class SettingsPageWidget(QWidget):
             self.chk_show_clock.isChecked(),
             self.chk_show_links.isChecked(),
             self.chk_animations.isChecked(),
+            self.combo_language.currentData() if hasattr(self, "combo_language") else "ru",
+            self.combo_sidebar_pos.currentData() if hasattr(self, "combo_sidebar_pos") else "left",
+            tuple(self._current_toolbar_buttons()),
         )
 
     def _live_preview(self):

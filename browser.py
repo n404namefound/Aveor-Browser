@@ -1217,53 +1217,48 @@ class BrowserWindow(QMainWindow):
         self._select_tab(visible_indices[(pos + step) % len(visible_indices)])
 
     def _open_chrome_menu(self):
+        lang = getattr(self.config, "language", "ru")
         menu = QMenu(self)
-        menu.addAction("Командная палитра (Ctrl+K)", self.open_command_palette)
-        menu.addAction("Новая вкладка (Ctrl+T)", lambda: self.add_new_tab(self._new_tab_url()))
-        menu.addAction("Клонировать вкладку (Ctrl+Shift+D)", lambda: self.clone_tab())
-        menu.addAction("Новое окно (Ctrl+N)", lambda: self._open_new_window(False))
-        menu.addAction("Окно инкогнито (Ctrl+Shift+N)", lambda: self._open_new_window(True))
-        menu.addAction("Открыть закрытую вкладку (Ctrl+Shift+T)", self.reopen_closed_tab)
-        closed_win_menu = menu.addMenu("Закрытые окна")
+        menu.addAction(f"{tr('command_palette', lang)} (Ctrl+K)", self.open_command_palette)
+        menu.addAction(f"{tr('new_tab', lang)} (Ctrl+T)", lambda: self.add_new_tab(self._new_tab_url()))
+        menu.addAction(f"{tr('clone_tab', lang)} (Ctrl+Shift+D)", lambda: self.clone_tab())
+        menu.addAction(f"{tr('new_window', lang)} (Ctrl+N)", lambda: self._open_new_window(False))
+        menu.addAction(f"{tr('incognito_window', lang)} (Ctrl+Shift+N)", lambda: self._open_new_window(True))
+        menu.addAction(f"{tr('reopen_tab', lang)} (Ctrl+Shift+T)", self.reopen_closed_tab)
+        closed_win_menu = menu.addMenu(tr("closed_windows", lang))
         if _CLOSED_WINDOWS:
             for rev_i in range(len(_CLOSED_WINDOWS) - 1, -1, -1):
                 entry = _CLOSED_WINDOWS[rev_i]
                 cnt = len(entry.get("tabs", []))
                 tm = entry.get("closed_at", "")
                 closed_win_menu.addAction(
-                    f"Окно ({cnt} вкл.) — {tm}",
+                    f"Window ({cnt}) — {tm}" if lang == "en" else f"Окно ({cnt} вкл.) — {tm}",
                     lambda _=False, wi=rev_i: self.reopen_closed_window(wi),
                 )
         else:
-            empty_act = closed_win_menu.addAction("Нет закрытых окон")
+            empty_act = closed_win_menu.addAction(tr("no_closed_windows", lang))
             empty_act.setEnabled(False)
-        menu.addAction("Домой", self._go_home)
+        menu.addAction(tr("home", lang), self._go_home)
         menu.addSeparator()
-        menu.addAction("Split View — два окна (Ctrl+Alt+S)", self.toggle_split_view)
-        menu.addAction("Режим чтения (Alt+R)", self.toggle_reader_mode)
-        menu.addAction("Скриншот страницы (Ctrl+Shift+S)", self.take_screenshot)
-        menu.addAction("Боковая панель заметок", self.toggle_side_drawer)
+        menu.addAction(f"{tr('split_view', lang)} (Ctrl+Alt+S)", self.toggle_split_view)
+        menu.addAction(f"{tr('reader_mode', lang)} (Alt+R)", self.toggle_reader_mode)
+        menu.addAction(f"{tr('screenshot', lang)} (Ctrl+Shift+S)", self.take_screenshot)
+        menu.addAction(tr("notes_panel", lang), self.toggle_side_drawer)
         menu.addSeparator()
-        menu.addAction("История (Ctrl+H)", self._open_history)
-        menu.addAction("Загрузки (Ctrl+J)", self._open_downloads)
-        menu.addAction("Найти на странице (Ctrl+F)", self._open_find_bar)
-        menu.addAction("Показать/скрыть боковую панель (Ctrl+B)", self._toggle_sidebar)
-        menu.addAction("Показать/скрыть панель закладок (Ctrl+Shift+B)", self._toggle_bookmarks_bar)
+        menu.addAction(f"{tr('history', lang)} (Ctrl+H)", self._open_history)
+        menu.addAction(f"{tr('downloads', lang)} (Ctrl+J)", self._open_downloads)
+        menu.addAction("Find (Ctrl+F)" if lang == "en" else "Найти на странице (Ctrl+F)", self._open_find_bar)
+        menu.addAction(f"{tr('sidebar_toggle', lang)} (Ctrl+B)", self._toggle_sidebar)
+        menu.addAction(f"{tr('bookmarks_bar', lang)} (Ctrl+Shift+B)", self._toggle_bookmarks_bar)
         menu.addSeparator()
-        menu.addAction(
-            "Переключить макет (Aveor / Chrome)",
-            self._toggle_tab_layout,
-        )
-        menu.addAction(
-            "Переключить тему (Тёмная / Светлая)",
-            self._toggle_theme_mode,
-        )
-        menu.addAction("Поверх всех окон (Ctrl+Shift+P)", self._toggle_always_on_top)
-        menu.addAction("Плавающий режим (Ctrl+Alt+F)", self._toggle_floating_mode)
-        menu.addAction("Мини-плеер (Ctrl+Shift+M)", self._toggle_mini_player)
+        menu.addAction(tr("toggle_layout", lang), self._toggle_tab_layout)
+        menu.addAction(tr("toggle_theme", lang), self._toggle_theme_mode)
+        menu.addAction(f"{tr('always_on_top', lang)} (Ctrl+Shift+P)", self._toggle_always_on_top)
+        menu.addAction(f"{tr('floating_mode', lang)} (Ctrl+Alt+F)", self._toggle_floating_mode)
+        menu.addAction(f"{tr('mini_player', lang)} (Ctrl+Shift+M)", self._toggle_mini_player)
         menu.addSeparator()
-        menu.addAction("Инструменты разработчика (F12)", self.open_devtools)
-        menu.addAction("Настройки и темы (Ctrl+,)", self._open_settings)
+        menu.addAction(f"{tr('devtools', lang)} (F12)", self.open_devtools)
+        menu.addAction(f"{tr('settings', lang)} (Ctrl+,)", self._open_settings)
         pos = self.btn_menu.mapToGlobal(QPoint(-210, self.btn_menu.height() + 6))
         menu.exec(pos)
 
@@ -4104,14 +4099,25 @@ class BrowserWindow(QMainWindow):
         if hasattr(self, "lbl_ws_header"):
             self.lbl_ws_header.setText(tr("workspace_title", lang))
         if hasattr(self, "btn_back"):
-            self.btn_back.setToolTip(tr("back", lang))
-            self.btn_forward.setToolTip(tr("forward", lang))
-            self.btn_reload.setToolTip(tr("reload", lang))
+            self.btn_sidebar.setToolTip(f"{tr('sidebar_toggle', lang)} (Ctrl+B)")
+            self.btn_back.setToolTip(f"{tr('back', lang)} (Alt+Left)")
+            self.btn_forward.setToolTip(f"{tr('forward', lang)} (Alt+Right)")
+            self.btn_reload.setToolTip(f"{tr('reload', lang)} (F5)")
             self.btn_home.setToolTip(tr("home", lang))
-            self.btn_downloads.setToolTip(tr("downloads", lang))
+            self.btn_new_tab_top.setToolTip(f"{tr('new_tab', lang)} (Ctrl+T)")
+            self.btn_split.setToolTip(f"{tr('split_view', lang)} (Ctrl+Alt+S)")
+            self.btn_palette.setToolTip(f"{tr('command_palette', lang)} (Ctrl+K)")
+            self.btn_shot.setToolTip(f"{tr('screenshot', lang)} (Ctrl+Shift+S)")
+            self.btn_drawer.setToolTip(tr("notes_panel", lang))
+            self.btn_downloads.setToolTip(f"{tr('downloads', lang)} (Ctrl+J)")
             self.btn_extensions.setToolTip(tr("extensions", lang))
-            self.btn_settings.setToolTip(tr("settings", lang))
+            self.btn_settings.setToolTip(f"{tr('settings', lang)} (Ctrl+,)")
             self.btn_menu.setToolTip(tr("menu", lang))
+
+        if hasattr(self, "settings_overlay") and isinstance(
+            getattr(self.settings_overlay, "settings_widget", None), SettingsPageWidget
+        ):
+            self.settings_overlay.settings_widget.retranslate_ui(lang)
 
         # Sidebar left / right placement
         pos = getattr(cfg, "sidebar_position", "left")
@@ -4122,7 +4128,7 @@ class BrowserWindow(QMainWindow):
                 self.body_layout.removeWidget(self.sidebar)
                 self.body_layout.insertWidget(want_idx, self.sidebar)
 
-        # Toolbar button visibility
+        # Toolbar button order and visibility
         btn_map = {
             "back": getattr(self, "btn_back", None),
             "forward": getattr(self, "btn_forward", None),
@@ -4138,7 +4144,26 @@ class BrowserWindow(QMainWindow):
             "settings": getattr(self, "btn_settings", None),
             "menu": getattr(self, "btn_menu", None),
         }
-        enabled = set(getattr(cfg, "toolbar_buttons", list(btn_map.keys())))
+        order = list(getattr(cfg, "toolbar_buttons", list(btn_map.keys())))
+        enabled = set(order)
+        left_keys = {"back", "forward", "reload", "home"}
+        if hasattr(self, "nav_row") and hasattr(self, "omnibox"):
+            while self.nav_row.count():
+                self.nav_row.takeAt(0)
+            if self.btn_sidebar is not None:
+                self.nav_row.addWidget(self.btn_sidebar)
+            ordered_all = [k for k in order if k in btn_map] + [k for k in btn_map if k not in order]
+            for k in ordered_all:
+                if k in left_keys and btn_map[k] is not None:
+                    self.nav_row.addWidget(btn_map[k])
+            self.nav_row.addSpacing(8)
+            self.nav_row.addWidget(self.omnibox, 1)
+            self.nav_row.addSpacing(8)
+            for k in ordered_all:
+                if k not in left_keys and btn_map[k] is not None:
+                    self.nav_row.addWidget(btn_map[k])
+            if hasattr(self, "top_bar_divider"):
+                self.nav_row.addWidget(self.top_bar_divider)
         for key, widget in btn_map.items():
             if widget is not None:
                 widget.setVisible(key in enabled)
