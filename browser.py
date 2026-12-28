@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, quote_plus
 
 from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QRectF, QSize, Qt, QThread, QTimer, QUrl, QUrlQuery, Signal
-from PySide6.QtGui import QAction, QColor, QCursor, QFont, QIcon, QKeySequence, QPainterPath, QRegion, QShortcut
+from PySide6.QtGui import QAction, QColor, QCursor, QFont, QIcon, QKeySequence, QPainterPath, QPixmap, QRegion, QShortcut
 from PySide6.QtWebEngineCore import (
     QWebEngineCertificateError,
     QWebEngineLoadingInfo,
@@ -84,6 +84,7 @@ from theme import (
     load_m3_pixmap,
 )
 from widgets import (
+    Author404Overlay,
     AveorDevToolsPanel,
     AveorDevToolsWindow,
     CommandPalette,
@@ -92,6 +93,7 @@ from widgets import (
     ExtensionsPopover,
     HorizontalTabStrip,
     PasswordSaveBanner,
+    PawOverlayWidget,
     PermissionBanner,
     PopupBlockedBanner,
     RoundedWebContainer,
@@ -1054,6 +1056,8 @@ class BrowserWindow(QMainWindow):
 
         self.toast = ToastNotification(self.web_container)
         self.settings_overlay = SettingsOverlay(self.web_container)
+        self.author_404_overlay = Author404Overlay(self.web_container)
+        self.paw_overlay = PawOverlayWidget(self.window_frame)
 
         self.devtools_panel = AveorDevToolsPanel(self.config.theme_mode, self.config.accent_color, right_col)
         self.devtools_panel.popout_requested.connect(self._popout_devtools)
@@ -1767,7 +1771,14 @@ class BrowserWindow(QMainWindow):
         self.btn_settings.setIcon(load_m3_icon("settings", fg))
         self.btn_menu.setIcon(load_m3_icon("more", fg))
         self.btn_find_close.setIcon(load_m3_icon("close", muted, 12))
-        self.side_brand_icon.setPixmap(load_m3_pixmap("spark", fg, 19))
+        logo_path = BASE_DIR / "icons" / "aveor_logo.png"
+        if logo_path.exists():
+            pix = QPixmap(str(logo_path)).scaled(
+                24, 24, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+            )
+            self.side_brand_icon.setPixmap(pix)
+        else:
+            self.side_brand_icon.setPixmap(load_m3_pixmap("spark", fg, 19))
         self.btn_new_tab_side.setIcon(load_m3_icon("plus", p["on_primary"], 18))
         self.lbl_ws_icon.setPixmap(load_m3_pixmap("layers", muted, 17))
         self.lbl_ws_chevrons.setPixmap(load_m3_pixmap("chevrons", muted, 15))
@@ -3205,7 +3216,10 @@ class BrowserWindow(QMainWindow):
 
     def _on_url_entered(self):
         self.suggest_popup.hide()
-        self.navigate_to(self.url_bar.text())
+        raw = self.url_bar.text().strip()
+        if self._handle_search_command(raw):
+            return
+        self.navigate_to(raw)
 
     def _on_url_edited(self, text: str):
         q = text.strip()
@@ -3478,12 +3492,103 @@ class BrowserWindow(QMainWindow):
         if not (is_local_newtab_url(source_page.url()) or is_local_search_url(source_page.url())):
             return
         q = parse_qs(url.query(QUrl.ComponentFormattingOption.FullyEncoded)).get("q", [""])[0].strip()
+        if self._handle_search_command(q, source_page=source_page):
+            return
         target = self._search_url(q, source_page) if q else self._new_tab_url()
         # Defer setUrl until after acceptNavigationRequest returns False so Chromium does not abort the new navigation.
         QTimer.singleShot(
             0,
             lambda p=source_page, t=target: p.setUrl(t) if self._page_still_alive(p) else None,
         )
+
+    def _handle_search_command(self, query: str, source_page: QWebEnginePage | None = None) -> bool:
+        cmd = (query or "").strip().lower()
+        if cmd not in ("404", "matrix", "flip", "disco", "shut fuck up", "antigravity", "poli"):
+            return False
+
+        view = self.current_view()
+        target_page = source_page or (view.page() if view is not None else None)
+
+        if cmd == "shut fuck up":
+            for win in list(_OPEN_WINDOWS):
+                win.close()
+            app = QApplication.instance()
+            if app is not None:
+                QTimer.singleShot(50, app.quit)
+            return True
+
+        if cmd == "404":
+            img_path = BASE_DIR / "icons" / "author_404.png"
+            if hasattr(self, "author_404_overlay"):
+                self.author_404_overlay.show_image(str(img_path))
+            return True
+
+        if cmd == "poli":
+            if hasattr(self, "paw_overlay"):
+                self.paw_overlay.start_paws(self.config.accent_color)
+            return True
+
+        if cmd == "disco":
+            self._start_disco_mode()
+            return True
+
+        if target_page is None:
+            return True
+
+        if cmd == "flip":
+            target_page.runJavaScript(
+                "(function(){const r=document.documentElement;r.style.transition='transform 1.1s ease-in-out';"
+                "r.style.transform='rotate(360deg)';setTimeout(()=>{r.style.transition='';r.style.transform='';},1200);})();"
+            )
+            return True
+
+        if cmd == "antigravity":
+            target_page.runJavaScript(
+                "(function(){const els=document.querySelectorAll('div,p,a,img,h1,h2,h3,button,input,section,span');"
+                "els.forEach((el,i)=>{el.style.transition='transform 1.6s cubic-bezier(.2,.8,.2,1), opacity 1.5s';"
+                "const dx=(Math.sin(i*1.7)*260).toFixed(0);const rot=(Math.cos(i*2.3)*65).toFixed(0);"
+                "el.style.transform=`translate(${dx}px, -110vh) rotate(${rot}deg)`;el.style.opacity='0.1';});"
+                "setTimeout(()=>{els.forEach(el=>{el.style.transform='';el.style.opacity='';});},3200);})();"
+            )
+            self._show_toast("Antigravity!", "spark")
+            return True
+
+        if cmd == "matrix":
+            target_page.runJavaScript(
+                "(function(){if(document.getElementById('aveor-matrix'))return;"
+                "const c=document.createElement('canvas');c.id='aveor-matrix';"
+                "Object.assign(c.style,{position:'fixed',inset:'0',width:'100vw',height:'100vh',zIndex:'999999',pointerEvents:'auto'});"
+                "c.width=window.innerWidth;c.height=window.innerHeight;document.body.appendChild(c);"
+                "const ctx=c.getContext('2d');const cols=Math.floor(c.width/14);const drops=Array(cols).fill(1);"
+                "const iv=setInterval(()=>{ctx.fillStyle='rgba(0,0,0,0.08)';ctx.fillRect(0,0,c.width,c.height);"
+                "ctx.fillStyle='#22c55e';ctx.font='14px monospace';drops.forEach((y,i)=>{const ch=String.fromCharCode(0x30A0+Math.random()*96);"
+                "ctx.fillText(ch,i*14,y*14);if(y*14>c.height&&Math.random()>0.975)drops[i]=0;drops[i]++;});},45);"
+                "const stop=()=>{clearInterval(iv);c.remove();};c.onclick=stop;setTimeout(stop,9000);})();"
+            )
+            return True
+        return False
+
+    def _start_disco_mode(self):
+        colors = ["#ff2e63", "#38bdf8", "#a78bfa", "#34d399", "#fbbf24", "#d8c8fa"]
+        orig_accent = self.config.accent_color
+        state = {"step": 0}
+        if hasattr(self, "_disco_timer") and self._disco_timer.isActive():
+            self._disco_timer.stop()
+        self._disco_timer = QTimer(self)
+        self._disco_timer.setInterval(200)
+
+        def _tick():
+            if state["step"] >= 24:
+                self._disco_timer.stop()
+                self.config.accent_color = orig_accent
+                self._apply_visual_theme(self.config)
+                return
+            self.config.accent_color = colors[state["step"] % len(colors)]
+            self._apply_visual_theme(self.config)
+            state["step"] += 1
+
+        self._disco_timer.timeout.connect(_tick)
+        self._disco_timer.start()
 
     def handle_aveor_action(self, url: QUrl, source_page: QWebEnginePage | None = None):
         if source_page is None:

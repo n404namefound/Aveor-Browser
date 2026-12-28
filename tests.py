@@ -1430,6 +1430,42 @@ class BrowserTests(unittest.TestCase):
         pg.close()
         w.close()
 
+    def test_block5_search_commands_and_new_logo(self):
+        icons_dir = browser.BASE_DIR / "icons"
+        self.assertTrue((icons_dir / "aveor_logo.png").exists())
+        self.assertTrue((icons_dir / "author_404.png").exists())
+        self.assertTrue((icons_dir / "aveor.ico").exists())
+
+        w = BrowserWindow("about:blank")
+        self.assertFalse(w._handle_search_command("обычный запрос"))
+
+        # 404 shows Author404Overlay
+        self.assertTrue(w._handle_search_command("404"))
+        self.assertFalse(w.author_404_overlay.isHidden())
+        w.author_404_overlay.hide()
+
+        # Poli starts PawOverlayWidget
+        self.assertTrue(w._handle_search_command("Poli"))
+        self.assertFalse(w.paw_overlay.isHidden())
+        w.paw_overlay._timer.stop()
+        w.paw_overlay.hide()
+
+        # Disco changes accent via timer
+        self.assertTrue(w._handle_search_command("Disco"))
+        self.assertTrue(w._disco_timer.isActive())
+        w._disco_timer.stop()
+
+        # Matrix, Flip, Antigravity execute JS on active page
+        with patch.object(w.current_view().page(), "runJavaScript") as js_mock:
+            self.assertTrue(w._handle_search_command("Matrix"))
+            self.assertTrue(w._handle_search_command("Flip"))
+            self.assertTrue(w._handle_search_command("Antigravity"))
+            self.assertEqual(js_mock.call_count, 3)
+
+        # Shut fuck up closes windows & triggers quit
+        with patch.object(APP, "quit"):
+            self.assertTrue(w._handle_search_command("Shut fuck up"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

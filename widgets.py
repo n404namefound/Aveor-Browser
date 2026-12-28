@@ -2325,3 +2325,113 @@ class ToggleSwitch(QPushButton):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(knob_color)
         painter.drawEllipse(QRectF(knob_x, knob_y, knob_d, knob_d))
+
+
+class Author404Overlay(QFrame):
+    """Overlay showing the author 404 logo card on command '404'."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("FloatingCard")
+        self.setVisible(False)
+        self.setStyleSheet("background: rgba(10, 10, 12, 0.86); border-radius: 20px;")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 16, 20, 18)
+        lay.setSpacing(10)
+
+        top = QHBoxLayout()
+        lbl_cap = QLabel("404 — Name found", self)
+        lbl_cap.setStyleSheet("color: #f1f0f3; font-weight: 600; font-size: 13px; border: none; background: transparent;")
+        btn_close = QPushButton("×", self)
+        btn_close.setFixedSize(26, 26)
+        btn_close.setStyleSheet("background: rgba(255,255,255,0.1); color: #f1f0f3; border-radius: 13px; font-size: 15px; border: none;")
+        btn_close.clicked.connect(self.hide)
+        top.addWidget(lbl_cap, 1)
+        top.addWidget(btn_close)
+        lay.addLayout(top)
+
+        self.img_lbl = QLabel(self)
+        self.img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.img_lbl.setStyleSheet("border: none; background: transparent;")
+        lay.addWidget(self.img_lbl, 1)
+
+    def show_image(self, image_path: str):
+        pix = QPixmap(image_path)
+        if not pix.isNull():
+            self.img_lbl.setPixmap(
+                pix.scaled(520, 380, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            )
+        parent = self.parentWidget()
+        if parent is not None:
+            w, h = min(580, max(340, parent.width() - 60)), min(440, max(260, parent.height() - 60))
+            self.resize(w, h)
+            self.move((parent.width() - w) // 2, (parent.height() - h) // 2)
+        self.setVisible(True)
+        self.raise_()
+
+
+class PawOverlayWidget(QWidget):
+    """Animated paw prints walking across the browser window for command 'Poli'."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setVisible(False)
+        self._paws: list[tuple[float, float, float, float]] = []  # x, y, angle_deg, alpha
+        self._step_idx = 0
+        self._timer = QTimer(self)
+        self._timer.setInterval(180)
+        self._timer.timeout.connect(self._tick)
+
+    def start_paws(self, accent: str = "#d8c8fa"):
+        self._accent = accent
+        self._paws.clear()
+        self._step_idx = 0
+        parent = self.parentWidget()
+        if parent is not None:
+            self.setGeometry(0, 0, parent.width(), parent.height())
+        self.setVisible(True)
+        self.raise_()
+        self._timer.start()
+
+    def _tick(self):
+        w, h = max(1, self.width()), max(1, self.height())
+        if self._step_idx < 18:
+            t = self._step_idx / 17.0
+            base_x = 60 + t * (w - 120)
+            base_y = h - 70 - t * (h - 140)
+            offset = 18 if self._step_idx % 2 == 0 else -18
+            self._paws.append((base_x + offset, base_y - offset * 0.5, -35.0, 1.0))
+            self._step_idx += 1
+        updated = []
+        for x, y, ang, a in self._paws:
+            na = a - 0.055
+            if na > 0.02:
+                updated.append((x, y, ang, na))
+        self._paws = updated
+        self.update()
+        if self._step_idx >= 18 and not self._paws:
+            self._timer.stop()
+            self.setVisible(False)
+
+    def paintEvent(self, event):
+        if not self._paws:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        base_col = QColor(getattr(self, "_accent", "#d8c8fa"))
+        for x, y, ang, alpha in self._paws:
+            painter.save()
+            painter.translate(x, y)
+            painter.rotate(ang)
+            col = QColor(base_col)
+            col.setAlphaF(max(0.0, min(1.0, alpha)))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(col)
+            # Main pad
+            painter.drawEllipse(QRectF(-9, -4, 18, 14))
+            # Four toe beans
+            for tx, ty in ((-10, -11), (-4, -15), (4, -15), (10, -11)):
+                painter.drawEllipse(QRectF(tx - 3.2, ty - 3.8, 6.4, 7.6))
+            painter.restore()
