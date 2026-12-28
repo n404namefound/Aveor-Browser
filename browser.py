@@ -60,6 +60,8 @@ import config as app_config
 from downloads_dialog import DownloadsDialog
 from extensions import ExtensionManager
 from history_dialog import HistoryDialog, HistoryPageWidget
+from i18n import tr
+from power_tools import AutomationManager, SiteScheduler, StatsManager
 from security_data import DomainRulesManager, PasswordManager
 from settings_dialog import OnboardingDialog, OnboardingPageWidget, SettingsDialog, SettingsPageWidget
 from suggestions import HistoryManager, SuggestWorker, get_cached_suggestions
@@ -302,6 +304,9 @@ class BrowserWindow(QMainWindow):
         self.history_mgr = HistoryManager()
         self.password_mgr = PasswordManager()
         self.domain_rules = DomainRulesManager()
+        self.automation_mgr = AutomationManager()
+        self.scheduler = SiteScheduler()
+        self.stats_mgr = StatsManager()
         self.downloads_dlg = DownloadsDialog(self)
 
         self._pinned: set[QWebEngineView] = set()
@@ -362,6 +367,13 @@ class BrowserWindow(QMainWindow):
         self._autosave_timer.timeout.connect(self._save_current_session)
         if self._manage_session:
             self._autosave_timer.start()
+            self.stats_mgr.record_launch()
+
+        self._scheduler_timer = QTimer(self)
+        self._scheduler_timer.setInterval(15000)
+        self._scheduler_timer.timeout.connect(self._check_scheduled_sites)
+        if self._manage_session:
+            self._scheduler_timer.start()
 
         self.setAcceptDrops(True)
         self.setWindowFlags(
@@ -1712,6 +1724,7 @@ class BrowserWindow(QMainWindow):
         self._apply_web_settings()
         self.ext_manager.apply(cfg.enabled_extensions, self._effective_adblock_whitelist(cfg))
         self._apply_visual_theme(cfg)
+        self._apply_ui_builder_and_locale(cfg)
 
         self._rebuild_bookmarks()
         self._rebuild_workspaces()
@@ -2220,6 +2233,7 @@ class BrowserWindow(QMainWindow):
         widget.factory_reset_requested.connect(
             lambda: (self.settings_overlay.close_overlay(), self.perform_factory_reset())
         )
+        widget.macro_run_requested.connect(self.run_automation_macro)
         widget.close_requested.connect(self.settings_overlay.close_overlay)
         if sec:
             widget.select_section(sec)
@@ -3417,6 +3431,8 @@ class BrowserWindow(QMainWindow):
 
     def _on_request_blocked(self, site_key: str, req_host: str):
         self._blocked_by_host[site_key] = self._blocked_by_host.get(site_key, 0) + 1
+        if hasattr(self, "stats_mgr"):
+            self.stats_mgr.record_blocked(1)
         QTimer.singleShot(0, self._refresh_shield_counter_safe)
 
     def _refresh_shield_counter_safe(self):
@@ -3497,6 +3513,7 @@ class BrowserWindow(QMainWindow):
             "recentSites": self.history_mgr.top_sites(limit=5),
             "accent": self.config.accent_color,
             "mode": self.config.theme_mode,
+            "lang": getattr(self.config, "language", "ru"),
         }
         view.page().runJavaScript(f"window.renderAveorData && window.renderAveorData({json.dumps(payload, ensure_ascii=False)});")
 
@@ -3929,6 +3946,8 @@ class BrowserWindow(QMainWindow):
                 self._zenit_queries.pop(page, None)
             if not is_local_newtab_url(cur_url) and not is_local_search_url(cur_url) and not self.incognito:
                 self.history_mgr.add(view.title(), cur_url.toString())
+                if cur_url.scheme() in ("http", "https") and hasattr(self, "stats_mgr"):
+                    self.stats_mgr.record_page(cur_url.host())
             if cur_url.scheme() in ("http", "https"):
                 self._apply_domain_rule_to_view(view)
                 if not self.incognito and getattr(self.config, "password_autofill", True):
@@ -4042,6 +4061,87 @@ class BrowserWindow(QMainWindow):
             self._show_toast(f"Пароль для {domain} сохранён", "lock")
         except Exception:
             pass
+
+    def _check_scheduled_sites(self):
+        if not hasattr(self, "scheduler"):
+            return
+        self.scheduler.load()
+        for task in self.scheduler.due_tasks():
+            url = task.get("url", "")
+            if url:
+                self.add_new_tab(QUrl.fromUserInput(url), label=task.get("title") or "Расписание", switch=True)
+                self._show_toast(f"По расписанию: {task.get('title') or url}", "spark")
+
+    def run_automation_macro(self, macro: dict):
+        view = self.current_view()
+        if view is None or not macro:
+            return
+        target = (macro.get("target_url") or "").strip()
+        steps = macro.get("steps") or []
+        js = AutomationManager.build_steps_js(steps)
+        if target and not view.url().toString().startswith(target):
+            def _after_load(ok: bool):
+                try:
+                    view.loadFinished.disconnect(_after_load)
+                except (RuntimeError, TypeError):
+                    pass
+                if ok:
+                    view.page().runJavaScript(js)
+            view.loadFinished.connect(_after_load)
+            view.setUrl(QUrl.fromUserInput(target))
+        else:
+            view.page().runJavaScript(js)
+        self._show_toast(f"Сценарий запущен: {macro.get('name', '')}", "play")
+
+    def _apply_ui_builder_and_locale(self, cfg: BrowserConfig):
+        lang = getattr(cfg, "language", "ru")
+        if hasattr(self, "url_bar"):
+            self.url_bar.setPlaceholderText(tr("search_placeholder", lang))
+        if hasattr(self, "btn_new_tab_side"):
+            self.btn_new_tab_side.setText("" if cfg.sidebar_compact else f" {tr('new_tab', lang)}")
+        if hasattr(self, "lbl_tabs"):
+            self.lbl_tabs.setText(tr("tabs_title", lang))
+        if hasattr(self, "lbl_ws_header"):
+            self.lbl_ws_header.setText(tr("workspace_title", lang))
+        if hasattr(self, "btn_back"):
+            self.btn_back.setToolTip(tr("back", lang))
+            self.btn_forward.setToolTip(tr("forward", lang))
+            self.btn_reload.setToolTip(tr("reload", lang))
+            self.btn_home.setToolTip(tr("home", lang))
+            self.btn_downloads.setToolTip(tr("downloads", lang))
+            self.btn_extensions.setToolTip(tr("extensions", lang))
+            self.btn_settings.setToolTip(tr("settings", lang))
+            self.btn_menu.setToolTip(tr("menu", lang))
+
+        # Sidebar left / right placement
+        pos = getattr(cfg, "sidebar_position", "left")
+        if hasattr(self, "body_layout") and hasattr(self, "sidebar"):
+            idx = self.body_layout.indexOf(self.sidebar)
+            want_idx = 0 if pos == "left" else 1
+            if idx != -1 and idx != want_idx:
+                self.body_layout.removeWidget(self.sidebar)
+                self.body_layout.insertWidget(want_idx, self.sidebar)
+
+        # Toolbar button visibility
+        btn_map = {
+            "back": getattr(self, "btn_back", None),
+            "forward": getattr(self, "btn_forward", None),
+            "reload": getattr(self, "btn_reload", None),
+            "home": getattr(self, "btn_home", None),
+            "new_tab": getattr(self, "btn_new_tab_top", None),
+            "split": getattr(self, "btn_split", None),
+            "palette": getattr(self, "btn_palette", None),
+            "screenshot": getattr(self, "btn_shot", None),
+            "notes": getattr(self, "btn_drawer", None),
+            "downloads": getattr(self, "btn_downloads", None),
+            "extensions": getattr(self, "btn_extensions", None),
+            "settings": getattr(self, "btn_settings", None),
+            "menu": getattr(self, "btn_menu", None),
+        }
+        enabled = set(getattr(cfg, "toolbar_buttons", list(btn_map.keys())))
+        for key, widget in btn_map.items():
+            if widget is not None:
+                widget.setVisible(key in enabled)
 
     def _update_nav_buttons(self, view: QWebEngineView):
         history = view.history()

@@ -28,6 +28,8 @@ hiddenimports = [
     "downloads_dialog",
     "extensions",
     "history_dialog",
+    "i18n",
+    "power_tools",
     "register_windows",
     "security_data",
     "settings_dialog",

@@ -86,6 +86,21 @@ class BrowserConfig:
     shape_style: str = "expressive"  # "expressive", "balanced", "sharp"
     density: str = "compact"  # "comfortable", "compact"
     font_size: int = 12
+    language: str = "ru"
+    sidebar_position: str = "left"
+    toolbar_buttons: list[str] = field(
+        default_factory=lambda: [
+            "back",
+            "forward",
+            "reload",
+            "home",
+            "bookmarks_bar",
+            "downloads",
+            "extensions",
+            "settings",
+            "menu",
+        ]
+    )
     ui_version: int = 3
     yandex_to_google: bool = False
     newtab_wallpaper: str = "aurora"

@@ -1366,6 +1366,61 @@ class BrowserTests(unittest.TestCase):
         self.assertTrue((td / "domain_rules.json").exists())
         w.close()
 
+    def test_block3_block4_power_tools_ui_builder_and_i18n(self):
+        from datetime import datetime
+        import i18n
+        import power_tools
+
+        # 1) AutomationManager
+        am = power_tools.AutomationManager()
+        macro = am.add_macro(
+            "Fill & Click",
+            "https://example.com",
+            [{"type": "fill", "selector": "#q", "value": "aveor"}, {"type": "click", "selector": "#go"}],
+        )
+        self.assertEqual(len(am.list_macros()), 1)
+        js = power_tools.AutomationManager.build_steps_js(macro["steps"])
+        self.assertIn("#q", js)
+        self.assertTrue(am.delete_macro(macro["id"]))
+
+        # 2) SiteScheduler due once per day
+        sched = power_tools.SiteScheduler()
+        t = sched.add_task("https://news.ycombinator.com", "09:30", "HN")
+        dt = datetime(2026, 12, 28, 9, 30)
+        due1 = sched.due_tasks(now=dt)
+        self.assertEqual(len(due1), 1)
+        self.assertEqual(due1[0]["id"], t["id"])
+        due2 = sched.due_tasks(now=dt)
+        self.assertEqual(len(due2), 0)
+
+        # 3) StatsManager & Diagnostics
+        sm = power_tools.StatsManager()
+        sm.record_launch()
+        sm.record_page("www.python.org")
+        sm.record_page("python.org")
+        sm.record_blocked(3)
+        self.assertEqual(sm.data["launches"], 1)
+        self.assertEqual(sm.data["pages_loaded"], 2)
+        self.assertEqual(sm.top_domains(1)[0], ("python.org", 2))
+        diag = power_tools.run_diagnostics(check_network=False)
+        self.assertEqual(diag["app_version"], "1.1.0")
+        self.assertIn("МБ", diag["profile_size_mb"])
+
+        # 4) i18n + UI Builder (sidebar right + toolbar buttons + English)
+        self.assertEqual(i18n.tr("settings", "en"), "Settings")
+        w = BrowserWindow("about:blank")
+        w.config.language = "en"
+        w.config.sidebar_position = "right"
+        w.config.toolbar_buttons = ["back", "settings", "menu"]
+        w.apply_config(w.config)
+        self.assertEqual(w.url_bar.placeholderText(), "Search with Zenit or enter URL")
+        self.assertEqual(w.body_layout.indexOf(w.sidebar), 1)
+        self.assertFalse(w.btn_back.isHidden())
+        self.assertTrue(w.btn_forward.isHidden())
+        self.assertTrue(w.btn_downloads.isHidden())
+        self.assertFalse(w.btn_settings.isHidden())
+        w.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

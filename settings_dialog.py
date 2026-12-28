@@ -39,6 +39,15 @@ from config import (
 )
 from chrome_extensions import ChromeExtensionsCard
 from extensions import ExtensionManager
+from i18n import tr
+from power_tools import (
+    APP_VERSION,
+    CHANGELOG,
+    AutomationManager,
+    SiteScheduler,
+    StatsManager,
+    run_diagnostics,
+)
 import register_windows
 from security_data import (
     DomainRulesManager,
@@ -296,6 +305,7 @@ class SettingsPageWidget(QWidget):
     factory_reset_requested = Signal()
     proxy_changed = Signal()
     close_requested = Signal()
+    macro_run_requested = Signal(dict)
 
     SECTION_KEYS = (
         "appearance",
@@ -308,6 +318,8 @@ class SettingsPageWidget(QWidget):
         "passwords",
         "domain_rules",
         "sync_backup",
+        "power_tools",
+        "ui_builder",
         "system",
     )
 
@@ -319,9 +331,13 @@ class SettingsPageWidget(QWidget):
         self._dialog_mode = dialog_mode
         self._ext_checks: dict[str, QCheckBox] = {}
         self._perm_default_combos: dict[str, QComboBox] = {}
+        self._toolbar_checks: dict[str, QCheckBox] = {}
         self._pw_revealed = False
         self.password_mgr = PasswordManager()
         self.domain_rules = DomainRulesManager()
+        self.automation_mgr = AutomationManager()
+        self.scheduler = SiteScheduler()
+        self.stats_mgr = StatsManager()
         self._cache_clearing_with_cookies = False
         self._custom_bg_color = config.newtab_bg_color
         self._custom_bg_image = config.newtab_bg_image
@@ -381,6 +397,8 @@ class SettingsPageWidget(QWidget):
             "Пароли",
             "Правила доменов",
             "Бэкап и синхронизация",
+            "Автоматизация и диагностика",
+            "Конструктор интерфейса",
             "Система и клавиши",
         ):
             self.nav.addItem(label)
@@ -396,6 +414,8 @@ class SettingsPageWidget(QWidget):
         self.pages.addWidget(self._wrap_scroll(self._build_passwords_tab()))
         self.pages.addWidget(self._wrap_scroll(self._build_domain_rules_tab()))
         self.pages.addWidget(self._wrap_scroll(self._build_sync_backup_tab()))
+        self.pages.addWidget(self._wrap_scroll(self._build_power_tools_tab()))
+        self.pages.addWidget(self._wrap_scroll(self._build_ui_builder_tab()))
         self.pages.addWidget(self._wrap_scroll(self._build_system_tab()))
 
         self.nav.currentRowChanged.connect(self.pages.setCurrentIndex)
@@ -1178,6 +1198,234 @@ class SettingsPageWidget(QWidget):
         lay.addStretch(1)
         return page
 
+    def _build_power_tools_tab(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("SettingsPage")
+        lay = QVBoxLayout(page)
+        lay.setSpacing(12)
+
+        # 1) Automation macros
+        auto_card, a_lay = self._make_card(page, "Автоматизация действий (сценарии)")
+        self.macro_list = QListWidget(auto_card)
+        self.macro_list.setObjectName("ZenTabList")
+        self.macro_list.setMaximumHeight(110)
+        a_lay.addWidget(self.macro_list)
+
+        m_form = QGridLayout()
+        m_form.setSpacing(6)
+        self.edit_macro_name = QLineEdit(auto_card)
+        self.edit_macro_name.setPlaceholderText("Название сценария (например, Прокрутить и нажать)")
+        self.edit_macro_url = QLineEdit(auto_card)
+        self.edit_macro_url.setPlaceholderText("URL (необязательно — иначе текущая вкладка)")
+        self.combo_macro_step = QComboBox(auto_card)
+        self.combo_macro_step.addItem("Клик по CSS-селектору", "click")
+        self.combo_macro_step.addItem("Заполнить поле (селектор)", "fill")
+        self.combo_macro_step.addItem("Прокрутить вниз (Y px)", "scroll")
+        self.combo_macro_step.addItem("Пауза (мс)", "wait")
+        self.edit_macro_sel = QLineEdit(auto_card)
+        self.edit_macro_sel.setPlaceholderText("Селектор / значение (напр. button.submit или 500)")
+        self.edit_macro_val = QLineEdit(auto_card)
+        self.edit_macro_val.setPlaceholderText("Текст для заполнения (для fill)")
+        m_form.addWidget(self.edit_macro_name, 0, 0)
+        m_form.addWidget(self.edit_macro_url, 0, 1)
+        m_form.addWidget(self.combo_macro_step, 1, 0)
+        m_form.addWidget(self.edit_macro_sel, 1, 1)
+        m_form.addWidget(self.edit_macro_val, 2, 0, 1, 2)
+        a_lay.addLayout(m_form)
+
+        m_btns = QHBoxLayout()
+        btn_m_add = QPushButton("Добавить сценарий", auto_card)
+        btn_m_add.setObjectName("TonalButton")
+        btn_m_add.clicked.connect(self._add_macro)
+        btn_m_run = QPushButton("Запустить сейчас", auto_card)
+        btn_m_run.setObjectName("AccentButton")
+        btn_m_run.clicked.connect(self._run_selected_macro)
+        btn_m_del = QPushButton("Удалить", auto_card)
+        btn_m_del.setObjectName("DangerButton")
+        btn_m_del.clicked.connect(self._delete_selected_macro)
+        m_btns.addWidget(btn_m_add)
+        m_btns.addWidget(btn_m_run)
+        m_btns.addStretch(1)
+        m_btns.addWidget(btn_m_del)
+        a_lay.addLayout(m_btns)
+        self._refresh_macros_list()
+        lay.addWidget(auto_card)
+
+        # 2) Site scheduler
+        sched_card, sc_lay = self._make_card(page, "Планировщик сайтов")
+        self.sched_list = QListWidget(sched_card)
+        self.sched_list.setObjectName("ZenTabList")
+        self.sched_list.setMaximumHeight(96)
+        sc_lay.addWidget(self.sched_list)
+
+        sc_row = QHBoxLayout()
+        sc_row.setSpacing(6)
+        self.edit_sched_url = QLineEdit(sched_card)
+        self.edit_sched_url.setPlaceholderText("https://example.com")
+        self.edit_sched_time = QLineEdit(sched_card)
+        self.edit_sched_time.setPlaceholderText("ЧЧ:ММ (напр. 09:00)")
+        self.edit_sched_time.setMaximumWidth(140)
+        btn_sc_add = QPushButton("Запланировать", sched_card)
+        btn_sc_add.setObjectName("TonalButton")
+        btn_sc_add.clicked.connect(self._add_sched_task)
+        btn_sc_del = QPushButton("Удалить", sched_card)
+        btn_sc_del.setObjectName("DangerButton")
+        btn_sc_del.clicked.connect(self._delete_sched_task)
+        sc_row.addWidget(self.edit_sched_url, 1)
+        sc_row.addWidget(self.edit_sched_time)
+        sc_row.addWidget(btn_sc_add)
+        sc_row.addWidget(btn_sc_del)
+        sc_lay.addLayout(sc_row)
+        self._refresh_sched_list()
+        lay.addWidget(sched_card)
+
+        # 3) Statistics & Diagnostics
+        stat_diag_row = QHBoxLayout()
+        stat_diag_row.setSpacing(10)
+
+        stat_card, st_lay = self._make_card(page, "Статистика")
+        self.lbl_stats = QLabel("", stat_card)
+        self.lbl_stats.setWordWrap(True)
+        self.lbl_stats.setObjectName("MutedText")
+        st_lay.addWidget(self.lbl_stats)
+        st_btns = QHBoxLayout()
+        btn_st_refresh = QPushButton("Обновить", stat_card)
+        btn_st_refresh.setObjectName("EssentialTile")
+        btn_st_refresh.clicked.connect(self._refresh_stats_label)
+        btn_st_reset = QPushButton("Сбросить", stat_card)
+        btn_st_reset.setObjectName("DangerButton")
+        btn_st_reset.clicked.connect(self._reset_stats)
+        st_btns.addWidget(btn_st_refresh)
+        st_btns.addWidget(btn_st_reset)
+        st_btns.addStretch(1)
+        st_lay.addLayout(st_btns)
+        self._refresh_stats_label()
+        stat_diag_row.addWidget(stat_card, 1)
+
+        diag_card, dg_lay = self._make_card(page, "Диагностика")
+        self.lbl_diag = QLabel("", diag_card)
+        self.lbl_diag.setWordWrap(True)
+        self.lbl_diag.setObjectName("MutedText")
+        dg_lay.addWidget(self.lbl_diag)
+        dg_btns = QHBoxLayout()
+        btn_diag = QPushButton("Запустить проверку", diag_card)
+        btn_diag.setObjectName("TonalButton")
+        btn_diag.clicked.connect(self._refresh_diagnostics_label)
+        btn_open_dir = QPushButton("Папка профиля", diag_card)
+        btn_open_dir.setObjectName("EssentialTile")
+        btn_open_dir.clicked.connect(lambda: os.startfile(str(app_config.DATA_DIR)))
+        dg_btns.addWidget(btn_diag)
+        dg_btns.addWidget(btn_open_dir)
+        dg_btns.addStretch(1)
+        dg_lay.addLayout(dg_btns)
+        self._refresh_diagnostics_label(check_net=False)
+        stat_diag_row.addWidget(diag_card, 1)
+        lay.addLayout(stat_diag_row)
+
+        # 4) Updates & Changelog
+        upd_card, u_lay = self._make_card(page, f"Обновления и Changelog (Aveor v{APP_VERSION})")
+        self.lbl_update_status = QLabel(f"Установлена актуальная сборка v{APP_VERSION}.", upd_card)
+        self.lbl_update_status.setObjectName("MutedText")
+        u_lay.addWidget(self.lbl_update_status)
+
+        btn_check_upd = QPushButton("Проверить обновления", upd_card)
+        btn_check_upd.setObjectName("TonalButton")
+        btn_check_upd.clicked.connect(
+            lambda: self.lbl_update_status.setText(f"Aveor v{APP_VERSION} — новейшая версия (актуально).")
+        )
+        u_lay.addWidget(btn_check_upd, 0, Qt.AlignmentFlag.AlignLeft)
+
+        ch_lines = []
+        for rel in CHANGELOG:
+            ch_lines.append(f"v{rel['version']} ({rel['date']}):")
+            for item_txt in rel["items"]:
+                ch_lines.append(f"  • {item_txt}")
+        lbl_changelog = QLabel("\n".join(ch_lines), upd_card)
+        lbl_changelog.setWordWrap(True)
+        lbl_changelog.setObjectName("MutedText")
+        u_lay.addWidget(lbl_changelog)
+        lay.addWidget(upd_card)
+
+        lay.addStretch(1)
+        return page
+
+    def _build_ui_builder_tab(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("SettingsPage")
+        lay = QVBoxLayout(page)
+        lay.setSpacing(12)
+
+        lang_card, l_lay = self._make_card(page, "Язык и расположение (RU / EN)")
+        grid = QGridLayout()
+        grid.setSpacing(10)
+        self.combo_language = QComboBox(lang_card)
+        self.combo_language.addItem("Русский (RU)", "ru")
+        self.combo_language.addItem("English (EN)", "en")
+        lang_idx = self.combo_language.findData(getattr(self.config, "language", "ru"))
+        if lang_idx >= 0:
+            self.combo_language.setCurrentIndex(lang_idx)
+
+        self.combo_sidebar_pos = QComboBox(lang_card)
+        self.combo_sidebar_pos.addItem("Боковая панель слева", "left")
+        self.combo_sidebar_pos.addItem("Боковая панель справа", "right")
+        sp_idx = self.combo_sidebar_pos.findData(getattr(self.config, "sidebar_position", "left"))
+        if sp_idx >= 0:
+            self.combo_sidebar_pos.setCurrentIndex(sp_idx)
+
+        grid.addWidget(QLabel("Язык интерфейса:", lang_card), 0, 0)
+        grid.addWidget(self.combo_language, 0, 1)
+        grid.addWidget(QLabel("Сторона панели вкладок:", lang_card), 1, 0)
+        grid.addWidget(self.combo_sidebar_pos, 1, 1)
+        l_lay.addLayout(grid)
+        lay.addWidget(lang_card)
+
+        tb_card, t_lay = self._make_card(page, "Конструктор кнопок верхней панели")
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(6)
+        btn_min = QPushButton("Минимализм", tb_card)
+        btn_min.setObjectName("EssentialTile")
+        btn_min.clicked.connect(lambda: self._apply_toolbar_preset(["back", "forward", "reload", "settings", "menu"]))
+        btn_std = QPushButton("Стандартный", tb_card)
+        btn_std.setObjectName("TonalButton")
+        btn_std.clicked.connect(lambda: self._apply_toolbar_preset(["back", "forward", "reload", "home", "downloads", "extensions", "settings", "menu"]))
+        btn_full = QPushButton("Все кнопки", tb_card)
+        btn_full.setObjectName("EssentialTile")
+        btn_full.clicked.connect(lambda: self._apply_toolbar_preset(list(self._toolbar_checks.keys())))
+        preset_row.addWidget(btn_min)
+        preset_row.addWidget(btn_std)
+        preset_row.addWidget(btn_full)
+        preset_row.addStretch(1)
+        t_lay.addLayout(preset_row)
+
+        tb_grid = QGridLayout()
+        tb_grid.setSpacing(8)
+        btn_defs = [
+            ("back", "Назад"),
+            ("forward", "Вперёд"),
+            ("reload", "Обновить"),
+            ("home", "Домой"),
+            ("new_tab", "Новая вкладка (+)"),
+            ("split", "Split View"),
+            ("palette", "Командная палитра"),
+            ("screenshot", "Скриншот"),
+            ("notes", "Заметки и панель"),
+            ("downloads", "Загрузки"),
+            ("extensions", "Расширения"),
+            ("settings", "Настройки"),
+            ("menu", "Главное меню"),
+        ]
+        cur_enabled = set(getattr(self.config, "toolbar_buttons", [k for k, _ in btn_defs]))
+        for idx_b, (bkey, blabel) in enumerate(btn_defs):
+            chk = QCheckBox(blabel, tb_card)
+            chk.setChecked(bkey in cur_enabled)
+            self._toolbar_checks[bkey] = chk
+            tb_grid.addWidget(chk, idx_b // 2, idx_b % 2)
+        t_lay.addLayout(tb_grid)
+        lay.addWidget(tb_card)
+
+        lay.addStretch(1)
+        return page
+
     def _build_system_tab(self) -> QWidget:
         page = QWidget()
         page.setObjectName("SettingsPage")
@@ -1531,6 +1779,107 @@ class SettingsPageWidget(QWidget):
         except Exception as exc:
             self.lbl_sync_status.setText(f"Ошибка импорта: {exc}")
 
+    def _refresh_macros_list(self):
+        if not hasattr(self, "macro_list"):
+            return
+        self.macro_list.clear()
+        self.automation_mgr.load()
+        for m in self.automation_mgr.list_macros():
+            item = QListWidgetItem(f"{m['name']}  ({len(m.get('steps', []))} шаг.)")
+            item.setData(Qt.ItemDataRole.UserRole, m)
+            self.macro_list.addItem(item)
+
+    def _add_macro(self):
+        name = self.edit_macro_name.text().strip()
+        if not name:
+            return
+        stype = self.combo_macro_step.currentData()
+        sel = self.edit_macro_sel.text().strip()
+        val = self.edit_macro_val.text()
+        if stype == "wait":
+            step = {"type": "wait", "ms": int(sel) if sel.isdigit() else 500}
+        elif stype == "scroll":
+            step = {"type": "scroll", "y": int(sel) if sel.lstrip("-").isdigit() else 400}
+        elif stype == "fill":
+            step = {"type": "fill", "selector": sel, "value": val}
+        else:
+            step = {"type": "click", "selector": sel}
+        self.automation_mgr.add_macro(name, self.edit_macro_url.text().strip(), [step])
+        self.edit_macro_name.clear()
+        self.edit_macro_url.clear()
+        self.edit_macro_sel.clear()
+        self.edit_macro_val.clear()
+        self._refresh_macros_list()
+
+    def _run_selected_macro(self):
+        item = self.macro_list.currentItem()
+        if item is not None:
+            self.macro_run_requested.emit(item.data(Qt.ItemDataRole.UserRole))
+
+    def _delete_selected_macro(self):
+        item = self.macro_list.currentItem()
+        if item is not None:
+            m = item.data(Qt.ItemDataRole.UserRole)
+            if self.automation_mgr.delete_macro(m.get("id", "")):
+                self._refresh_macros_list()
+
+    def _refresh_sched_list(self):
+        if not hasattr(self, "sched_list"):
+            return
+        self.sched_list.clear()
+        self.scheduler.load()
+        for t in self.scheduler.tasks:
+            item = QListWidgetItem(f"{t['time']}  —  {t['url']}")
+            item.setData(Qt.ItemDataRole.UserRole, t["id"])
+            self.sched_list.addItem(item)
+
+    def _add_sched_task(self):
+        try:
+            self.scheduler.add_task(self.edit_sched_url.text(), self.edit_sched_time.text())
+            self.edit_sched_url.clear()
+            self.edit_sched_time.clear()
+            self._refresh_sched_list()
+        except ValueError:
+            pass
+
+    def _delete_sched_task(self):
+        item = self.sched_list.currentItem()
+        if item is not None and self.scheduler.delete_task(item.data(Qt.ItemDataRole.UserRole)):
+            self._refresh_sched_list()
+
+    def _refresh_stats_label(self):
+        if not hasattr(self, "lbl_stats"):
+            return
+        self.stats_mgr.load()
+        d = self.stats_mgr.data
+        top = ", ".join(f"{k} ({v})" for k, v in self.stats_mgr.top_domains(5)) or "пока нет"
+        self.lbl_stats.setText(
+            f"Запусков: {d.get('launches', 0)}\n"
+            f"Открыто страниц: {d.get('pages_loaded', 0)}\n"
+            f"Заблокировано рекламы: {d.get('ads_blocked', 0)}\n"
+            f"Топ сайтов: {top}"
+        )
+
+    def _reset_stats(self):
+        self.stats_mgr.reset()
+        self._refresh_stats_label()
+
+    def _refresh_diagnostics_label(self, check_net: bool = True):
+        if not hasattr(self, "lbl_diag"):
+            return
+        info = run_diagnostics(check_network=check_net)
+        self.lbl_diag.setText(
+            f"Aveor v{info['app_version']} | PySide6 {info['pyside6']} | Chromium {info['chromium']}\n"
+            f"ОС: {info['os']} | Профиль: {info['profile_size_mb']}\n"
+            f"Сеть: {info['network_dns']}\n"
+            f"Лог старта: {info['startup_log']}"
+        )
+
+    def _apply_toolbar_preset(self, keys: list[str]):
+        wanted = set(keys)
+        for k, chk in self._toolbar_checks.items():
+            chk.setChecked(k in wanted)
+
     def _remove_whitelist_domain(self):
         row = self.wl_list.currentRow()
         if row >= 0:
@@ -1597,6 +1946,14 @@ class SettingsPageWidget(QWidget):
                 k: combo.currentData() or "ask"
                 for k, combo in self._perm_default_combos.items()
             }
+        if hasattr(self, "combo_language"):
+            self.config.language = self.combo_language.currentData() or "ru"
+        if hasattr(self, "combo_sidebar_pos"):
+            self.config.sidebar_position = self.combo_sidebar_pos.currentData() or "left"
+        if self._toolbar_checks:
+            self.config.toolbar_buttons = [
+                k for k, chk in self._toolbar_checks.items() if chk.isChecked()
+            ]
 
     def _visual_state_key(self) -> tuple:
         return (

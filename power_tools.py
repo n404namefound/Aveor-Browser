@@ -1,0 +1,308 @@
+"""Автоматизация действий, планировщик сайтов, статистика, диагностика и changelog Aveor."""
+from __future__ import annotations
+
+from datetime import datetime
+import json
+from pathlib import Path
+import platform
+import socket
+import sys
+import uuid
+
+from PySide6 import __version__ as PYSIDE_VERSION
+from PySide6.QtWebEngineCore import qWebEngineChromiumVersion
+
+import config as app_config
+
+APP_VERSION = "1.1.0"
+
+CHANGELOG: list[dict[str, object]] = [
+    {
+        "version": "1.1.0",
+        "date": "2026-12-28",
+        "items": [
+            "Клонирование вкладок (Ctrl+Shift+D), история закрытых окон (Ctrl+Alt+N) и восстановление после сбоя",
+            "Плавающий режим окна (Ctrl+Alt+F) и drag-and-drop вкладок, ссылок и файлов",
+            "Менеджер паролей (DPAPI/PBKDF2), правила для доменов и политики разрешений по умолчанию",
+            "Резервное копирование профиля (.zip) и зашифрованная синхронизация (.aveor)",
+            "Автоматизация действий, планировщик сайтов, статистика и диагностика системы",
+            "Конструктор интерфейса, локализация RU/EN и пасхалки/команды поиска",
+            "Исправление Google 429 (/sorry/index) и совместимости запуска на других ПК",
+        ],
+    },
+    {
+        "version": "1.0.0",
+        "date": "2026-12-27",
+        "items": [
+            "Первый стабильный релиз Aveor Browser с поисковиком Zenit",
+            "Оверлеи Настроек, Истории и Загрузок поверх активной вкладки",
+            "Встроенный DevTools в стиле Aveor, AdBlock и расширения",
+        ],
+    },
+]
+
+
+class AutomationManager:
+    """Stores and manages user action automation macros in DATA_DIR / 'automations.json'."""
+
+    def __init__(self, path: Path | None = None):
+        self._explicit_path = path
+        self.macros: list[dict] = []
+        self.load()
+
+    @property
+    def path(self) -> Path:
+        return self._explicit_path if self._explicit_path is not None else app_config.DATA_DIR / "automations.json"
+
+    def load(self):
+        self.macros = []
+        if not self.path.exists():
+            return
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                self.macros = [m for m in data if isinstance(m, dict) and m.get("name")]
+        except Exception:
+            self.macros = []
+
+    def save(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(self.macros, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def add_macro(self, name: str, target_url: str, steps: list[dict]) -> dict:
+        clean_name = (name or "").strip()
+        if not clean_name:
+            raise ValueError("Укажите название сценария")
+        entry = {
+            "id": uuid.uuid4().hex[:10],
+            "name": clean_name,
+            "target_url": (target_url or "").strip(),
+            "steps": [s for s in steps if isinstance(s, dict) and s.get("type")],
+        }
+        self.macros.append(entry)
+        self.save()
+        return dict(entry)
+
+    def delete_macro(self, macro_id: str) -> bool:
+        before = len(self.macros)
+        self.macros = [m for m in self.macros if m.get("id") != macro_id]
+        if len(self.macros) != before:
+            self.save()
+            return True
+        return False
+
+    def list_macros(self) -> list[dict]:
+        return [dict(m) for m in self.macros]
+
+    @staticmethod
+    def build_steps_js(steps: list[dict]) -> str:
+        """Compile automation steps into a safe async JS runner for QWebEnginePage."""
+        steps_json = json.dumps(steps, ensure_ascii=False)
+        return f"""(async function() {{
+  const steps = {steps_json};
+  const sleep = (ms) => new Promise(r => setTimeout(r, Math.max(0, Math.min(ms || 0, 15000))));
+  for (const st of steps) {{
+    try {{
+      if (st.type === 'wait') {{
+        await sleep(Number(st.ms || 500));
+      }} else if (st.type === 'click' && st.selector) {{
+        const el = document.querySelector(st.selector);
+        if (el) el.click();
+      }} else if (st.type === 'fill' && st.selector) {{
+        const el = document.querySelector(st.selector);
+        if (el) {{
+          el.value = String(st.value || '');
+          el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+          el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+        }}
+      }} else if (st.type === 'scroll') {{
+        window.scrollBy({{ top: Number(st.y || 400), behavior: 'smooth' }});
+      }}
+    }} catch (e) {{}}
+  }}
+  return steps.length;
+}})();"""
+
+
+class SiteScheduler:
+    """Schedules recurring website opens by HH:MM time in DATA_DIR / 'scheduler.json'."""
+
+    def __init__(self, path: Path | None = None):
+        self._explicit_path = path
+        self.tasks: list[dict] = []
+        self.load()
+
+    @property
+    def path(self) -> Path:
+        return self._explicit_path if self._explicit_path is not None else app_config.DATA_DIR / "scheduler.json"
+
+    def load(self):
+        self.tasks = []
+        if not self.path.exists():
+            return
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                self.tasks = [t for t in data if isinstance(t, dict) and t.get("url") and t.get("time")]
+        except Exception:
+            self.tasks = []
+
+    def save(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(self.tasks, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def add_task(self, url: str, time_hhmm: str, title: str = "") -> dict:
+        clean_url = (url or "").strip()
+        hhmm = (time_hhmm or "").strip()
+        if not clean_url or not hhmm or len(hhmm) != 5 or ":" not in hhmm:
+            raise ValueError("Укажите URL и время в формате ЧЧ:ММ")
+        hh, mm = hhmm.split(":", 1)
+        if not (hh.isdigit() and mm.isdigit() and 0 <= int(hh) <= 23 and 0 <= int(mm) <= 59):
+            raise ValueError("Некорректное время (используйте ЧЧ:ММ)")
+        task = {
+            "id": uuid.uuid4().hex[:10],
+            "title": (title or clean_url).strip(),
+            "url": clean_url,
+            "time": f"{int(hh):02d}:{int(mm):02d}",
+            "enabled": True,
+            "last_run_date": "",
+        }
+        self.tasks.append(task)
+        self.save()
+        return dict(task)
+
+    def delete_task(self, task_id: str) -> bool:
+        before = len(self.tasks)
+        self.tasks = [t for t in self.tasks if t.get("id") != task_id]
+        if len(self.tasks) != before:
+            self.save()
+            return True
+        return False
+
+    def due_tasks(self, now: datetime | None = None) -> list[dict]:
+        cur = now or datetime.now()
+        today = cur.strftime("%Y-%m-%d")
+        cur_hhmm = cur.strftime("%H:%M")
+        due: list[dict] = []
+        changed = False
+        for t in self.tasks:
+            if not t.get("enabled", True):
+                continue
+            if t.get("time") == cur_hhmm and t.get("last_run_date") != today:
+                t["last_run_date"] = today
+                due.append(dict(t))
+                changed = True
+        if changed:
+            self.save()
+        return due
+
+
+class StatsManager:
+    """Tracks local browsing statistics in DATA_DIR / 'stats.json'."""
+
+    def __init__(self, path: Path | None = None):
+        self._explicit_path = path
+        self.data: dict = {
+            "launches": 0,
+            "pages_loaded": 0,
+            "ads_blocked": 0,
+            "domains": {},
+        }
+        self.load()
+
+    @property
+    def path(self) -> Path:
+        return self._explicit_path if self._explicit_path is not None else app_config.DATA_DIR / "stats.json"
+
+    def load(self):
+        if not self.path.exists():
+            return
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                self.data["launches"] = int(raw.get("launches", 0))
+                self.data["pages_loaded"] = int(raw.get("pages_loaded", 0))
+                self.data["ads_blocked"] = int(raw.get("ads_blocked", 0))
+                doms = raw.get("domains", {})
+                self.data["domains"] = doms if isinstance(doms, dict) else {}
+        except Exception:
+            pass
+
+    def save(self):
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+
+    def record_launch(self):
+        self.data["launches"] = int(self.data.get("launches", 0)) + 1
+        self.save()
+
+    def record_page(self, host: str):
+        clean = (host or "").strip().lower().removeprefix("www.")
+        self.data["pages_loaded"] = int(self.data.get("pages_loaded", 0)) + 1
+        if clean:
+            doms = self.data.setdefault("domains", {})
+            doms[clean] = int(doms.get(clean, 0)) + 1
+        self.save()
+
+    def record_blocked(self, count: int = 1):
+        self.data["ads_blocked"] = int(self.data.get("ads_blocked", 0)) + count
+
+    def top_domains(self, limit: int = 8) -> list[tuple[str, int]]:
+        doms = self.data.get("domains", {})
+        return sorted(doms.items(), key=lambda kv: kv[1], reverse=True)[:limit]
+
+    def reset(self):
+        self.data = {"launches": 0, "pages_loaded": 0, "ads_blocked": 0, "domains": {}}
+        self.save()
+
+
+def _dir_size_mb(path: Path) -> float:
+    if not path.exists():
+        return 0.0
+    total = 0
+    try:
+        for p in path.rglob("*"):
+            if p.is_file():
+                try:
+                    total += p.stat().st_size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return round(total / (1024 * 1024), 2)
+
+
+def run_diagnostics(check_network: bool = True) -> dict[str, str]:
+    """Collect runtime diagnostics for Aveor Browser."""
+    dns_status = "Пропущено"
+    if check_network:
+        try:
+            socket.getaddrinfo("example.com", 443, proto=socket.IPPROTO_TCP)
+            dns_status = "OK (DNS доступен)"
+        except Exception as exc:
+            dns_status = f"Ошибка DNS: {exc}"
+
+    startup_log = app_config.DATA_DIR / "startup.log"
+    last_log = "Ошибок старта не зафиксировано"
+    if startup_log.exists():
+        try:
+            lines = [ln for ln in startup_log.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+            if lines:
+                last_log = lines[-1][:140]
+        except OSError:
+            pass
+
+    return {
+        "app_version": APP_VERSION,
+        "python": sys.version.split()[0],
+        "pyside6": PYSIDE_VERSION,
+        "chromium": qWebEngineChromiumVersion(),
+        "os": f"{platform.system()} {platform.release()}",
+        "data_dir": str(app_config.DATA_DIR),
+        "profile_size_mb": f"{_dir_size_mb(app_config.DATA_DIR / 'profile_data')} МБ",
+        "network_dns": dns_status,
+        "startup_log": last_log,
+    }
