@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 import sys
+import traceback
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, quote, quote_plus
@@ -2757,6 +2758,27 @@ class BrowserWindow(QMainWindow):
         )
 
     @staticmethod
+    def _is_google_sorry_url(url: QUrl) -> bool:
+        host = url.host().lower()
+        return (
+            url.path().startswith("/sorry")
+            and (
+                host == "google.com"
+                or host.endswith(".google.com")
+                or host == "google.ru"
+                or host.endswith(".google.ru")
+            )
+        )
+
+    @classmethod
+    def _extract_sorry_query(cls, url: QUrl) -> str:
+        qs = parse_qs(url.query(QUrl.ComponentFormattingOption.FullyEncoded))
+        cont = (qs.get("continue", [""])[0] or "").strip()
+        if not cont:
+            return ""
+        return cls._extract_serp_query(QUrl(cont))
+
+    @staticmethod
     def _is_serp_url(url: QUrl) -> bool:
         host = url.host().lower()
         return any(
@@ -3455,6 +3477,12 @@ class BrowserWindow(QMainWindow):
             QWebEngineLoadingInfo.ErrorDomain.HttpErrorDomain,
             QWebEngineLoadingInfo.ErrorDomain.HttpStatusCodeDomain,
         ):
+            if code == 429:
+                return (
+                    "Слишком много запросов (429)",
+                    "Сервер временно ограничил запросы (капча или лимит). Попробуйте другой поисковик или повторите позже.",
+                    False,
+                )
             return (
                 "Ошибка ответа сервера",
                 "Сервер вернул ошибку при загрузке запрошенной страницы.",
@@ -3487,18 +3515,34 @@ class BrowserWindow(QMainWindow):
             return
 
         title, desc, is_cert = self._describe_loading_error(info)
+        is_google_err = self._is_google_serp_url(info.url()) or self._is_google_sorry_url(info.url())
         if (
             not is_cert
-            and getattr(self.config, "zenit_backend", "auto") == "auto"
-            and self._is_google_serp_url(info.url())
-            and view.page() in self._zenit_queries
+            and (
+                is_google_err
+                or (view.page() in self._zenit_queries and self._is_serp_url(info.url()))
+            )
+            and (
+                view.page() in self._zenit_queries
+                or (self.config.search_engine == "Zenit" and self._is_google_sorry_url(info.url()))
+            )
         ):
-            fb_q = self._extract_serp_query(info.url()) or self._zenit_queries.get(view.page(), "")
-            if fb_q and (view.page(), fb_q) not in self._zenit_fallback_attempted:
-                self._zenit_fallback_attempted.add((view.page(), fb_q))
-                self._suppress_fail_urls.setdefault(view, set()).add(url_str)
-                view.setUrl(QUrl(zenit_backend_url(fb_q, "yandex")))
-                return
+            fb_q = (
+                self._extract_serp_query(info.url())
+                or self._extract_sorry_query(info.url())
+                or self._zenit_queries.get(view.page(), "")
+            )
+            if fb_q:
+                if (view.page(), fb_q) not in self._zenit_fallback_attempted:
+                    self._zenit_fallback_attempted.add((view.page(), fb_q))
+                    self._suppress_fail_urls.setdefault(view, set()).add(url_str)
+                    view.setUrl(QUrl(zenit_backend_url(fb_q, "duckduckgo")))
+                    return
+                if (view.page(), fb_q, "local") not in self._zenit_fallback_attempted:
+                    self._zenit_fallback_attempted.add((view.page(), fb_q, "local"))
+                    self._suppress_fail_urls.setdefault(view, set()).add(url_str)
+                    view.setUrl(self._local_search_url(fb_q))
+                    return
         host = info.url().host() or url_str
         if host and not is_cert:
             desc = f"{desc}\nРесурс: {host}"
@@ -3710,9 +3754,17 @@ def listen_for_links(window: "BrowserWindow") -> QLocalServer:
     return server
 
 
-def _build_chromium_flags(cfg: BrowserConfig) -> str:
-    flags = ["--autoplay-policy=no-user-gesture-required"]
-    if not cfg.hardware_acceleration:
+def _build_chromium_flags(cfg: BrowserConfig, safe_mode: bool = False) -> str:
+    flags = ["--autoplay-policy=no-user-gesture-required", "--disable-gpu-sandbox"]
+    if safe_mode:
+        flags.extend([
+            "--disable-gpu",
+            "--disable-gpu-compositing",
+            "--disable-d3d11",
+            "--no-sandbox",
+            "--num-raster-threads=1",
+        ])
+    elif not cfg.hardware_acceleration:
         flags.extend(["--disable-gpu", "--disable-gpu-compositing", "--num-raster-threads=1"])
     elif cfg.performance_mode == "eco":
         flags.extend(["--renderer-process-limit=2", "--num-raster-threads=1"])
@@ -3723,33 +3775,83 @@ def _build_chromium_flags(cfg: BrowserConfig) -> str:
     return " ".join(flags)
 
 
+def _append_startup_log(text: str):
+    try:
+        app_config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+        log_path = app_config.DATA_DIR / "startup.log"
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(f"[{stamp}] {text.rstrip()}\n")
+    except OSError:
+        pass
+
+
 def main():
-    probe = QCoreApplication.instance() or QCoreApplication(sys.argv)
-    if send_to_running(sys.argv[1] if len(sys.argv) > 1 else ""):
-        return
-    probe.shutdown()
-    del probe
+    cli_args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    safe_mode = "--safe-mode" in sys.argv
+    force_no_sandbox = "--no-sandbox" in sys.argv
+
+    app_config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    pending_marker = app_config.DATA_DIR / ".startup_pending"
+    if pending_marker.exists() and not safe_mode:
+        safe_mode = True
+        _append_startup_log("Detected previous unclean startup; switching to software safe mode.")
 
     is_first = BrowserConfig.is_first_run()
     cfg = BrowserConfig.load()
-    os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", _build_chromium_flags(cfg))
+
+    if safe_mode:
+        os.environ["QT_OPENGL"] = "software"
+        os.environ["QTWEBENGINE_DISABLE_SANDBOX"] = "1"
+    elif force_no_sandbox or app_config.IS_FROZEN:
+        # On Windows --onefile bundles running from %TEMP%\_MEI*, QtWebEngine sandbox often fails on other PCs
+        os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
+
+    os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", _build_chromium_flags(cfg, safe_mode=safe_mode))
+    QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
 
     app = QApplication(sys.argv)
     app.setApplicationName("Aveor Browser")
+    if send_to_running(cli_args[0] if cli_args else ""):
+        return
+
+    def _on_unhandled_exc(exc_type, exc_val, exc_tb):
+        err_text = "".join(traceback.format_exception(exc_type, exc_val, exc_tb))
+        _append_startup_log(err_text)
+        try:
+            QMessageBox.critical(
+                None,
+                "Aveor Browser — Ошибка запуска",
+                f"Произошла непредвиденная ошибка.\nЛог сохранён в:\n{app_config.DATA_DIR / 'startup.log'}\n\n{exc_val}",
+            )
+        except Exception:
+            pass
+        sys.__excepthook__(exc_type, exc_val, exc_tb)
+
+    sys.excepthook = _on_unhandled_exc
+
     ico_path = BASE_DIR / "icons" / "aveor.ico"
     if ico_path.exists():
         app.setWindowIcon(QIcon(str(ico_path)))
     app.setFont(QFont(load_app_font(), cfg.font_size))
     apply_pending_profile_reset(PROFILE_DIR, ALLOWED_PROFILE_ROOT)
 
-    start_url = sys.argv[1] if len(sys.argv) > 1 else None
+    try:
+        pending_marker.write_text("starting", encoding="utf-8")
+    except OSError:
+        pass
+
+    start_url = cli_args[0] if cli_args else None
     window = BrowserWindow(
         start_url=start_url,
         first_run=(start_url is None and is_first),
     )
     window.show()
+    QTimer.singleShot(2500, lambda: pending_marker.unlink(missing_ok=True))
     listen_for_links(window)
-    sys.exit(app.exec())
+    rc = app.exec()
+    pending_marker.unlink(missing_ok=True)
+    sys.exit(rc)
 
 
 if __name__ == "__main__":

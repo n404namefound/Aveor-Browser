@@ -12,6 +12,7 @@ from PySide6.QtCore import QEventLoop, QObject, QPoint, Qt, QTimer, QUrl, QUrlQu
 from PySide6.QtTest import QTest
 from PySide6.QtWebEngineCore import (
     QWebEngineCertificateError,
+    QWebEngineLoadingInfo,
     QWebEnginePage,
     QWebEnginePermission,
     QWebEngineProfile,
@@ -1178,6 +1179,59 @@ class BrowserTests(unittest.TestCase):
 
             w.close()
             APP.processEvents()
+
+    def test_google_sorry_429_fallback_and_safe_startup_flags(self):
+        sorry_url = QUrl(
+            "https://www.google.com/sorry/index?continue=https://www.google.com/search%3Fq%3Daveor%2Btest"
+        )
+        self.assertTrue(BrowserWindow._is_google_sorry_url(sorry_url))
+        self.assertEqual(BrowserWindow._extract_sorry_query(sorry_url), "aveor test")
+
+        fake_429 = MagicMock()
+        fake_429.errorDomain.return_value = QWebEngineLoadingInfo.ErrorDomain.HttpStatusCodeDomain
+        fake_429.errorCode.return_value = 429
+        t_429, _, is_cert_429 = BrowserWindow._describe_loading_error(fake_429)
+        self.assertIn("429", t_429)
+        self.assertFalse(is_cert_429)
+
+        cfg = BrowserConfig()
+        normal_flags = browser._build_chromium_flags(cfg, safe_mode=False)
+        self.assertIn("--disable-gpu-sandbox", normal_flags)
+        safe_flags = browser._build_chromium_flags(cfg, safe_mode=True)
+        for flag in ("--disable-gpu", "--disable-gpu-compositing", "--disable-d3d11", "--no-sandbox"):
+            self.assertIn(flag, safe_flags)
+
+        w = BrowserWindow("about:blank")
+        v = w.current_view()
+        w._zenit_queries[v.page()] = "aveor test"
+
+        captured: list[QUrl] = []
+        with patch.object(v, "setUrl", side_effect=lambda u: captured.append(QUrl(u))):
+            info1 = MagicMock()
+            info1.status.return_value = QWebEngineLoadingInfo.LoadStatus.LoadFailedStatus
+            info1.url.return_value = sorry_url
+            info1.isDownload.return_value = False
+            info1.errorDomain.return_value = QWebEngineLoadingInfo.ErrorDomain.HttpStatusCodeDomain
+            info1.errorCode.return_value = 429
+            info1.errorString.return_value = "HTTP 429"
+            w._on_loading_changed(info1, v)
+
+            self.assertEqual(len(captured), 1)
+            self.assertEqual(captured[0].host(), "duckduckgo.com")
+
+            info2 = MagicMock()
+            info2.status.return_value = QWebEngineLoadingInfo.LoadStatus.LoadFailedStatus
+            info2.url.return_value = captured[0]
+            info2.isDownload.return_value = False
+            info2.errorDomain.return_value = QWebEngineLoadingInfo.ErrorDomain.ConnectionErrorDomain
+            info2.errorCode.return_value = -106
+            info2.errorString.return_value = "ERR_INTERNET_DISCONNECTED"
+            w._on_loading_changed(info2, v)
+
+            self.assertEqual(len(captured), 2)
+            self.assertTrue(browser.is_local_search_url(captured[1]))
+
+        w.close()
 
 
 if __name__ == "__main__":
