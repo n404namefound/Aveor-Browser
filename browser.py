@@ -2232,7 +2232,13 @@ class BrowserWindow(QMainWindow):
         widget.close_requested.connect(self.settings_overlay.close_overlay)
         if sec:
             widget.select_section(sec)
-        self.settings_overlay.open_panel("settings", "Настройки Aveor", widget, self.config.theme_mode, self.config.accent_color)
+        self.settings_overlay.open_panel(
+            "settings",
+            tr("settings_title", getattr(self.config, "language", "ru")),
+            widget,
+            self.config.theme_mode,
+            self.config.accent_color,
+        )
 
     def perform_factory_reset(self, run_onboarding: bool = True):
         """Reset settings, session, bookmarks, history, downloads list, permissions, cookies, cache, and schedule profile wipe."""
@@ -2791,37 +2797,38 @@ class BrowserWindow(QMainWindow):
         is_pinned = view in self._pinned
         is_muted = view.page().isAudioMuted()
 
+        lang = getattr(self.config, "language", "ru")
         menu = QMenu(self)
         menu.addAction(
-            "Открепить вкладку" if is_pinned else "Закрепить вкладку",
+            tr("unpin_tab", lang) if is_pinned else tr("pin_tab", lang),
             lambda: self._toggle_pin_tab(index),
         )
         menu.addAction(
-            "Клонировать вкладку",
+            tr("clone_tab", lang),
             lambda: self.clone_tab(index),
         )
         menu.addAction(
-            "Открыть рядом (Split View)",
+            tr("open_split", lang),
             lambda: (self._select_tab(index), self.toggle_split_view()),
         )
         menu.addAction(
-            "Включить звук" if is_muted else "Отключить звук",
+            tr("unmute_tab", lang) if is_muted else tr("mute_tab", lang),
             lambda: self._toggle_mute_view(view),
         )
-        menu.addAction("Перезагрузить", view.reload)
+        menu.addAction(tr("reload", lang), view.reload)
         menu.addSeparator()
 
         if len(self.config.workspaces) > 1:
-            ws_menu = menu.addMenu("Переместить в пространство")
+            ws_menu = menu.addMenu(tr("move_to_ws", lang))
             for ws in self.config.workspaces:
                 if ws != self._pane_workspace.get(pane):
                     ws_menu.addAction(ws, lambda _=False, p=pane, target=ws: self._move_to_workspace(p, target))
 
-        act_close = QAction("Закрыть вкладку", menu)
+        act_close = QAction(tr("close_tab", lang), menu)
         act_close.setEnabled(not is_pinned)
         act_close.triggered.connect(lambda: self.close_tab(self.stack.indexOf(pane)))
         menu.addAction(act_close)
-        menu.addAction("Закрыть остальные", lambda: self._close_other_tabs(pane))
+        menu.addAction(tr("close_others", lang), lambda: self._close_other_tabs(pane))
         menu.exec(global_pos)
 
     def _move_to_workspace(self, pane: TabPaneContainer, target_ws: str):

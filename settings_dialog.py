@@ -41,7 +41,7 @@ from config import (
 )
 from chrome_extensions import ChromeExtensionsCard
 from extensions import ExtensionManager
-from i18n import tr
+from i18n import tr, translate_ui_text
 from power_tools import (
     APP_VERSION,
     CHANGELOG,
@@ -60,7 +60,7 @@ from security_data import (
     restore_profile_backup_zip,
 )
 from theme import THEME_PRESETS, build_m3_palette, build_stylesheet, load_m3_icon
-from widgets import permission_type_label
+from widgets import ToggleSwitch, permission_type_label
 
 
 def _sync_ws_delete_button(ws_list: QListWidget, btn_del: QPushButton) -> None:
@@ -1555,7 +1555,6 @@ class SettingsPageWidget(QWidget):
         self.tb_order_list.setObjectName("ZenTabList")
         self.tb_order_list.setMinimumHeight(185)
         self._populate_toolbar_order_list(getattr(self.config, "toolbar_buttons", list(self._toolbar_btn_labels.keys())))
-        self.tb_order_list.itemChanged.connect(self._on_ui_builder_changed)
 
         order_btns = QVBoxLayout()
         order_btns.setSpacing(6)
@@ -2027,8 +2026,31 @@ class SettingsPageWidget(QWidget):
             f"Лог старта: {info['startup_log']}"
         )
 
+    def _make_tb_row_widget(self, key: str, checked: bool) -> QWidget:
+        row_w = QWidget()
+        row_w.setStyleSheet("background: transparent;")
+        lay = QHBoxLayout(row_w)
+        lay.setContentsMargins(8, 3, 8, 3)
+        lay.setSpacing(8)
+        lang = self.combo_language.currentData() if hasattr(self, "combo_language") else getattr(self.config, "language", "ru")
+        ru_lbl = self._toolbar_btn_labels.get(key, key)
+        lbl = QLabel(translate_ui_text(ru_lbl, lang), row_w)
+        lbl.setProperty("_ru_text", ru_lbl)
+        lbl.setStyleSheet("background: transparent; border: none;")
+        sw = ToggleSwitch(
+            checked=checked,
+            mode=self.combo_theme.currentData() if hasattr(self, "combo_theme") else self.config.theme_mode,
+            accent=self.combo_accent.currentData() if hasattr(self, "combo_accent") else self.config.accent_color,
+            parent=row_w,
+        )
+        sw.toggled.connect(self._on_ui_builder_changed)
+        self._tb_switches[key] = sw
+        lay.addWidget(lbl, 1)
+        lay.addWidget(sw)
+        return row_w
+
     def _populate_toolbar_order_list(self, enabled_order: list[str]):
-        self.tb_order_list.blockSignals(True)
+        self._tb_switches = {}
         self.tb_order_list.clear()
         enabled_set = set(enabled_order)
         ordered = [k for k in enabled_order if k in self._toolbar_btn_labels]
@@ -2036,21 +2058,22 @@ class SettingsPageWidget(QWidget):
             if k not in ordered:
                 ordered.append(k)
         for k in ordered:
-            item = QListWidgetItem(self._toolbar_btn_labels[k])
+            item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, k)
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(Qt.CheckState.Checked if k in enabled_set else Qt.CheckState.Unchecked)
+            item.setSizeHint(QSize(0, 34))
             self.tb_order_list.addItem(item)
-        self.tb_order_list.blockSignals(False)
+            self.tb_order_list.setItemWidget(item, self._make_tb_row_widget(k, k in enabled_set))
 
     def _current_toolbar_buttons(self) -> list[str]:
         if not hasattr(self, "tb_order_list"):
             return list(getattr(self.config, "toolbar_buttons", []))
         res = []
+        switches = getattr(self, "_tb_switches", {})
         for i in range(self.tb_order_list.count()):
-            it = self.tb_order_list.item(i)
-            if it.checkState() == Qt.CheckState.Checked:
-                res.append(it.data(Qt.ItemDataRole.UserRole))
+            k = self.tb_order_list.item(i).data(Qt.ItemDataRole.UserRole)
+            sw = switches.get(k)
+            if sw is not None and sw.isChecked():
+                res.append(k)
         return res
 
     def _move_toolbar_row(self, delta: int):
@@ -2058,11 +2081,19 @@ class SettingsPageWidget(QWidget):
         new_row = row + delta
         if row < 0 or not (0 <= new_row < self.tb_order_list.count()):
             return
-        self.tb_order_list.blockSignals(True)
-        it = self.tb_order_list.takeItem(row)
-        self.tb_order_list.insertItem(new_row, it)
+        cur_order = [self.tb_order_list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.tb_order_list.count())]
+        switches = getattr(self, "_tb_switches", {})
+        checked_set = {k for k, sw in switches.items() if sw.isChecked()}
+        cur_order[row], cur_order[new_row] = cur_order[new_row], cur_order[row]
+        self._tb_switches = {}
+        self.tb_order_list.clear()
+        for k in cur_order:
+            item = QListWidgetItem()
+            item.setData(Qt.ItemDataRole.UserRole, k)
+            item.setSizeHint(QSize(0, 34))
+            self.tb_order_list.addItem(item)
+            self.tb_order_list.setItemWidget(item, self._make_tb_row_widget(k, k in checked_set))
         self.tb_order_list.setCurrentRow(new_row)
-        self.tb_order_list.blockSignals(False)
         self._on_ui_builder_changed()
 
     def _reset_ui_builder(self):
@@ -2116,10 +2147,26 @@ class SettingsPageWidget(QWidget):
             self.btn_export_cfg.setText(tr("export_settings", lang))
         if hasattr(self, "btn_import_cfg"):
             self.btn_import_cfg.setText(tr("import_settings", lang))
+        if hasattr(self, "btn_preview"):
+            self.btn_preview.setText(tr("preview", lang))
         if hasattr(self, "btn_save"):
             self.btn_save.setText(tr("save_apply", lang))
         if hasattr(self, "btn_cancel"):
             self.btn_cancel.setText(tr("close", lang))
+        if hasattr(self, "pages"):
+            for w in self.pages.findChildren(QWidget):
+                if isinstance(w, (QLabel, QPushButton, QCheckBox)) and not isinstance(w, ToggleSwitch):
+                    orig = w.property("_ru_text")
+                    if orig is None:
+                        orig = w.text()
+                        if orig:
+                            w.setProperty("_ru_text", orig)
+                    if orig:
+                        translated = translate_ui_text(orig, lang)
+                        if translated != w.text():
+                            w.setText(translated)
+        if hasattr(self, "ui_builder_preview"):
+            self._sync_ui_builder_preview()
 
     def _export_settings_json(self):
         self._collect_into_config()

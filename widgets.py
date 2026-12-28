@@ -2281,3 +2281,42 @@ class AveorDevToolsWindow(QMainWindow):
                 pass
             self._target_page = None
         super().closeEvent(event)
+
+
+class ToggleSwitch(QPushButton):
+    """Material 3 Expressive pill toggle switch."""
+
+    def __init__(self, checked: bool = False, mode: str = "dark", accent: str = "#d8c8fa", parent=None):
+        super().__init__(parent)
+        self.setCheckable(True)
+        self.setChecked(checked)
+        self._mode = mode
+        self._accent = accent
+        self.setFixedSize(44, 24)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet("border:none; background:transparent;")
+
+    def set_theme(self, mode: str, accent: str):
+        self._mode = mode
+        self._accent = accent
+        self.update()
+
+    def paintEvent(self, event):
+        p = build_m3_palette(self._mode, self._accent)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        on = self.isChecked()
+        rect = self.rect().adjusted(1, 1, -1, -1)
+        track_color = QColor(p["primary"]) if on else QColor(p["surface_container_high"])
+        border_color = QColor(p["primary"]) if on else QColor(p["outline_strong"])
+        painter.setPen(border_color)
+        painter.setBrush(track_color)
+        painter.drawRoundedRect(rect, rect.height() / 2, rect.height() / 2)
+
+        knob_d = 16 if on else 14
+        knob_x = rect.right() - knob_d - 3 if on else rect.left() + 4
+        knob_y = rect.center().y() - knob_d / 2
+        knob_color = QColor(p["on_primary"]) if on else QColor(p["on_surface_variant"])
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(knob_color)
+        painter.drawEllipse(QRectF(knob_x, knob_y, knob_d, knob_d))
