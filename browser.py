@@ -122,6 +122,17 @@ def _session_dirty_path() -> Path:
     return app_config.DATA_DIR / ".session_dirty"
 
 
+def _build_app_icon() -> QIcon:
+    ico = QIcon()
+    png_p = BASE_DIR / "icons" / "aveor_logo.png"
+    ico_p = BASE_DIR / "icons" / "aveor.ico"
+    if png_p.exists():
+        ico.addFile(str(png_p))
+    if ico_p.exists():
+        ico.addFile(str(ico_p))
+    return ico
+
+
 def is_local_newtab_url(url: QUrl) -> bool:
     """Return True only when url points to this project's local newtab.html file."""
     if not url.isValid() or not url.isLocalFile():
@@ -389,6 +400,9 @@ class BrowserWindow(QMainWindow):
         self.resize(1440, 900)
         title_suffix = " (Инкогнито)" if incognito else ""
         self.setWindowTitle(f"Aveor Browser{title_suffix}")
+        app_ico = _build_app_icon()
+        if not app_ico.isNull():
+            self.setWindowIcon(app_ico)
 
         self._setup_profile()
         self.ext_manager = ExtensionManager(self.profile, on_blocked=self._on_request_blocked)
@@ -4475,9 +4489,9 @@ def main():
 
     sys.excepthook = _on_unhandled_exc
 
-    ico_path = BASE_DIR / "icons" / "aveor.ico"
-    if ico_path.exists():
-        app.setWindowIcon(QIcon(str(ico_path)))
+    app_ico = _build_app_icon()
+    if not app_ico.isNull():
+        app.setWindowIcon(app_ico)
     app.setFont(QFont(load_app_font(), cfg.font_size))
     apply_pending_profile_reset(PROFILE_DIR, ALLOWED_PROFILE_ROOT)
 
