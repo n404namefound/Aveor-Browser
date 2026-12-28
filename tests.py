@@ -607,8 +607,9 @@ class BrowserTests(unittest.TestCase):
         self.assertTrue(custom_ext.exists())
         self.assertTrue((td / config.PROFILE_RESET_MARKER_NAME).exists())
 
-        # Onboarding wizard: skip step 0 (theme), configure search + workspace
+        # Onboarding wizard: skip step 0 (language) & step 1 (theme), configure search + workspace
         wiz = OnboardingDialog(w.config, w)
+        wiz._skip_step()  # skip language step
         wiz._skip_step()  # skip theme step
         wiz._next_or_finish()  # accept default layout
         wiz.combo_search.setCurrentText("Yandex")
@@ -747,6 +748,12 @@ class BrowserTests(unittest.TestCase):
         # Hover preview changes ONLY MiniBrowserPreview; window stylesheet updates ONLY on click
         preview_events = []
         w._onboarding_host.live_preview_changed.connect(lambda p: preview_events.append(p))
+        w._onboarding_host._lang_btns["en"].hovered.emit()
+        self.assertEqual(w._onboarding_host.preview.lbl_newtab.text(), "+ New tab")
+        w._onboarding_host._lang_btns["en"].unhovered.emit()
+        self.assertEqual(w._onboarding_host.preview.lbl_newtab.text(), "+ Новая вкладка")
+        w._onboarding_host._next_or_finish()  # advance from language step to theme step
+
         light_btn = w._onboarding_host._theme_btns["light"]
         light_btn.hovered.emit()
         self.assertEqual(w._onboarding_host.preview._last_state[0], "light")
@@ -1012,6 +1019,7 @@ class BrowserTests(unittest.TestCase):
             wiz._theme_btns["dark"].click()
             wiz._search_btns["Zenit"].click()
             after_toggle_calls = len(build_calls)
+            wiz._next_or_finish()
             wiz._next_or_finish()
             wiz._next_or_finish()
             wiz._next_or_finish()

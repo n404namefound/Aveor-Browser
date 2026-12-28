@@ -1,6 +1,6 @@
 from typing import Callable
 
-from PySide6.QtCore import QEvent, QPoint, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPropertyAnimation, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QColor,
     QIcon,
@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QFrame,
     QGraphicsDropShadowEffect,
+    QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -43,6 +44,36 @@ from theme import (
     load_m3_icon,
     load_m3_pixmap,
 )
+
+
+def fade_in_widget(widget: QWidget, duration_ms: int = 180):
+    """Smoothly fade in a widget using OutCubic opacity animation if animations are enabled."""
+    if widget is None:
+        return
+    win = widget.window()
+    cfg = getattr(win, "config", None)
+    if cfg is not None and not getattr(cfg, "animations_enabled", True):
+        return
+    existing = widget.graphicsEffect()
+    if existing is not None and not widget.property("_aveor_fade_eff"):
+        return
+    eff = existing if isinstance(existing, QGraphicsOpacityEffect) else QGraphicsOpacityEffect(widget)
+    widget.setProperty("_aveor_fade_eff", True)
+    eff.setOpacity(0.0)
+    widget.setGraphicsEffect(eff)
+    anim = QPropertyAnimation(eff, b"opacity", widget)
+    anim.setDuration(duration_ms)
+    anim.setStartValue(0.0)
+    anim.setEndValue(1.0)
+    anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+    def _cleanup():
+        if widget.graphicsEffect() is eff:
+            widget.setGraphicsEffect(None)
+
+    anim.finished.connect(_cleanup)
+    widget._fade_anim = anim
+    anim.start()
 
 PERMISSION_TYPE_LABELS = {
     QWebEnginePermission.PermissionType.MediaAudioCapture: "Микрофон",
@@ -1588,6 +1619,7 @@ class CommandPalette(QWidget):
         self.setGeometry(0, 0, self.parent().width(), self.parent().height())
         self.setVisible(True)
         self.raise_()
+        fade_in_widget(self.card if hasattr(self, "card") else self, 160)
         self.input.clear()
         self._filter("")
         self.input.setFocus()
@@ -1750,6 +1782,7 @@ class ToolOverlay(QWidget):
         self.sync_geometry()
         self.setVisible(True)
         self.raise_()
+        fade_in_widget(self.card, 180)
         if hasattr(self.parent(), "corner_overlay"):
             self.parent().corner_overlay.raise_()
         widget.setFocus()
@@ -1946,6 +1979,7 @@ class ToastNotification(QFrame):
             self.move(max(12, (pw - self.width()) // 2), max(12, ph - self.height() - 18))
         self.show()
         self.raise_()
+        fade_in_widget(self, 150)
         self._timer.start(duration_ms)
 
 
@@ -2368,6 +2402,7 @@ class Author404Overlay(QFrame):
             self.move((parent.width() - w) // 2, (parent.height() - h) // 2)
         self.setVisible(True)
         self.raise_()
+        fade_in_widget(self, 200)
 
 
 class PawOverlayWidget(QWidget):

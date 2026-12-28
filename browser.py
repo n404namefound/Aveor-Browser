@@ -2205,6 +2205,10 @@ class BrowserWindow(QMainWindow):
     def _preview_onboarding_patch(self, patch: dict):
         if self._onboarding_host is None:
             return
+        if "language" in patch:
+            self.config.language = patch["language"]
+            self._apply_ui_builder_and_locale(self.config)
+            return
         preview_cfg = BrowserConfig(**vars(self.config))
         for k in ("theme_mode", "accent_color", "tab_layout", "shape_style"):
             val = patch.get(k)

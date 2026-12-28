@@ -61,7 +61,7 @@ from security_data import (
     restore_profile_backup_zip,
 )
 from theme import THEME_PRESETS, build_m3_palette, build_stylesheet, load_m3_icon
-from widgets import ToggleSwitch, permission_type_label
+from widgets import ToggleSwitch, fade_in_widget, permission_type_label
 
 
 def _sync_ws_delete_button(ws_list: QListWidget, btn_del: QPushButton) -> None:
@@ -215,6 +215,8 @@ class MiniBrowserPreview(QFrame):
         search_engine: str,
         wallpaper: str,
         perf_mode: str,
+        lang: str = "ru",
+        custom_bg: str = "",
     ):
         state = (
             mode,
@@ -224,18 +226,29 @@ class MiniBrowserPreview(QFrame):
             search_engine,
             wallpaper,
             perf_mode,
+            lang,
+            custom_bg,
         )
         if state == self._last_state:
             return
         self._last_state = state
 
-        self.lbl_omni.setText(f"Поиск в {search_engine} или адрес")
-        self.lbl_search_txt.setText(f"Поиск в {search_engine}…")
-        perf_label = PERFORMANCE_MODES.get(perf_mode, "Сбалансированный")
-        wp_label = NEWTAB_WALLPAPERS.get(wallpaper, wallpaper)
+        is_en = (lang or "ru").lower().startswith("en")
+        self.lbl_newtab.setText("+ New tab" if is_en else "+ Новая вкладка")
+        self.lbl_tab_v.setText("New tab" if is_en else "Новая вкладка")
+        self.lbl_ws.setText("Workspace" if is_en else "Пространство")
+        self.lbl_top_tab.setText("New tab  ×" if is_en else "Новая вкладка  ×")
+        self.lbl_omni.setText(
+            f"Search with {search_engine} or URL" if is_en else f"Поиск в {search_engine} или адрес"
+        )
+        self.lbl_search_txt.setText(
+            f"Search with {search_engine}…" if is_en else f"Поиск в {search_engine}…"
+        )
+        perf_label = translate_ui_text(PERFORMANCE_MODES.get(perf_mode, "Сбалансированный"), lang)
+        wp_label = "Custom image" if (custom_bg and is_en) else ("Свои обои" if custom_bg else translate_ui_text(NEWTAB_WALLPAPERS.get(wallpaper, wallpaper), lang))
         self.lbl_meta.setText(f"{wp_label}  •  {perf_label}")
 
-        style_sig = (mode, accent.lower(), tab_layout, shape_style, wallpaper)
+        style_sig = (mode, accent.lower(), tab_layout, shape_style, wallpaper, custom_bg)
         if style_sig == self._last_style_sig:
             return
         self._last_style_sig = style_sig
@@ -287,9 +300,15 @@ class MiniBrowserPreview(QFrame):
         elif wallpaper == "obsidian":
             wp_bg = f"qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {p['surface_container']},stop:1 {p['surface']})"
 
-        self.viewport.setStyleSheet(
-            f"background:{wp_bg}; border:1px solid {p['outline_variant']}; border-radius:{r_vp}px;"
-        )
+        if custom_bg:
+            clean_bg = custom_bg.replace("file:///", "").replace("\\", "/")
+            self.viewport.setStyleSheet(
+                f"border-image: url('{clean_bg}') 0 0 0 0 stretch stretch; border:1px solid {p['outline_variant']}; border-radius:{r_vp}px;"
+            )
+        else:
+            self.viewport.setStyleSheet(
+                f"background:{wp_bg}; border:1px solid {p['outline_variant']}; border-radius:{r_vp}px;"
+            )
         self.lbl_clock.setStyleSheet(f"color:{p['on_surface']}; font-size:32px; font-weight:600; border:none; background:transparent;")
         self.lbl_search_pill.setStyleSheet(
             f"background:{p['surface_container']}; border:1px solid {p['outline_strong']}; border-radius:15px;"
@@ -473,6 +492,10 @@ class SettingsPageWidget(QWidget):
         elif isinstance(section, str) and section in self.SECTION_KEYS:
             self.nav.setCurrentRow(self.SECTION_KEYS.index(section))
 
+    def _on_nav_changed(self, row: int):
+        self.pages.setCurrentIndex(row)
+        fade_in_widget(self.pages.currentWidget(), 150)
+
     def _make_card(self, parent, title: str) -> tuple[QFrame, QVBoxLayout]:
         card = QFrame(parent)
         card.setObjectName("Card")
@@ -534,7 +557,7 @@ class SettingsPageWidget(QWidget):
         self.pages.addWidget(self._wrap_scroll(self._build_ui_builder_tab()))
         self.pages.addWidget(self._wrap_scroll(self._build_system_tab()))
 
-        self.nav.currentRowChanged.connect(self.pages.setCurrentIndex)
+        self.nav.currentRowChanged.connect(self._on_nav_changed)
         self.nav.setCurrentRow(0)
 
         body.addWidget(self.nav)
@@ -2471,12 +2494,14 @@ class OnboardingPageWidget(QWidget):
         self._embedded_dialog = embedded_dialog
         self._skipped_steps: set[int] = set()
 
+        self._sel_lang = getattr(config, "language", "ru")
         self._sel_mode = config.theme_mode
         self._sel_accent = config.accent_color
         self._sel_layout = config.tab_layout
         self._sel_shape = config.shape_style
         self._sel_search = config.search_engine
         self._sel_wallpaper = config.newtab_wallpaper
+        self._sel_bg_image = getattr(config, "newtab_bg_image", "")
         self._sel_perf = config.performance_mode
         self._last_emitted_window_style = (
             config.theme_mode,
@@ -2539,6 +2564,7 @@ class OnboardingPageWidget(QWidget):
         mid.setSpacing(18)
 
         self.stack = QStackedWidget(self)
+        self.stack.addWidget(self._build_language_step())
         self.stack.addWidget(self._build_theme_step())
         self.stack.addWidget(self._build_layout_perf_step())
         self.stack.addWidget(self._build_search_wp_step())
@@ -2581,6 +2607,48 @@ class OnboardingPageWidget(QWidget):
         footer.addWidget(self.btn_skip_step)
         footer.addWidget(self.btn_next)
         root.addLayout(footer)
+
+    def _build_language_step(self) -> QWidget:
+        card = QFrame(self)
+        card.setObjectName("Card")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(12)
+
+        hdr = QLabel("1. Язык интерфейса / Language", card)
+        hdr.setObjectName("AccentTitle")
+        lay.addWidget(hdr)
+
+        sub = QLabel("Наведите курсор на язык, чтобы увидеть превью интерфейса, или нажмите для выбора.", card)
+        sub.setObjectName("MutedText")
+        sub.setWordWrap(True)
+        lay.addWidget(sub)
+
+        self._lang_btns: dict[str, HoverOptionButton] = {}
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        for code, title in (("ru", "Русский (RU)"), ("en", "English (EN)")):
+            b = self._make_hover_btn(
+                card, title, {"lang": code}, lambda _=False, c=code: self._select_language(c)
+            )
+            self._lang_btns[code] = b
+            row.addWidget(b)
+        lay.addLayout(row)
+        lay.addStretch(1)
+        self._sync_lang_checks()
+        return card
+
+    def _sync_lang_checks(self):
+        for k, b in self._lang_btns.items():
+            b.setChecked(k == self._sel_lang)
+
+    def _select_language(self, code: str):
+        self._sel_lang = code
+        self.config.language = code
+        self._sync_lang_checks()
+        self._sync_mini_preview()
+        self._sync_step_ui()
+        self.live_preview_changed.emit({"language": code})
 
     def _build_theme_step(self) -> QWidget:
         card = QFrame(self)
@@ -2740,6 +2808,19 @@ class OnboardingPageWidget(QWidget):
             wg.addWidget(b, idx // 3, idx % 3)
         lay.addLayout(wg)
 
+        custom_wp_row = QHBoxLayout()
+        custom_wp_row.setSpacing(8)
+        btn_pick_wp = QPushButton("Выбрать свои обои…", card)
+        btn_pick_wp.setObjectName("TonalButton")
+        btn_pick_wp.clicked.connect(self._pick_custom_wallpaper)
+        btn_clear_wp = QPushButton("Сбросить обои", card)
+        btn_clear_wp.setObjectName("EssentialTile")
+        btn_clear_wp.clicked.connect(self._clear_custom_wallpaper)
+        custom_wp_row.addWidget(btn_pick_wp)
+        custom_wp_row.addWidget(btn_clear_wp)
+        custom_wp_row.addStretch(1)
+        lay.addLayout(custom_wp_row)
+
         self.chk_yandex_to_google = QCheckBox("Перенаправлять поиск Яндекса в Google / активный поиск", card)
         self.chk_yandex_to_google.setChecked(self.config.yandex_to_google)
         lay.addWidget(self.chk_yandex_to_google)
@@ -2859,7 +2940,20 @@ class OnboardingPageWidget(QWidget):
 
     def _select_wallpaper(self, wp: str):
         self._sel_wallpaper = wp
+        self._sel_bg_image = ""
         self._sync_step3_checks()
+        self._sync_mini_preview()
+
+    def _pick_custom_wallpaper(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Выберите изображение обоев", "", "Изображения (*.png *.jpg *.jpeg *.webp *.bmp)"
+        )
+        if path:
+            self._sel_bg_image = f"file:///{path.replace(chr(92), '/')}"
+            self._sync_mini_preview()
+
+    def _clear_custom_wallpaper(self):
+        self._sel_bg_image = ""
         self._sync_mini_preview()
 
     def _sync_step1_checks(self):
@@ -2890,6 +2984,8 @@ class OnboardingPageWidget(QWidget):
         search = overrides.get("search_engine", self._sel_search)
         wallpaper = overrides.get("wallpaper", self._sel_wallpaper)
         perf = overrides.get("perf_mode", self._sel_perf)
+        lang = overrides.get("lang", self._sel_lang)
+        custom_bg = overrides.get("custom_bg", self._sel_bg_image)
 
         self.preview.apply_state(
             mode=mode,
@@ -2899,6 +2995,8 @@ class OnboardingPageWidget(QWidget):
             search_engine=search,
             wallpaper=wallpaper,
             perf_mode=perf,
+            lang=lang,
+            custom_bg=custom_bg,
         )
 
     def _sync_preview(self, **overrides):
@@ -2942,9 +3040,15 @@ class OnboardingPageWidget(QWidget):
     def _sync_step_ui(self):
         idx = self.stack.currentIndex()
         total = self.stack.count()
-        self.lbl_step.setText(f"Шаг {idx + 1} из {total} — наведите на вариант для предпросмотра (можно пропустить)")
+        is_en = (self._sel_lang or "ru").lower().startswith("en")
+        if is_en:
+            self.lbl_step.setText(f"Step {idx + 1} of {total} — hover any option to preview (skippable)")
+            self.btn_next.setText("Finish" if idx == total - 1 else "Next")
+        else:
+            self.lbl_step.setText(f"Шаг {idx + 1} из {total} — наведите на вариант для предпросмотра (можно пропустить)")
+            self.btn_next.setText("Готово" if idx == total - 1 else "Далее")
         self.btn_prev.setVisible(idx > 0)
-        self.btn_next.setText("Готово" if idx == total - 1 else "Далее")
+        fade_in_widget(self.stack.currentWidget(), 160)
 
     def _prev_step(self):
         idx = self.stack.currentIndex()
@@ -2978,18 +3082,21 @@ class OnboardingPageWidget(QWidget):
     def _finish(self, apply_steps: bool = True):
         if apply_steps:
             if 0 not in self._skipped_steps:
+                self.config.language = self._sel_lang
+            if 1 not in self._skipped_steps:
                 self.config.theme_mode = self._sel_mode
                 self.config.accent_color = self._sel_accent
-            if 1 not in self._skipped_steps:
+            if 2 not in self._skipped_steps:
                 self.config.tab_layout = "vertical" if self.rad_vertical.isChecked() else "horizontal"
                 self.config.shape_style = self._sel_shape
                 self.config.performance_mode = self._sel_perf
                 self.config.tab_sleep_seconds = 10 if self._sel_perf == "eco" else (20 if self._sel_perf == "balanced" else 60)
-            if 2 not in self._skipped_steps:
+            if 3 not in self._skipped_steps:
                 self.config.search_engine = self.combo_search.currentText()
                 self.config.newtab_wallpaper = self._sel_wallpaper
+                self.config.newtab_bg_image = self._sel_bg_image
                 self.config.yandex_to_google = self.chk_yandex_to_google.isChecked()
-            if 3 not in self._skipped_steps:
+            if 4 not in self._skipped_steps:
                 ws = [
                     self.ws_list.item(i).text().strip()
                     for i in range(self.ws_list.count())
