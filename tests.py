@@ -743,6 +743,12 @@ class BrowserTests(unittest.TestCase):
         self.assertIsNotNone(w._onboarding_host)
         self.assertIs(w.viewport_stack.currentWidget(), w._onboarding_host)
         self.assertFalse(w.btn_settings.isHidden())
+        self.assertNotEqual(w.nav_row.indexOf(w.btn_win_min), -1)
+        self.assertNotEqual(w.nav_row.indexOf(w.btn_win_max), -1)
+        self.assertNotEqual(w.nav_row.indexOf(w.btn_win_close), -1)
+        self.assertFalse(w.btn_win_min.isHidden())
+        self.assertFalse(w.btn_win_max.isHidden())
+        self.assertFalse(w.btn_win_close.isHidden())
         self.assertFalse(hasattr(w.addons, "proxy_button"))
 
         # Hover preview changes ONLY MiniBrowserPreview; window stylesheet updates ONLY on click
@@ -1427,6 +1433,12 @@ class BrowserTests(unittest.TestCase):
         self.assertTrue(w.btn_forward.isHidden())
         self.assertTrue(w.btn_downloads.isHidden())
         self.assertFalse(w.btn_settings.isHidden())
+        self.assertNotEqual(w.nav_row.indexOf(w.btn_win_min), -1)
+        self.assertNotEqual(w.nav_row.indexOf(w.btn_win_max), -1)
+        self.assertNotEqual(w.nav_row.indexOf(w.btn_win_close), -1)
+        self.assertFalse(w.btn_win_min.isHidden())
+        self.assertFalse(w.btn_win_max.isHidden())
+        self.assertFalse(w.btn_win_close.isHidden())
 
         # Settings UI Builder live preview, retranslation & toolbar reordering
         pg = SettingsDialog(w.config, w.ext_manager, w).page_widget

@@ -4306,6 +4306,15 @@ class BrowserWindow(QMainWindow):
                     self.nav_row.addWidget(btn_map[k])
             if hasattr(self, "top_bar_divider"):
                 self.nav_row.addWidget(self.top_bar_divider)
+            if cfg.tab_layout == "vertical":
+                for win_w in (
+                    getattr(self, "lbl_incognito", None),
+                    getattr(self, "btn_win_min", None),
+                    getattr(self, "btn_win_max", None),
+                    getattr(self, "btn_win_close", None),
+                ):
+                    if win_w is not None:
+                        self.nav_row.addWidget(win_w)
         for key, widget in btn_map.items():
             if widget is not None:
                 widget.setVisible(key in enabled)

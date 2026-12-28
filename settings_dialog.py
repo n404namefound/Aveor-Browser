@@ -2511,6 +2511,7 @@ class OnboardingPageWidget(QWidget):
         )
 
         self._build_ui()
+        self.retranslate_ui(self._sel_lang)
         self._sync_mini_preview()
         self._sync_step_ui()
 
@@ -2646,9 +2647,35 @@ class OnboardingPageWidget(QWidget):
         self._sel_lang = code
         self.config.language = code
         self._sync_lang_checks()
+        self.retranslate_ui(code)
         self._sync_mini_preview()
         self._sync_step_ui()
         self.live_preview_changed.emit({"language": code})
+
+    def retranslate_ui(self, lang: str):
+        for w in self.findChildren(QWidget):
+            if w is self.lbl_step or w.parentWidget() is self.preview or isinstance(w, MiniBrowserPreview):
+                continue
+            if isinstance(w, (QLabel, QPushButton, QCheckBox)):
+                orig = w.property("_ru_text")
+                if orig is None:
+                    orig = w.text()
+                    if orig:
+                        w.setProperty("_ru_text", orig)
+                if orig:
+                    tr_t = translate_ui_text(orig, lang)
+                    if tr_t != w.text():
+                        w.setText(tr_t)
+            elif isinstance(w, QLineEdit):
+                orig_ph = w.property("_ru_ph")
+                if orig_ph is None:
+                    orig_ph = w.placeholderText()
+                    if orig_ph:
+                        w.setProperty("_ru_ph", orig_ph)
+                if orig_ph:
+                    tr_ph = translate_ui_text(orig_ph, lang)
+                    if tr_ph != w.placeholderText():
+                        w.setPlaceholderText(tr_ph)
 
     def _build_theme_step(self) -> QWidget:
         card = QFrame(self)
