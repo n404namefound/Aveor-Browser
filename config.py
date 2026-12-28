@@ -106,6 +106,9 @@ class BrowserConfig:
     newtab_wallpaper: str = "aurora"
     newtab_bg_color: str = ""
     newtab_bg_image: str = ""
+    newtab_bg_dim: int = 28
+    newtab_bg_blur: int = 0
+    newtab_bg_fit: str = "cover"
     newtab_show_clock: bool = True
     newtab_show_bookmarks: bool = True
     autoplay: bool = True
@@ -176,6 +179,14 @@ class BrowserConfig:
             merged["density"] = "compact"
         if merged["newtab_wallpaper"] not in NEWTAB_WALLPAPERS:
             merged["newtab_wallpaper"] = "aurora"
+        if not isinstance(merged.get("newtab_bg_dim"), int):
+            merged["newtab_bg_dim"] = 28
+        merged["newtab_bg_dim"] = max(0, min(80, merged["newtab_bg_dim"]))
+        if not isinstance(merged.get("newtab_bg_blur"), int):
+            merged["newtab_bg_blur"] = 0
+        merged["newtab_bg_blur"] = max(0, min(24, merged["newtab_bg_blur"]))
+        if merged.get("newtab_bg_fit") not in ("cover", "contain", "center"):
+            merged["newtab_bg_fit"] = "cover"
         if merged["search_engine"] == "Zenith (на базе Google)":
             merged["search_engine"] = "Zenit"
         if merged["search_engine"] not in SEARCH_ENGINES:
@@ -286,3 +297,22 @@ def apply_pending_profile_reset(profile_dir: Path, allowed_root: Path | None = N
     if not target.exists():
         marker.unlink(missing_ok=True)
     return True
+
+
+def save_custom_wallpaper(source: str | Path | bytes, ext: str = ".png") -> str:
+    """Copy a local image or raw image bytes into DATA_DIR/wallpapers and return its file URI."""
+    wp_dir = DATA_DIR / "wallpapers"
+    wp_dir.mkdir(parents=True, exist_ok=True)
+    if isinstance(source, (bytes, bytearray)):
+        suffix = ext if str(ext).startswith(".") else f".{ext}"
+        dest = wp_dir / f"custom_wallpaper{suffix.lower()}"
+        dest.write_bytes(bytes(source))
+        return dest.as_uri()
+    src_path = Path(source)
+    suffix = src_path.suffix.lower() or ".png"
+    if suffix not in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"):
+        suffix = ".png"
+    dest = wp_dir / f"custom_wallpaper{suffix}"
+    if src_path.resolve() != dest.resolve():
+        shutil.copy2(src_path, dest)
+    return dest.as_uri()

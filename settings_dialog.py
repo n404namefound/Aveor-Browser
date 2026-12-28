@@ -4,7 +4,8 @@ import shutil
 from dataclasses import fields as dc_fields
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QBuffer, QIODevice, QSize, Qt, QUrl, Signal
+from PySide6.QtGui import QPixmap
 from PySide6.QtWebEngineCore import QWebEnginePermission
 from PySide6.QtWidgets import (
     QApplication,
@@ -24,6 +25,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSlider,
     QSpinBox,
     QStackedWidget,
     QVBoxLayout,
@@ -38,6 +40,7 @@ from config import (
     SEARCH_ENGINES,
     ZENIT_BACKENDS,
     BrowserConfig,
+    save_custom_wallpaper,
 )
 from chrome_extensions import ChromeExtensionsCard
 from extensions import ExtensionManager
@@ -342,7 +345,8 @@ class UIBuilderPreview(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("PreviewShell")
-        self.setFixedHeight(195)
+        self.setFixedHeight(225)
+        self._bg_pixmap_cache: tuple[str, QPixmap] | None = None
 
         self._shell_lay = QHBoxLayout(self)
         self._shell_lay.setContentsMargins(10, 10, 10, 10)
@@ -368,6 +372,16 @@ class UIBuilderPreview(QFrame):
         m_lay.setContentsMargins(0, 0, 0, 0)
         m_lay.setSpacing(6)
 
+        self.top_tabs = QFrame(self.main_col)
+        tt_lay = QHBoxLayout(self.top_tabs)
+        tt_lay.setContentsMargins(6, 3, 6, 3)
+        tt_lay.setSpacing(4)
+        self.lbl_top_tab = QLabel("✦ Aveor", self.top_tabs)
+        self.lbl_top_new = QLabel("+", self.top_tabs)
+        tt_lay.addWidget(self.lbl_top_tab)
+        tt_lay.addWidget(self.lbl_top_new)
+        tt_lay.addStretch(1)
+
         self.toolbar = QFrame(self.main_col)
         self.tb_lay = QHBoxLayout(self.toolbar)
         self.tb_lay.setContentsMargins(6, 4, 6, 4)
@@ -375,38 +389,126 @@ class UIBuilderPreview(QFrame):
         self._tb_widgets: list[QWidget] = []
 
         self.content = QFrame(self.main_col)
+        self.content.setMinimumHeight(110)
+        self.bg_img_lbl = QLabel(self.content)
+        self.bg_img_lbl.setScaledContents(False)
+        self.bg_img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.bg_dim_lbl = QLabel(self.content)
         c_lay = QVBoxLayout(self.content)
         c_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        c_lay.setSpacing(4)
+        self.lbl_clock = QLabel("12:00", self.content)
+        self.lbl_clock.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_content = QLabel("Aveor Viewport", self.content)
         self.lbl_content.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        c_lay.addWidget(self.lbl_clock)
         c_lay.addWidget(self.lbl_content)
 
+        m_lay.addWidget(self.top_tabs)
         m_lay.addWidget(self.toolbar)
         m_lay.addWidget(self.content, 1)
 
         self._shell_lay.addWidget(self.side_col)
         self._shell_lay.addWidget(self.main_col, 1)
 
-    def apply_state(self, mode: str, accent: str, sidebar_pos: str, buttons: list[str], lang: str):
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_bg_overlay_geometry()
+
+    def _sync_bg_overlay_geometry(self):
+        r = self.content.rect()
+        self.bg_img_lbl.setGeometry(r)
+        self.bg_dim_lbl.setGeometry(r)
+        self.bg_img_lbl.lower()
+        self.bg_dim_lbl.raise_()
+        self.lbl_clock.raise_()
+        self.lbl_content.raise_()
+
+    def apply_state(
+        self,
+        mode: str,
+        accent: str,
+        sidebar_pos: str,
+        buttons: list[str],
+        lang: str,
+        tab_layout: str = "vertical",
+        shape_style: str = "expressive",
+        wallpaper: str = "aurora",
+        bg_color: str = "",
+        bg_image: str = "",
+        bg_dim: int = 28,
+    ):
         p = build_m3_palette(mode, accent)
+        rad = {"expressive": 14, "balanced": 8, "sharp": 2}.get(shape_style, 12)
+        is_vert = tab_layout == "vertical"
+        self.side_col.setVisible(is_vert)
+        self.top_tabs.setVisible(not is_vert)
+
         want_idx = 0 if sidebar_pos == "left" else 1
         if self._shell_lay.indexOf(self.side_col) != want_idx:
             self._shell_lay.removeWidget(self.side_col)
             self._shell_lay.insertWidget(want_idx, self.side_col)
 
-        self.setStyleSheet(f"background:{p['shell']}; border:1px solid {p['outline']}; border-radius:16px;")
-        self.side_col.setStyleSheet(f"background:{p['surface_container_lowest']}; border:1px solid {p['outline_variant']}; border-radius:12px;")
+        self.setStyleSheet(f"background:{p['shell']}; border:1px solid {p['outline']}; border-radius:{rad + 2}px;")
+        self.side_col.setStyleSheet(f"background:{p['surface_container_lowest']}; border:1px solid {p['outline_variant']}; border-radius:{rad}px;")
         self.lbl_brand.setStyleSheet(f"color:{p['on_surface']}; font-weight:700; font-size:12px; border:none;")
         self.lbl_newtab.setText(f"+ {tr('new_tab', lang)}")
-        self.lbl_newtab.setStyleSheet(f"background:{p['primary']}; color:{p['on_primary']}; border-radius:9px; padding:4px 8px; font-weight:600; font-size:10px; border:none;")
+        self.lbl_newtab.setStyleSheet(f"background:{p['primary']}; color:{p['on_primary']}; border-radius:{max(4, rad - 3)}px; padding:4px 8px; font-weight:600; font-size:10px; border:none;")
         self.lbl_tab1.setText(tr("tabs_title", lang))
-        self.lbl_tab1.setStyleSheet(f"background:{p['primary_container']}; color:{p['on_primary_container']}; border-radius:8px; padding:4px 8px; font-size:10px; border:none;")
+        self.lbl_tab1.setStyleSheet(f"background:{p['primary_container']}; color:{p['on_primary_container']}; border-radius:{max(3, rad - 4)}px; padding:4px 8px; font-size:10px; border:none;")
         self.lbl_ws.setText(tr("workspace_title", lang))
-        self.lbl_ws.setStyleSheet(f"background:{p['surface_container_high']}; color:{p['on_surface_variant']}; border-radius:8px; padding:4px 8px; font-size:10px; border:none;")
-        self.toolbar.setStyleSheet(f"background:{p['surface_container']}; border:1px solid {p['outline_variant']}; border-radius:10px;")
-        self.content.setStyleSheet(f"background:{p['surface']}; border:1px solid {p['outline_variant']}; border-radius:12px;")
+        self.lbl_ws.setStyleSheet(f"background:{p['surface_container_high']}; color:{p['on_surface_variant']}; border-radius:{max(3, rad - 4)}px; padding:4px 8px; font-size:10px; border:none;")
+        self.top_tabs.setStyleSheet(f"background:{p['surface_container_lowest']}; border:1px solid {p['outline_variant']}; border-radius:{max(4, rad - 3)}px;")
+        self.lbl_top_tab.setStyleSheet(f"background:{p['primary_container']}; color:{p['on_primary_container']}; border-radius:{max(3, rad - 5)}px; padding:2px 8px; font-size:10px; font-weight:600; border:none;")
+        self.lbl_top_new.setStyleSheet(f"background:{p['primary']}; color:{p['on_primary']}; border-radius:{max(3, rad - 5)}px; padding:2px 7px; font-size:10px; font-weight:700; border:none;")
+        self.toolbar.setStyleSheet(f"background:{p['surface_container']}; border:1px solid {p['outline_variant']}; border-radius:{max(4, rad - 2)}px;")
+
+        wp_bg = p["surface"]
+        if bg_color and not bg_image:
+            wp_bg = bg_color
+        elif not bg_image:
+            if wallpaper == "aurora":
+                wp_bg = f"qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 {p['surface']}, stop:0.5 {p['primary_container']}, stop:1 {p['surface_container_high']})"
+            elif wallpaper == "mesh":
+                wp_bg = f"qlineargradient(x1:0,y1:1,x2:1,y2:0, stop:0 {p['surface_container']}, stop:0.5 {p['tertiary_container']}, stop:1 {p['primary_container']})"
+            elif wallpaper == "sunset":
+                wp_bg = "qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #2b192e, stop:0.5 #5a2a42, stop:1 #1b1724)"
+            elif wallpaper == "obsidian":
+                wp_bg = "qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #0d0e12, stop:1 #181a24)"
+
+        self.content.setStyleSheet(f"background:{wp_bg}; border:1px solid {p['outline_variant']}; border-radius:{rad}px;")
+        self.bg_img_lbl.clear()
+        self.bg_img_lbl.setVisible(False)
+        self.bg_dim_lbl.setVisible(False)
+
+        has_photo = False
+        if bg_image:
+            local_path = QUrl(bg_image).toLocalFile() if bg_image.startswith("file:") else ""
+            if local_path and Path(local_path).is_file():
+                if self._bg_pixmap_cache and self._bg_pixmap_cache[0] == local_path:
+                    pix = self._bg_pixmap_cache[1]
+                else:
+                    pix = QPixmap(local_path)
+                    if not pix.isNull():
+                        self._bg_pixmap_cache = (local_path, pix)
+                if not pix.isNull():
+                    has_photo = True
+                    target_sz = self.content.size() if self.content.width() > 20 else QSize(360, 120)
+                    scaled = pix.scaled(target_sz, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+                    self.bg_img_lbl.setPixmap(scaled)
+                    self.bg_img_lbl.setVisible(True)
+                    alpha = max(0, min(210, int(bg_dim * 2.55)))
+                    self.bg_dim_lbl.setStyleSheet(f"background: rgba(0, 0, 0, {alpha}); border:none; border-radius:{rad}px;")
+                    self.bg_dim_lbl.setVisible(True)
+
+        text_col = "#f5f4f8" if (has_photo or wallpaper in ("sunset", "obsidian")) else p["on_surface"]
+        self.lbl_clock.setStyleSheet(f"color:{text_col}; font-size:20px; font-weight:700; border:none; background:transparent;")
         self.lbl_content.setText(tr("search_placeholder", lang))
-        self.lbl_content.setStyleSheet(f"color:{p['on_surface_variant']}; font-size:11px; border:none;")
+        self.lbl_content.setStyleSheet(
+            f"color:{text_col}; background:{'rgba(20,20,26,0.55)' if has_photo else p['surface_container']}; "
+            f"border:1px solid {p['outline_variant']}; border-radius:{max(4, rad - 2)}px; padding:4px 12px; font-size:10px;"
+        )
+        self._sync_bg_overlay_geometry()
 
         while self.tb_lay.count():
             it = self.tb_lay.takeAt(0)
@@ -422,7 +524,7 @@ class UIBuilderPreview(QFrame):
                 self.tb_lay.addWidget(lbl)
 
         omni = QLabel(tr("search_placeholder", lang), self.toolbar)
-        omni.setStyleSheet(f"background:{p['surface']}; color:{p['on_surface_variant']}; border:1px solid {p['outline']}; border-radius:8px; padding:2px 8px; font-size:10px;")
+        omni.setStyleSheet(f"background:{p['surface']}; color:{p['on_surface_variant']}; border:1px solid {p['outline']}; border-radius:{max(4, rad - 4)}px; padding:2px 8px; font-size:10px;")
         self.tb_lay.addWidget(omni, 1)
 
         for k in buttons:
@@ -784,33 +886,89 @@ class SettingsPageWidget(QWidget):
 
     def _describe_custom_bg(self) -> str:
         if self._custom_bg_image:
-            return f"Фон: {Path(self._custom_bg_image).name}"
+            if self._custom_bg_image.startswith("http"):
+                return f"URL: {self._custom_bg_image[:42]}"
+            return f"Фон: {Path(QUrl(self._custom_bg_image).toLocalFile() or self._custom_bg_image).name}"
         if self._custom_bg_color:
             return f"Свой цвет: {self._custom_bg_color}"
         return "Используется встроенная атмосфера"
+
+    def _sync_bg_status_labels(self):
+        txt = self._describe_custom_bg()
+        if hasattr(self, "lbl_bg_status"):
+            self.lbl_bg_status.setText(txt)
+        if hasattr(self, "lbl_builder_bg_status"):
+            self.lbl_builder_bg_status.setText(txt)
 
     def _pick_newtab_bg_color(self):
         c = QColorDialog.getColor(parent=self, title="Цвет фона новой вкладки")
         if c.isValid():
             self._custom_bg_color = c.name()
             self._custom_bg_image = ""
-            self.lbl_bg_status.setText(self._describe_custom_bg())
+            self._sync_bg_status_labels()
+            self._sync_ui_builder_preview()
             self._live_preview()
 
     def _pick_newtab_bg_image(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Выберите изображение фона", "", "Изображения (*.png *.jpg *.jpeg *.webp *.bmp)"
+            self, "Выберите изображение обоев", "", "Изображения (*.png *.jpg *.jpeg *.webp *.bmp *.gif)"
         )
         if path:
-            self._custom_bg_image = Path(path).as_uri()
+            self._custom_bg_image = save_custom_wallpaper(path)
             self._custom_bg_color = ""
-            self.lbl_bg_status.setText(f"Фон: {Path(path).name}")
+            self._sync_bg_status_labels()
+            self._sync_ui_builder_preview()
             self._live_preview()
+
+    def _paste_wallpaper_from_clipboard(self):
+        cb = QApplication.clipboard()
+        mime = cb.mimeData()
+        if mime and mime.hasImage():
+            img = cb.image()
+            if not img.isNull():
+                buf = QBuffer()
+                buf.open(QIODevice.OpenModeFlag.WriteOnly)
+                img.save(buf, "PNG")
+                self._custom_bg_image = save_custom_wallpaper(bytes(buf.data()), ".png")
+                self._custom_bg_color = ""
+                self._sync_bg_status_labels()
+                self._sync_ui_builder_preview()
+                self._live_preview()
+                return
+        text = (cb.text() or "").strip()
+        if text.startswith(("http://", "https://", "file://", "data:image/")):
+            self._custom_bg_image = text
+            self._custom_bg_color = ""
+            if hasattr(self, "edit_wp_url"):
+                self.edit_wp_url.setText(text)
+            self._sync_bg_status_labels()
+            self._sync_ui_builder_preview()
+            self._live_preview()
+            return
+        QMessageBox.information(self, "Обои из буфера", "В буфере обмена нет изображения или ссылки на картинку.")
+
+    def _apply_wallpaper_url(self):
+        if not hasattr(self, "edit_wp_url"):
+            return
+        url = self.edit_wp_url.text().strip()
+        if not url:
+            return
+        if not url.startswith(("http://", "https://", "file://", "data:image/")):
+            QMessageBox.warning(self, "Неверная ссылка", "Укажите ссылку вида https://... или file:///...")
+            return
+        self._custom_bg_image = url
+        self._custom_bg_color = ""
+        self._sync_bg_status_labels()
+        self._sync_ui_builder_preview()
+        self._live_preview()
 
     def _reset_newtab_bg(self):
         self._custom_bg_color = ""
         self._custom_bg_image = ""
-        self.lbl_bg_status.setText(self._describe_custom_bg())
+        if hasattr(self, "edit_wp_url"):
+            self.edit_wp_url.clear()
+        self._sync_bg_status_labels()
+        self._sync_ui_builder_preview()
         self._live_preview()
 
     def _build_layout_tab(self) -> QWidget:
@@ -1510,7 +1668,23 @@ class SettingsPageWidget(QWidget):
         p_lay.addWidget(self.ui_builder_preview)
         lay.addWidget(prev_card)
 
-        lang_card, l_lay = self._make_card(page, "Язык и расположение (RU / EN)")
+        presets_card, pr_lay = self._make_card(page, "Быстрые пресеты интерфейса")
+        pr_row = QHBoxLayout()
+        pr_row.setSpacing(8)
+        for p_title, p_id in (
+            ("Студия (Pro)", "studio"),
+            ("Минимализм", "minimal"),
+            ("Компактный", "compact"),
+            ("Классический верх", "classic_top"),
+        ):
+            b = QPushButton(p_title, presets_card)
+            b.setObjectName("TonalButton" if p_id == "studio" else "EssentialTile")
+            b.clicked.connect(lambda _=False, pid=p_id: self._apply_ui_preset(pid))
+            pr_row.addWidget(b)
+        pr_lay.addLayout(pr_row)
+        lay.addWidget(presets_card)
+
+        lang_card, l_lay = self._make_card(page, "Язык, макет и форма")
         grid = QGridLayout()
         grid.setSpacing(10)
         self.combo_language = QComboBox(lang_card)
@@ -1529,12 +1703,116 @@ class SettingsPageWidget(QWidget):
             self.combo_sidebar_pos.setCurrentIndex(sp_idx)
         self.combo_sidebar_pos.currentIndexChanged.connect(self._on_ui_builder_changed)
 
+        self.combo_builder_layout = QComboBox(lang_card)
+        self.combo_builder_layout.addItem("Вертикально (боковая панель)", "vertical")
+        self.combo_builder_layout.addItem("Горизонтально (вкладки сверху)", "horizontal")
+        bl_idx = self.combo_builder_layout.findData(getattr(self.config, "tab_layout", "vertical"))
+        if bl_idx >= 0:
+            self.combo_builder_layout.setCurrentIndex(bl_idx)
+        self.combo_builder_layout.currentIndexChanged.connect(self._on_builder_layout_changed)
+
+        self.combo_builder_shape = QComboBox(lang_card)
+        self.combo_builder_shape.addItem("Мягкие капсулы (Pill)", "expressive")
+        self.combo_builder_shape.addItem("Скруглённые", "balanced")
+        self.combo_builder_shape.addItem("Строгие углы", "sharp")
+        bs_idx = self.combo_builder_shape.findData(getattr(self.config, "shape_style", "expressive"))
+        if bs_idx >= 0:
+            self.combo_builder_shape.setCurrentIndex(bs_idx)
+        self.combo_builder_shape.currentIndexChanged.connect(self._on_builder_shape_changed)
+
         grid.addWidget(QLabel("Язык интерфейса:", lang_card), 0, 0)
         grid.addWidget(self.combo_language, 0, 1)
-        grid.addWidget(QLabel("Сторона панели вкладок:", lang_card), 1, 0)
-        grid.addWidget(self.combo_sidebar_pos, 1, 1)
+        grid.addWidget(QLabel("Расположение вкладок:", lang_card), 1, 0)
+        grid.addWidget(self.combo_builder_layout, 1, 1)
+        grid.addWidget(QLabel("Сторона панели вкладок:", lang_card), 2, 0)
+        grid.addWidget(self.combo_sidebar_pos, 2, 1)
+        grid.addWidget(QLabel("Стиль скругления:", lang_card), 3, 0)
+        grid.addWidget(self.combo_builder_shape, 3, 1)
         l_lay.addLayout(grid)
         lay.addWidget(lang_card)
+
+        wp_card, w_lay = self._make_card(page, "Обои и фон новой вкладки")
+        wp_top = QHBoxLayout()
+        wp_top.addWidget(QLabel("Атмосфера:", wp_card))
+        self.combo_builder_wp = QComboBox(wp_card)
+        for key, label in NEWTAB_WALLPAPERS.items():
+            self.combo_builder_wp.addItem(label, key)
+        bwp_idx = self.combo_builder_wp.findData(self.config.newtab_wallpaper)
+        if bwp_idx >= 0:
+            self.combo_builder_wp.setCurrentIndex(bwp_idx)
+        self.combo_builder_wp.currentIndexChanged.connect(self._on_builder_wp_changed)
+        wp_top.addWidget(self.combo_builder_wp, 1)
+        w_lay.addLayout(wp_top)
+
+        wp_btns = QHBoxLayout()
+        wp_btns.setSpacing(6)
+        btn_wp_file = QPushButton("Загрузить с диска…", wp_card)
+        btn_wp_file.setObjectName("TonalButton")
+        btn_wp_file.clicked.connect(self._pick_newtab_bg_image)
+        btn_wp_clip = QPushButton("Из буфера обмена", wp_card)
+        btn_wp_clip.setObjectName("TonalButton")
+        btn_wp_clip.clicked.connect(self._paste_wallpaper_from_clipboard)
+        btn_wp_col = QPushButton("Свой цвет…", wp_card)
+        btn_wp_col.setObjectName("EssentialTile")
+        btn_wp_col.clicked.connect(self._pick_newtab_bg_color)
+        btn_wp_rst = QPushButton("Сбросить", wp_card)
+        btn_wp_rst.setObjectName("EssentialTile")
+        btn_wp_rst.clicked.connect(self._reset_newtab_bg)
+        wp_btns.addWidget(btn_wp_file)
+        wp_btns.addWidget(btn_wp_clip)
+        wp_btns.addWidget(btn_wp_col)
+        wp_btns.addWidget(btn_wp_rst)
+        w_lay.addLayout(wp_btns)
+
+        wp_url_row = QHBoxLayout()
+        self.edit_wp_url = QLineEdit(wp_card)
+        self.edit_wp_url.setPlaceholderText("Вставьте прямую ссылку на картинку (https://...)")
+        if self._custom_bg_image.startswith("http"):
+            self.edit_wp_url.setText(self._custom_bg_image)
+        btn_wp_url = QPushButton("Применить URL", wp_card)
+        btn_wp_url.setObjectName("EssentialTile")
+        btn_wp_url.clicked.connect(self._apply_wallpaper_url)
+        wp_url_row.addWidget(self.edit_wp_url, 1)
+        wp_url_row.addWidget(btn_wp_url)
+        w_lay.addLayout(wp_url_row)
+
+        wp_fx = QGridLayout()
+        wp_fx.setSpacing(8)
+        self.slider_bg_dim = QSlider(Qt.Orientation.Horizontal, wp_card)
+        self.slider_bg_dim.setRange(0, 80)
+        self.slider_bg_dim.setValue(int(getattr(self.config, "newtab_bg_dim", 28)))
+        self.lbl_bg_dim_val = QLabel(f"{self.slider_bg_dim.value()}%", wp_card)
+        self.slider_bg_dim.valueChanged.connect(self._on_bg_fx_changed)
+
+        self.slider_bg_blur = QSlider(Qt.Orientation.Horizontal, wp_card)
+        self.slider_bg_blur.setRange(0, 24)
+        self.slider_bg_blur.setValue(int(getattr(self.config, "newtab_bg_blur", 0)))
+        self.lbl_bg_blur_val = QLabel(f"{self.slider_bg_blur.value()} px", wp_card)
+        self.slider_bg_blur.valueChanged.connect(self._on_bg_fx_changed)
+
+        self.combo_bg_fit = QComboBox(wp_card)
+        self.combo_bg_fit.addItem("Заполнить экран (cover)", "cover")
+        self.combo_bg_fit.addItem("Вместить целиком (contain)", "contain")
+        self.combo_bg_fit.addItem("По центру (оригинал)", "center")
+        fit_idx = self.combo_bg_fit.findData(getattr(self.config, "newtab_bg_fit", "cover"))
+        if fit_idx >= 0:
+            self.combo_bg_fit.setCurrentIndex(fit_idx)
+        self.combo_bg_fit.currentIndexChanged.connect(self._on_bg_fx_changed)
+
+        wp_fx.addWidget(QLabel("Затемнение обоев:", wp_card), 0, 0)
+        wp_fx.addWidget(self.slider_bg_dim, 0, 1)
+        wp_fx.addWidget(self.lbl_bg_dim_val, 0, 2)
+        wp_fx.addWidget(QLabel("Размытие (Blur):", wp_card), 1, 0)
+        wp_fx.addWidget(self.slider_bg_blur, 1, 1)
+        wp_fx.addWidget(self.lbl_bg_blur_val, 1, 2)
+        wp_fx.addWidget(QLabel("Масштаб картинки:", wp_card), 2, 0)
+        wp_fx.addWidget(self.combo_bg_fit, 2, 1, 1, 2)
+        w_lay.addLayout(wp_fx)
+
+        self.lbl_builder_bg_status = QLabel(self._describe_custom_bg(), wp_card)
+        self.lbl_builder_bg_status.setObjectName("MutedText")
+        w_lay.addWidget(self.lbl_builder_bg_status)
+        lay.addWidget(wp_card)
 
         tb_card, t_lay = self._make_card(page, "Кнопки и порядок верхней панели")
         preset_row = QHBoxLayout()
@@ -2141,9 +2419,68 @@ class SettingsPageWidget(QWidget):
         self.tb_order_list.setCurrentRow(new_row)
         self._on_ui_builder_changed()
 
+    def _apply_ui_preset(self, preset_id: str):
+        if preset_id == "minimal":
+            self._set_combo_data(self.combo_builder_layout, "vertical")
+            self._set_combo_data(self.combo_sidebar_pos, "left")
+            self._set_combo_data(self.combo_builder_shape, "expressive")
+            self._populate_toolbar_order_list(["back", "forward", "reload", "settings", "menu"])
+        elif preset_id == "compact":
+            self._set_combo_data(self.combo_builder_layout, "vertical")
+            self._set_combo_data(self.combo_sidebar_pos, "left")
+            self._set_combo_data(self.combo_builder_shape, "balanced")
+            self._populate_toolbar_order_list(["back", "forward", "reload", "home", "downloads", "settings", "menu"])
+        elif preset_id == "classic_top":
+            self._set_combo_data(self.combo_builder_layout, "horizontal")
+            self._set_combo_data(self.combo_builder_shape, "balanced")
+            self._populate_toolbar_order_list(["back", "forward", "reload", "home", "new_tab", "downloads", "extensions", "settings", "menu"])
+        else:  # studio
+            self._set_combo_data(self.combo_builder_layout, "vertical")
+            self._set_combo_data(self.combo_sidebar_pos, "left")
+            self._set_combo_data(self.combo_builder_shape, "expressive")
+            self._populate_toolbar_order_list(list(self._toolbar_btn_labels.keys()))
+        self._on_ui_builder_changed()
+
+    @staticmethod
+    def _set_combo_data(combo: QComboBox, value: str):
+        idx = combo.findData(value)
+        if idx >= 0 and combo.currentIndex() != idx:
+            combo.blockSignals(True)
+            combo.setCurrentIndex(idx)
+            combo.blockSignals(False)
+
+    def _on_builder_layout_changed(self, *_args):
+        if hasattr(self, "combo_layout") and hasattr(self, "combo_builder_layout"):
+            self._set_combo_data(self.combo_layout, self.combo_builder_layout.currentData())
+        self._on_ui_builder_changed()
+
+    def _on_builder_shape_changed(self, *_args):
+        if hasattr(self, "combo_shape") and hasattr(self, "combo_builder_shape"):
+            self._set_combo_data(self.combo_shape, self.combo_builder_shape.currentData())
+        self._on_ui_builder_changed()
+
+    def _on_builder_wp_changed(self, *_args):
+        if hasattr(self, "combo_wallpaper") and hasattr(self, "combo_builder_wp"):
+            self._set_combo_data(self.combo_wallpaper, self.combo_builder_wp.currentData())
+        self._on_ui_builder_changed()
+
+    def _on_bg_fx_changed(self, *_args):
+        if hasattr(self, "lbl_bg_dim_val") and hasattr(self, "slider_bg_dim"):
+            self.lbl_bg_dim_val.setText(f"{self.slider_bg_dim.value()}%")
+        if hasattr(self, "lbl_bg_blur_val") and hasattr(self, "slider_bg_blur"):
+            self.lbl_bg_blur_val.setText(f"{self.slider_bg_blur.value()} px")
+        self._sync_ui_builder_preview()
+        self._live_preview()
+
     def _reset_ui_builder(self):
         self.combo_language.setCurrentIndex(0)
         self.combo_sidebar_pos.setCurrentIndex(0)
+        if hasattr(self, "combo_builder_layout"):
+            self._set_combo_data(self.combo_builder_layout, "vertical")
+            self._set_combo_data(self.combo_layout, "vertical")
+        if hasattr(self, "combo_builder_shape"):
+            self._set_combo_data(self.combo_builder_shape, "expressive")
+            self._set_combo_data(self.combo_shape, "expressive")
         self._populate_toolbar_order_list(BrowserConfig().toolbar_buttons)
         self._on_ui_builder_changed()
 
@@ -2154,7 +2491,23 @@ class SettingsPageWidget(QWidget):
         accent = self.combo_accent.currentData() if hasattr(self, "combo_accent") else self.config.accent_color
         pos = self.combo_sidebar_pos.currentData() or "left"
         lang = self.combo_language.currentData() or "ru"
-        self.ui_builder_preview.apply_state(mode, accent, pos, self._current_toolbar_buttons(), lang)
+        tab_layout = self.combo_builder_layout.currentData() if hasattr(self, "combo_builder_layout") else self.config.tab_layout
+        shape_style = self.combo_builder_shape.currentData() if hasattr(self, "combo_builder_shape") else self.config.shape_style
+        wp = self.combo_builder_wp.currentData() if hasattr(self, "combo_builder_wp") else self.config.newtab_wallpaper
+        dim = self.slider_bg_dim.value() if hasattr(self, "slider_bg_dim") else getattr(self.config, "newtab_bg_dim", 28)
+        self.ui_builder_preview.apply_state(
+            mode,
+            accent,
+            pos,
+            self._current_toolbar_buttons(),
+            lang,
+            tab_layout=tab_layout,
+            shape_style=shape_style,
+            wallpaper=wp,
+            bg_color=self._custom_bg_color,
+            bg_image=self._custom_bg_image,
+            bg_dim=dim,
+        )
 
     def _on_ui_builder_changed(self, *_args):
         lang = self.combo_language.currentData() or "ru"
@@ -2320,6 +2673,12 @@ class SettingsPageWidget(QWidget):
         self.config.newtab_wallpaper = self.combo_wallpaper.currentData()
         self.config.newtab_bg_color = self._custom_bg_color
         self.config.newtab_bg_image = self._custom_bg_image
+        if hasattr(self, "slider_bg_dim"):
+            self.config.newtab_bg_dim = int(self.slider_bg_dim.value())
+        if hasattr(self, "slider_bg_blur"):
+            self.config.newtab_bg_blur = int(self.slider_bg_blur.value())
+        if hasattr(self, "combo_bg_fit"):
+            self.config.newtab_bg_fit = self.combo_bg_fit.currentData() or "cover"
         self.config.newtab_show_clock = self.chk_show_clock.isChecked()
         self.config.newtab_show_bookmarks = self.chk_show_links.isChecked()
         self.config.home_url = self.edit_home.text().strip()
@@ -2379,6 +2738,9 @@ class SettingsPageWidget(QWidget):
             self.combo_wallpaper.currentData(),
             self._custom_bg_color,
             self._custom_bg_image,
+            self.slider_bg_dim.value() if hasattr(self, "slider_bg_dim") else 28,
+            self.slider_bg_blur.value() if hasattr(self, "slider_bg_blur") else 0,
+            self.combo_bg_fit.currentData() if hasattr(self, "combo_bg_fit") else "cover",
             self.chk_newtab.isChecked(),
             self.chk_show_clock.isChecked(),
             self.chk_show_links.isChecked(),

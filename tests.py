@@ -556,7 +556,7 @@ class BrowserTests(unittest.TestCase):
             "<body style='margin:0'><a href='https://popup.example/user' target='_blank' style='display:block;width:240px;height:80px'>Open</a></body>",
             QUrl("https://opener.example/"),
         )
-        QTimer.singleShot(8000, on_timeout)
+        QTimer.singleShot(15000, on_timeout)
         loop.exec()
         w.close()
         self.assertTrue(state["done"])

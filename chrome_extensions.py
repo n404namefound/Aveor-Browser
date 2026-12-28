@@ -2,6 +2,7 @@
 import atexit
 import shutil
 import tempfile
+import warnings
 from pathlib import Path
 
 from PySide6.QtCore import QTimer, QUrl, Qt
@@ -43,7 +44,13 @@ def _safe_extensions(manager) -> tuple[list, bool]:
     if manager is None:
         return [], False
     try:
-        raw = manager.extensions()
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message=r".*SbkConverter::copyToPython is null.*QWebEngineExtensionInfo.*",
+                category=RuntimeWarning,
+            )
+            raw = manager.extensions()
     except Exception:
         return [], True
     valid = [info for info in raw if info is not None]

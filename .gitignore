@@ -21,6 +21,7 @@ stats.json
 .startup_pending
 profile_data/
 extensions/
+wallpapers/
 icons/_arrow_*.svg
 
 # OS / editor artifacts

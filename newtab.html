@@ -572,6 +572,9 @@
       wallpaper: "aurora",
       bgColor: "",
       bgImage: "",
+      bgDim: 28,
+      bgBlur: 0,
+      bgFit: "cover",
       showClock: true,
       showBookmarks: true,
       animations: true,
@@ -653,18 +656,36 @@
 
     function applyCustomBackground() {
       const layer = document.getElementById("bgLayer");
+      const scrim = document.getElementById("bgScrim");
       if (!layer) return;
       const img = (state.bgImage || "").trim();
       const col = (state.bgColor || "").trim();
+      const dim = Math.max(0, Math.min(80, Number(state.bgDim ?? 28)));
+      const blur = Math.max(0, Math.min(24, Number(state.bgBlur ?? 0)));
+      const fit = ["cover", "contain", "center"].includes(state.bgFit) ? state.bgFit : "cover";
+
       layer.style.backgroundImage = "";
       layer.style.backgroundColor = "";
       layer.style.backgroundSize = "";
       layer.style.backgroundPosition = "";
+      layer.style.backgroundRepeat = "";
+      layer.style.filter = "";
+      layer.style.transform = "";
+      if (scrim) scrim.style.background = "";
+
       if (img && (/^(https?:\/\/|file:\/\/|data:image\/)/i.test(img))) {
         document.body.classList.add("has-custom-bg");
         layer.style.backgroundImage = `url("${img.replace(/"/g, "%22")}")`;
-        layer.style.backgroundSize = "cover";
+        layer.style.backgroundSize = fit === "center" ? "auto" : fit;
         layer.style.backgroundPosition = "center";
+        layer.style.backgroundRepeat = "no-repeat";
+        if (blur > 0) {
+          layer.style.filter = `blur(${blur}px)`;
+          layer.style.transform = "scale(1.04)";
+        }
+        if (scrim) {
+          scrim.style.background = `rgba(0, 0, 0, ${(dim / 100).toFixed(2)})`;
+        }
       } else if (col && /^#[0-9a-fA-F]{3,8}$/.test(col)) {
         document.body.classList.add("has-custom-bg");
         layer.style.backgroundColor = col;
