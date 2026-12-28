@@ -15,6 +15,7 @@ from PySide6.QtGui import (
 from PySide6.QtWebEngineCore import QWebEnginePermission
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QFrame,
     QGraphicsDropShadowEffect,
@@ -1180,6 +1181,85 @@ class PopupBlockedBanner(QFrame):
         self.lbl_text.setText(f"{prefix} ({target})." if target else f"{prefix}.")
         self.btn_open.setVisible(url.isValid() and url.scheme() in ("http", "https"))
         self.setVisible(True)
+
+
+class CrashRecoveryBanner(QFrame):
+    """Non-blocking banner offering to restore tabs after an unexpected crash."""
+
+    restore_clicked = Signal()
+    dismiss_clicked = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("FindBar")
+        self.setVisible(False)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(14, 7, 12, 7)
+        lay.setSpacing(8)
+
+        self.icon_lbl = QLabel(self)
+        self.icon_lbl.setFixedSize(16, 16)
+        self.lbl_text = QLabel("", self)
+        self.lbl_text.setWordWrap(True)
+
+        self.btn_restore = QPushButton("Восстановить сессию", self)
+        self.btn_restore.setObjectName("AccentButton")
+        self.btn_restore.clicked.connect(self.restore_clicked.emit)
+
+        self.btn_close = QPushButton("", self)
+        self.btn_close.setObjectName("TabCloseBtn")
+        self.btn_close.setToolTip("Закрыть")
+        self.btn_close.clicked.connect(self.dismiss_clicked.emit)
+
+        lay.addWidget(self.icon_lbl)
+        lay.addWidget(self.lbl_text, 1)
+        lay.addWidget(self.btn_restore)
+        lay.addWidget(self.btn_close)
+
+    def show_recovery(self, tab_count: int, mode: str, accent: str):
+        p = build_m3_palette(mode, accent)
+        self.icon_lbl.setPixmap(load_m3_pixmap("restore", p["primary"], 16))
+        self.btn_close.setIcon(load_m3_icon("close", p["on_surface_variant"], 12))
+        self.lbl_text.setText(
+            f"Предыдущий сеанс Aveor завершился неожиданно. Восстановить вкладки ({tab_count})?"
+        )
+        self.setVisible(True)
+
+
+class DraggableTabListWidget(QListWidget):
+    """Vertical tab list supporting drag-and-drop reordering without breaking item widgets."""
+
+    tab_move_requested = Signal(int, int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._drag_from_row = -1
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.setDropIndicatorShown(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
+
+    def startDrag(self, supportedActions):
+        self._drag_from_row = self.currentRow()
+        super().startDrag(supportedActions)
+
+    def dropEvent(self, event):
+        from_idx = self._drag_from_row
+        self._drag_from_row = -1
+        if event.source() is not self or from_idx < 0:
+            event.ignore()
+            return
+        pos = event.position().toPoint()
+        target_item = self.itemAt(pos)
+        if target_item is not None:
+            to_idx = self.row(target_item)
+        else:
+            to_idx = self.count() - 1
+        event.ignore()
+        if 0 <= from_idx < self.count() and 0 <= to_idx < self.count() and from_idx != to_idx:
+            self.tab_move_requested.emit(from_idx, to_idx)
 
 
 class SiteShieldPopup(FloatingPopup):

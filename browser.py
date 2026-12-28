@@ -84,6 +84,8 @@ from widgets import (
     AveorDevToolsPanel,
     AveorDevToolsWindow,
     CommandPalette,
+    CrashRecoveryBanner,
+    DraggableTabListWidget,
     ExtensionsPopover,
     HorizontalTabStrip,
     PermissionBanner,
@@ -107,6 +109,11 @@ SEARCH_HTML = app_config.BUNDLE_DIR / "search.html"
 _NEWTAB_RESOLVED = NEWTAB_HTML.resolve()
 _SEARCH_RESOLVED = SEARCH_HTML.resolve()
 _OPEN_WINDOWS: list["BrowserWindow"] = []
+_CLOSED_WINDOWS: list[dict] = []
+
+
+def _session_dirty_path() -> Path:
+    return app_config.DATA_DIR / ".session_dirty"
 
 
 def is_local_newtab_url(url: QUrl) -> bool:
@@ -310,6 +317,10 @@ class BrowserWindow(QMainWindow):
         self._is_loading = False
         self._mini_player = False
         self._always_on_top = False
+        self._floating_mode = False
+        self._floating_prev_geometry = None
+        self._floating_prev_maximized = False
+        self._crash_recovery_data: dict | None = None
         self._reset_in_progress = False
         self._manage_session = not incognito
 
@@ -334,6 +345,18 @@ class BrowserWindow(QMainWindow):
         self._notes_timer.setInterval(450)
         self._notes_timer.timeout.connect(lambda: self.config.save())
 
+        self._session_debounce_timer = QTimer(self)
+        self._session_debounce_timer.setSingleShot(True)
+        self._session_debounce_timer.setInterval(1500)
+        self._session_debounce_timer.timeout.connect(self._save_current_session)
+
+        self._autosave_timer = QTimer(self)
+        self._autosave_timer.setInterval(25000)
+        self._autosave_timer.timeout.connect(self._save_current_session)
+        if self._manage_session:
+            self._autosave_timer.start()
+
+        self.setAcceptDrops(True)
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowSystemMenuHint
@@ -352,9 +375,25 @@ class BrowserWindow(QMainWindow):
         self._setup_shortcuts()
         self.apply_config(self.config)
 
+        was_dirty_crash = False
+        if self._manage_session and not any(not w.incognito for w in _OPEN_WINDOWS):
+            dirty_p = _session_dirty_path()
+            was_dirty_crash = dirty_p.exists()
+            try:
+                dirty_p.parent.mkdir(parents=True, exist_ok=True)
+                dirty_p.write_text(datetime.now().isoformat(), encoding="utf-8")
+            except OSError:
+                pass
+
         restored = False
         if self._manage_session and self.config.restore_session:
             restored = self._restore_saved_session()
+            if restored and was_dirty_crash:
+                QTimer.singleShot(300, lambda: self._show_toast("Сессия восстановлена после сбоя", "restore"))
+        elif self._manage_session and was_dirty_crash:
+            crash_snap = load_session()
+            if isinstance(crash_snap.get("tabs"), list) and crash_snap["tabs"]:
+                self._crash_recovery_data = crash_snap
 
         if start_url:
             self.add_new_tab(QUrl.fromUserInput(start_url), label="Вкладка")
@@ -367,6 +406,12 @@ class BrowserWindow(QMainWindow):
             self.add_new_tab(QUrl(initial), label="Новая вкладка")
 
         self.addons = Addons(self)
+        if self._crash_recovery_data is not None and hasattr(self, "crash_banner"):
+            self.crash_banner.show_recovery(
+                len(self._crash_recovery_data.get("tabs", [])),
+                self.config.theme_mode,
+                self.config.accent_color,
+            )
         if first_run:
             self.show_onboarding()
 
@@ -433,10 +478,28 @@ class BrowserWindow(QMainWindow):
             if self._notes_timer.isActive():
                 self._notes_timer.stop()
                 self.config.save()
+            if self._session_debounce_timer.isActive():
+                self._session_debounce_timer.stop()
+            if self._autosave_timer.isActive():
+                self._autosave_timer.stop()
+            if not self.incognito:
+                snap = self._collect_session_snapshot()
+                if snap is not None and snap.get("tabs"):
+                    snap["closed_at"] = datetime.now().strftime("%H:%M")
+                    snap["title"] = self.windowTitle()
+                    _CLOSED_WINDOWS.append(snap)
+                    if len(_CLOSED_WINDOWS) > 15:
+                        del _CLOSED_WINDOWS[0]
             if self._manage_session and self.config.restore_session:
                 self._save_current_session()
         if self in _OPEN_WINDOWS:
             _OPEN_WINDOWS.remove(self)
+        if self._manage_session and not self._reset_in_progress:
+            if not any(not w.incognito for w in _OPEN_WINDOWS):
+                try:
+                    _session_dirty_path().unlink(missing_ok=True)
+                except OSError:
+                    pass
         super().closeEvent(event)
 
     def resizeEvent(self, event):
@@ -452,7 +515,11 @@ class BrowserWindow(QMainWindow):
         if hasattr(self, "suggest_popup") and self.suggest_popup.isVisible():
             self.suggest_popup.hide()
 
-    def _save_current_session(self):
+    def _schedule_session_save(self):
+        if self._manage_session and not self._reset_in_progress:
+            self._session_debounce_timer.start()
+
+    def _collect_session_snapshot(self) -> dict | None:
         tabs_data = []
         for i in range(self.stack.count()):
             pane = self.stack.widget(i)
@@ -479,17 +546,23 @@ class BrowserWindow(QMainWindow):
                     "pinned": pane.primary_view in self._pinned,
                 }
             )
-        if tabs_data:
-            save_session(
-                {
-                    "workspace": self.current_workspace,
-                    "active_index": self.stack.currentIndex(),
-                    "tabs": tabs_data,
-                }
-            )
+        if not tabs_data:
+            return None
+        return {
+            "workspace": self.current_workspace,
+            "active_index": self.stack.currentIndex(),
+            "tabs": tabs_data,
+        }
+
+    def _save_current_session(self):
+        snap = self._collect_session_snapshot()
+        if snap is not None:
+            save_session(snap)
 
     def _restore_saved_session(self) -> bool:
-        data = load_session()
+        return self._restore_session_data(load_session())
+
+    def _restore_session_data(self, data: dict) -> bool:
         tabs = data.get("tabs")
         if not isinstance(tabs, list) or not tabs:
             return False
@@ -554,7 +627,7 @@ class BrowserWindow(QMainWindow):
             self.profile.setPersistentPermissionsPolicy(
                 QWebEngineProfile.PersistentPermissionsPolicy.StoreOnDisk
             )
-            QTimer.singleShot(800, lambda: enable_extensions(self.profile))
+            QTimer.singleShot(800, self.profile, lambda p=self.profile: enable_extensions(p))
         # Без пометки QtWebEngine сайты видят обычный Chrome
         self.profile.setHttpUserAgent(
             re.sub(r"QtWebEngine/\S+ ", "", self.profile.httpUserAgent())
@@ -712,12 +785,13 @@ class BrowserWindow(QMainWindow):
         tabs_head_lay.addWidget(self.lbl_tab_count)
         side_layout.addWidget(self.tabs_head_host)
 
-        self.v_tab_list = QListWidget(self.sidebar)
+        self.v_tab_list = DraggableTabListWidget(self.sidebar)
         self.v_tab_list.setObjectName("ZenTabList")
         self.v_tab_list.setSpacing(4)
         self.v_tab_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.v_tab_list.customContextMenuRequested.connect(self._on_v_tab_context_menu)
         self.v_tab_list.currentRowChanged.connect(self._on_v_tab_selected)
+        self.v_tab_list.tab_move_requested.connect(self._move_tab)
         self.v_tab_list.viewport().installEventFilter(self)
         side_layout.addWidget(self.v_tab_list, 1)
 
@@ -940,6 +1014,11 @@ class BrowserWindow(QMainWindow):
         self.popup_banner.dismiss_clicked.connect(self._dismiss_blocked_popup)
         web_layout.addWidget(self.popup_banner)
 
+        self.crash_banner = CrashRecoveryBanner(self.web_container)
+        self.crash_banner.restore_clicked.connect(self._restore_after_crash)
+        self.crash_banner.dismiss_clicked.connect(self._dismiss_crash_banner)
+        web_layout.addWidget(self.crash_banner)
+
         self.stack = QStackedWidget(self.web_container)
         self.viewport_stack = QStackedWidget(self.web_container)
         self.viewport_stack.addWidget(self.stack)
@@ -1056,8 +1135,11 @@ class BrowserWindow(QMainWindow):
     def _setup_shortcuts(self):
         QShortcut(QKeySequence("Ctrl+T"), self, lambda: self.add_new_tab(self._new_tab_url()))
         QShortcut(QKeySequence("Ctrl+Shift+T"), self, self.reopen_closed_tab)
+        QShortcut(QKeySequence("Ctrl+Shift+D"), self, lambda: self.clone_tab())
         QShortcut(QKeySequence("Ctrl+N"), self, lambda: self._open_new_window(incognito=False))
         QShortcut(QKeySequence("Ctrl+Shift+N"), self, lambda: self._open_new_window(incognito=True))
+        QShortcut(QKeySequence("Ctrl+Alt+N"), self, lambda: self.reopen_closed_window())
+        QShortcut(QKeySequence("Ctrl+Alt+F"), self, self._toggle_floating_mode)
         QShortcut(QKeySequence("Ctrl+W"), self, lambda: self.close_tab(self.stack.currentIndex()))
         QShortcut(QKeySequence("Ctrl+L"), self, self._focus_url_bar)
         QShortcut(QKeySequence("Alt+D"), self, self._focus_url_bar)
@@ -1115,9 +1197,23 @@ class BrowserWindow(QMainWindow):
         menu = QMenu(self)
         menu.addAction("Командная палитра (Ctrl+K)", self.open_command_palette)
         menu.addAction("Новая вкладка (Ctrl+T)", lambda: self.add_new_tab(self._new_tab_url()))
+        menu.addAction("Клонировать вкладку (Ctrl+Shift+D)", lambda: self.clone_tab())
         menu.addAction("Новое окно (Ctrl+N)", lambda: self._open_new_window(False))
         menu.addAction("Окно инкогнито (Ctrl+Shift+N)", lambda: self._open_new_window(True))
         menu.addAction("Открыть закрытую вкладку (Ctrl+Shift+T)", self.reopen_closed_tab)
+        closed_win_menu = menu.addMenu("Закрытые окна")
+        if _CLOSED_WINDOWS:
+            for rev_i in range(len(_CLOSED_WINDOWS) - 1, -1, -1):
+                entry = _CLOSED_WINDOWS[rev_i]
+                cnt = len(entry.get("tabs", []))
+                tm = entry.get("closed_at", "")
+                closed_win_menu.addAction(
+                    f"Окно ({cnt} вкл.) — {tm}",
+                    lambda _=False, wi=rev_i: self.reopen_closed_window(wi),
+                )
+        else:
+            empty_act = closed_win_menu.addAction("Нет закрытых окон")
+            empty_act.setEnabled(False)
         menu.addAction("Домой", self._go_home)
         menu.addSeparator()
         menu.addAction("Split View — два окна (Ctrl+Alt+S)", self.toggle_split_view)
@@ -1140,6 +1236,7 @@ class BrowserWindow(QMainWindow):
             self._toggle_theme_mode,
         )
         menu.addAction("Поверх всех окон (Ctrl+Shift+P)", self._toggle_always_on_top)
+        menu.addAction("Плавающий режим (Ctrl+Alt+F)", self._toggle_floating_mode)
         menu.addAction("Мини-плеер (Ctrl+Shift+M)", self._toggle_mini_player)
         menu.addSeparator()
         menu.addAction("Инструменты разработчика (F12)", self.open_devtools)
@@ -1156,6 +1253,72 @@ class BrowserWindow(QMainWindow):
             return
         url = self._closed_tabs.pop()
         self.add_new_tab(QUrl(url), label="Восстановлено")
+
+    def clone_tab(self, index: int | None = None) -> QWebEngineView | None:
+        if index is None:
+            index = self.stack.currentIndex()
+        pane = self.stack.widget(index)
+        if not isinstance(pane, TabPaneContainer) or pane.is_internal():
+            return None
+        src_view = pane.primary_view
+        src_url = src_view.url()
+        if not src_url.isValid() or src_url.toString() == "about:blank":
+            src_url = self._new_tab_url()
+        src_ws = self._pane_workspace.get(pane, self.current_workspace)
+        prev_ws = self.current_workspace
+        self.current_workspace = src_ws
+        new_view = self.add_new_tab(src_url, label=src_view.title() or "Копия", switch=True)
+        new_view.setZoomFactor(src_view.zoomFactor())
+        new_idx = self._find_pane_index_for_view(new_view)
+        if new_idx != -1 and index + 1 < new_idx:
+            self._move_tab(new_idx, index + 1)
+        if prev_ws != src_ws:
+            self.current_workspace = src_ws
+            self._rebuild_workspaces()
+            self._apply_workspace_visibility()
+        return new_view
+
+    def reopen_closed_window(self, index: int = -1) -> "BrowserWindow | None":
+        if not _CLOSED_WINDOWS:
+            self._show_toast("Нет недавно закрытых окон", "restore")
+            return None
+        if index < 0:
+            index = len(_CLOSED_WINDOWS) - 1
+        if not (0 <= index < len(_CLOSED_WINDOWS)):
+            return None
+        snap = _CLOSED_WINDOWS.pop(index)
+        win = BrowserWindow(start_url=None, incognito=False, first_run=False)
+        for i in range(win.stack.count() - 1, -1, -1):
+            win._dispose_pane(i)
+        if win._restore_session_data(snap):
+            win.show()
+            win._show_toast("Закрытое окно восстановлено", "restore")
+            return win
+        win.close()
+        return None
+
+    def _restore_after_crash(self):
+        data = self._crash_recovery_data
+        self._crash_recovery_data = None
+        if hasattr(self, "crash_banner"):
+            self.crash_banner.hide()
+        if not data:
+            return
+        cur_empty = (
+            self.stack.count() == 1
+            and isinstance(self.stack.widget(0), TabPaneContainer)
+            and is_local_newtab_url(self.stack.widget(0).primary_view.url())
+        )
+        if self._restore_session_data(data):
+            if cur_empty and self.stack.count() > 1:
+                self._dispose_pane(0)
+                self._apply_workspace_visibility()
+            self._show_toast("Сессия восстановлена после сбоя", "restore")
+
+    def _dismiss_crash_banner(self):
+        self._crash_recovery_data = None
+        if hasattr(self, "crash_banner"):
+            self.crash_banner.hide()
 
     def toggle_split_view(self):
         pane = self.current_pane()
@@ -1239,12 +1402,15 @@ class BrowserWindow(QMainWindow):
             ("camera", "Сделать скриншот страницы (Ctrl+Shift+S)", "action", "screenshot"),
             ("notes", "Открыть / скрыть заметки и мини-панель", "action", "drawer"),
             ("plus", "Открыть новую вкладку (Ctrl+T)", "action", "new_tab"),
+            ("copy", "Клонировать текущую вкладку (Ctrl+Shift+D)", "action", "clone_tab"),
+            ("restore", "Восстановить закрытое окно (Ctrl+Alt+N)", "action", "reopen_window"),
             ("incognito", "Открыть окно инкогнито (Ctrl+Shift+N)", "action", "incognito"),
             ("layers", "Переключить макет вкладок (Zen / Chrome)", "action", "toggle_layout"),
             ("moon" if self.config.theme_mode == "dark" else "sun", "Переключить тему (Тёмная / Светлая)", "action", "toggle_theme"),
             ("history", "Открыть историю посещений (Ctrl+H)", "action", "history"),
             ("download", "Открыть загрузки (Ctrl+J)", "action", "downloads"),
             ("settings", "Открыть настройки (Ctrl+,)", "action", "settings"),
+            ("pip", "Плавающий режим окна (Ctrl+Alt+F)", "action", "floating_mode"),
             ("pip", "Режим мини-плеера (Ctrl+Shift+M)", "action", "mini_player"),
             ("command", "Открыть DevTools (F12)", "action", "devtools"),
         ]
@@ -1269,12 +1435,15 @@ class BrowserWindow(QMainWindow):
                 "screenshot": self.take_screenshot,
                 "drawer": self.toggle_side_drawer,
                 "new_tab": lambda: self.add_new_tab(self._new_tab_url()),
+                "clone_tab": lambda: self.clone_tab(),
+                "reopen_window": lambda: self.reopen_closed_window(),
                 "incognito": lambda: self._open_new_window(True),
                 "toggle_layout": self._toggle_tab_layout,
                 "toggle_theme": self._toggle_theme_mode,
                 "history": self._open_history,
                 "downloads": self._open_downloads,
                 "settings": self._open_settings,
+                "floating_mode": self._toggle_floating_mode,
                 "mini_player": self._toggle_mini_player,
                 "devtools": self.open_devtools,
             }
@@ -1845,6 +2014,73 @@ class BrowserWindow(QMainWindow):
         self.bookmarks_bar.setVisible(self.config.show_bookmarks_bar and not self._mini_player)
         self.sidebar.setVisible(is_vert and self.config.sidebar_visible and not self._mini_player)
 
+    def _toggle_floating_mode(self):
+        self._floating_mode = not self._floating_mode
+        if self._floating_mode:
+            self._floating_prev_maximized = self.isMaximized()
+            if self._floating_prev_maximized:
+                self.showNormal()
+            self._floating_prev_geometry = self.geometry()
+            self._always_on_top = True
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+            self.sidebar.setVisible(False)
+            self.bookmarks_bar.setVisible(False)
+            self.title_header.setVisible(False)
+            self.top_bar.setVisible(True)
+            self.resize(560, 380)
+            self.show()
+            self._update_window_mask()
+            self._show_toast("Плавающий режим включён (Ctrl+Alt+F для выхода)", "pip")
+        else:
+            self._always_on_top = False
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, False)
+            is_vert = self.config.tab_layout == "vertical"
+            self.title_header.setVisible(not is_vert)
+            self.sidebar.setVisible(is_vert and self.config.sidebar_visible)
+            self.bookmarks_bar.setVisible(self.config.show_bookmarks_bar)
+            if self._floating_prev_geometry is not None:
+                self.setGeometry(self._floating_prev_geometry)
+            self.show()
+            if self._floating_prev_maximized:
+                self.showMaximized()
+            self._update_window_mask()
+            self._show_toast("Плавающий режим выключен", "pip")
+
+    @staticmethod
+    def _extract_dropped_urls(mime_data) -> list[QUrl]:
+        urls: list[QUrl] = []
+        if mime_data.hasUrls():
+            for u in mime_data.urls():
+                if u.isValid() and (u.scheme() in ("http", "https", "file") or u.isLocalFile()):
+                    urls.append(QUrl(u))
+        elif mime_data.hasText():
+            raw = mime_data.text().strip()
+            for line in raw.splitlines():
+                part = line.strip()
+                if not part:
+                    continue
+                if part.startswith(("http://", "https://", "file://")):
+                    urls.append(QUrl(part))
+                elif Path(part).exists():
+                    urls.append(QUrl.fromLocalFile(str(Path(part).resolve())))
+        return urls
+
+    def dragEnterEvent(self, event):
+        if self._extract_dropped_urls(event.mimeData()):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dropEvent(self, event):
+        urls = self._extract_dropped_urls(event.mimeData())
+        if urls:
+            for u in urls:
+                self.add_new_tab(u, switch=True)
+            event.acceptProposedAction()
+            self._show_toast(f"Открыто через перетаскивание: {len(urls)}", "external")
+            return
+        super().dropEvent(event)
+
     def _find_internal_tab(self, kind: str) -> int:
         for i in range(self.stack.count()):
             pane = self.stack.widget(i)
@@ -2287,6 +2523,7 @@ class BrowserWindow(QMainWindow):
             self._select_tab(idx)
         if qurl is not None:
             view.setUrl(qurl)
+        self._schedule_session_save()
         return view
 
     def _on_pane_active_view_changed(self, view: QWebEngineView):
@@ -2522,8 +2759,8 @@ class BrowserWindow(QMainWindow):
             lambda: self._toggle_pin_tab(index),
         )
         menu.addAction(
-            "Дублировать вкладку",
-            lambda: self.add_new_tab(view.url(), label=view.title() or "Копия"),
+            "Клонировать вкладку",
+            lambda: self.clone_tab(index),
         )
         menu.addAction(
             "Открыть рядом (Split View)",
@@ -2698,6 +2935,7 @@ class BrowserWindow(QMainWindow):
         finally:
             self._syncing_tabs = False
         self._apply_workspace_visibility()
+        self._schedule_session_save()
 
         remaining = [
             i for i in range(self.stack.count())

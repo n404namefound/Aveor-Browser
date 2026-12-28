@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs
 
-from PySide6.QtCore import QEventLoop, QObject, QPoint, Qt, QTimer, QUrl, QUrlQuery
+from PySide6.QtCore import QEventLoop, QMimeData, QObject, QPoint, Qt, QTimer, QUrl, QUrlQuery
 from PySide6.QtTest import QTest
 from PySide6.QtWebEngineCore import (
     QWebEngineCertificateError,
@@ -42,6 +42,7 @@ class BrowserTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         td = Path(self._tmp.name)
         self._patches = [
+            patch.object(config, "DATA_DIR", td),
             patch.object(config, "CONFIG_PATH", td / "config.json"),
             patch.object(config, "SESSION_PATH", td / "session.json"),
             patch.object(config, "DOWNLOADS_PATH", td / "downloads.json"),
@@ -50,6 +51,7 @@ class BrowserTests(unittest.TestCase):
             patch.object(browser, "ALLOWED_PROFILE_ROOT", td),
             patch.object(extensions, "EXTENSIONS_DIR", td / "extensions"),
         ]
+        browser._CLOSED_WINDOWS.clear()
         for p in self._patches:
             p.start()
 
@@ -366,6 +368,7 @@ class BrowserTests(unittest.TestCase):
 
     def test_permissions_prompt_and_management(self):
         w = BrowserWindow("about:blank")
+        w.show()
         v = w.current_view()
         loop = QEventLoop()
         state = {"done": False, "timed_out": False}
@@ -1232,6 +1235,69 @@ class BrowserTests(unittest.TestCase):
             self.assertTrue(browser.is_local_search_url(captured[1]))
 
         w.close()
+
+    def test_block1_clone_closed_windows_crash_recovery_floating_dnd(self):
+        # 1) Clone tab places duplicate right after source and preserves zoom
+        w = BrowserWindow("https://example.com")
+        w.add_new_tab(QUrl("https://example.org"), label="Org", switch=False)
+        w._select_tab(0)
+        w.current_view().setZoomFactor(1.25)
+        cloned = w.clone_tab(0)
+        self.assertIsNotNone(cloned)
+        self.assertEqual(w.stack.count(), 3)
+        self.assertEqual(w.stack.currentIndex(), 1)
+        self.assertAlmostEqual(cloned.zoomFactor(), 1.25)
+
+        # 2) Drag-and-drop vertical tabs & dropped URLs
+        w.v_tab_list.tab_move_requested.emit(1, 2)
+        self.assertEqual(w.stack.currentIndex(), 2)
+        mime = QMimeData()
+        mime.setUrls([QUrl("https://dropped.example/")])
+        extracted = w._extract_dropped_urls(mime)
+        self.assertEqual(len(extracted), 1)
+        self.assertEqual(extracted[0].host(), "dropped.example")
+
+        # 3) Floating mode toggles WindowStaysOnTopHint & compact size, then restores
+        orig_size = w.size()
+        w._toggle_floating_mode()
+        self.assertTrue(w._floating_mode)
+        self.assertTrue(bool(w.windowFlags() & Qt.WindowType.WindowStaysOnTopHint))
+        self.assertTrue(w.sidebar.isHidden())
+        self.assertLess(w.size().width(), orig_size.width())
+        self.assertLess(w.size().height(), orig_size.height())
+        w._toggle_floating_mode()
+        self.assertFalse(w._floating_mode)
+        self.assertFalse(bool(w.windowFlags() & Qt.WindowType.WindowStaysOnTopHint))
+        self.assertEqual(w.size(), orig_size)
+
+        # 4) Closing window records entry in _CLOSED_WINDOWS and reopen_closed_window restores it
+        w.close()
+        APP.processEvents()
+        self.assertGreaterEqual(len(browser._CLOSED_WINDOWS), 1)
+        reopened = w.reopen_closed_window()
+        self.assertIsNotNone(reopened)
+        self.assertGreaterEqual(reopened.stack.count(), 3)
+        reopened.close()
+        APP.processEvents()
+
+        # 5) Crash recovery banner appears when .session_dirty exists and restore_session=False
+        cfg = BrowserConfig(restore_session=False)
+        cfg.save()
+        config.save_session({
+            "workspace": "Основное",
+            "active_index": 0,
+            "tabs": [
+                {"url": "https://crash-one.example/", "title": "One", "workspace": "Основное", "pinned": False},
+                {"url": "https://crash-two.example/", "title": "Two", "workspace": "Основное", "pinned": False},
+            ],
+        })
+        browser._session_dirty_path().write_text("crashed", encoding="utf-8")
+        w_rec = BrowserWindow()
+        self.assertFalse(w_rec.crash_banner.isHidden())
+        w_rec.crash_banner.btn_restore.click()
+        self.assertTrue(w_rec.crash_banner.isHidden())
+        self.assertEqual(w_rec.stack.count(), 2)
+        w_rec.close()
 
 
 if __name__ == "__main__":
