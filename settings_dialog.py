@@ -2165,6 +2165,26 @@ class SettingsPageWidget(QWidget):
                         translated = translate_ui_text(orig, lang)
                         if translated != w.text():
                             w.setText(translated)
+                elif isinstance(w, QComboBox):
+                    orig_items = w.property("_ru_items")
+                    if orig_items is None:
+                        orig_items = [w.itemText(i) for i in range(w.count())]
+                        w.setProperty("_ru_items", orig_items)
+                    for i, orig_t in enumerate(orig_items):
+                        if i < w.count():
+                            tr_t = translate_ui_text(orig_t, lang)
+                            if tr_t != w.itemText(i):
+                                w.setItemText(i, tr_t)
+                elif isinstance(w, QLineEdit):
+                    orig_ph = w.property("_ru_ph")
+                    if orig_ph is None:
+                        orig_ph = w.placeholderText()
+                        if orig_ph:
+                            w.setProperty("_ru_ph", orig_ph)
+                    if orig_ph:
+                        tr_ph = translate_ui_text(orig_ph, lang)
+                        if tr_ph != w.placeholderText():
+                            w.setPlaceholderText(tr_ph)
         if hasattr(self, "ui_builder_preview"):
             self._sync_ui_builder_preview()
 
