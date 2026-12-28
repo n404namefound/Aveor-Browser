@@ -380,6 +380,16 @@ RU_TO_EN: dict[str, str] = {
     "Яндекс + панель Zenit": "Yandex + Zenit panel",
     "На базе DuckDuckGo": "Powered by DuckDuckGo",
     "Локальная справка Zenit (Википедия + калькулятор)": "Local Zenit answers (Wikipedia + calculator)",
+    "Двойной клик по записи откроет страницу.": "Double-click an entry to open the page.",
+    "История посещений": "Browsing History",
+    "Открыть": "Open",
+    "Поиск по названию или адресу…": "Search by title or URL…",
+    "Пока нет активных или завершённых загрузок.": "No active or completed downloads yet.",
+    "Папка": "Folder",
+    "Готово": "Done",
+    "Название пространства…": "Workspace name…",
+    "Переименовать": "Rename",
+    "Настройки — Aveor Browser": "Settings — Aveor Browser",
 }
 
 
