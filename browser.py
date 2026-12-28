@@ -60,6 +60,7 @@ import config as app_config
 from downloads_dialog import DownloadsDialog
 from extensions import ExtensionManager
 from history_dialog import HistoryDialog, HistoryPageWidget
+from security_data import DomainRulesManager, PasswordManager
 from settings_dialog import OnboardingDialog, OnboardingPageWidget, SettingsDialog, SettingsPageWidget
 from suggestions import HistoryManager, SuggestWorker, get_cached_suggestions
 from zenit_search import (
@@ -88,6 +89,7 @@ from widgets import (
     DraggableTabListWidget,
     ExtensionsPopover,
     HorizontalTabStrip,
+    PasswordSaveBanner,
     PermissionBanner,
     PopupBlockedBanner,
     RoundedWebContainer,
@@ -282,6 +284,9 @@ class BrowserWebPage(QWebEnginePage):
                 if not source_id or is_local_newtab_url(QUrl(source_id)) or is_local_search_url(QUrl(source_id)):
                     self._dispatch_aveor_url(QUrl(message[len(prefix) :]))
                 return
+        if message.startswith("__AVEOR_PW__:") and self.url().scheme() in ("http", "https"):
+            self.browser_window.on_password_submitted(message[len("__AVEOR_PW__:") :], self)
+            return
         super().javaScriptConsoleMessage(level, message, line_number, source_id)
 
 
@@ -295,6 +300,8 @@ class BrowserWindow(QMainWindow):
         self.incognito = incognito
         self.config = BrowserConfig.load()
         self.history_mgr = HistoryManager()
+        self.password_mgr = PasswordManager()
+        self.domain_rules = DomainRulesManager()
         self.downloads_dlg = DownloadsDialog(self)
 
         self._pinned: set[QWebEngineView] = set()
@@ -1019,6 +1026,10 @@ class BrowserWindow(QMainWindow):
         self.crash_banner.dismiss_clicked.connect(self._dismiss_crash_banner)
         web_layout.addWidget(self.crash_banner)
 
+        self.password_banner = PasswordSaveBanner(self.web_container)
+        self.password_banner.save_clicked.connect(self._save_submitted_password)
+        web_layout.addWidget(self.password_banner)
+
         self.stack = QStackedWidget(self.web_container)
         self.viewport_stack = QStackedWidget(self.web_container)
         self.viewport_stack.addWidget(self.stack)
@@ -1699,7 +1710,7 @@ class BrowserWindow(QMainWindow):
         self._cleanup_orphan_workspaces()
 
         self._apply_web_settings()
-        self.ext_manager.apply(cfg.enabled_extensions, cfg.adblock_whitelist)
+        self.ext_manager.apply(cfg.enabled_extensions, self._effective_adblock_whitelist(cfg))
         self._apply_visual_theme(cfg)
 
         self._rebuild_bookmarks()
@@ -2544,7 +2555,9 @@ class BrowserWindow(QMainWindow):
     def _on_new_window_requested(
         self, request: QWebEngineNewWindowRequest, source_page: QWebEnginePage
     ):
-        if request.isUserInitiated():
+        rule = self.domain_rules.match(source_page.url().host()) if hasattr(self, "domain_rules") else None
+        popup_policy = rule.get("popups", "default") if rule else "default"
+        if popup_policy == "allow" or (popup_policy != "block" and request.isUserInitiated()):
             switch = (
                 request.destination()
                 != QWebEngineNewWindowRequest.DestinationType.InNewBackgroundTab
@@ -2593,6 +2606,22 @@ class BrowserWindow(QMainWindow):
         if ptype == QWebEnginePermission.PermissionType.Unsupported:
             permission.deny()
             return
+        perm_key_map = {
+            QWebEnginePermission.PermissionType.Notifications: "notifications",
+            QWebEnginePermission.PermissionType.Geolocation: "geolocation",
+            QWebEnginePermission.PermissionType.MediaVideoCapture: "camera",
+            QWebEnginePermission.PermissionType.MediaAudioCapture: "microphone",
+            QWebEnginePermission.PermissionType.ClipboardReadWrite: "clipboard",
+        }
+        p_key = perm_key_map.get(ptype)
+        if p_key:
+            default_policy = getattr(self.config, "permission_defaults", {}).get(p_key, "ask")
+            if default_policy == "deny":
+                permission.deny()
+                return
+            if default_policy == "allow":
+                permission.grant()
+                return
         origin = permission.origin().toString()
         for existing_page, existing_perm in self._pending_permissions:
             if (
@@ -3900,6 +3929,10 @@ class BrowserWindow(QMainWindow):
                 self._zenit_queries.pop(page, None)
             if not is_local_newtab_url(cur_url) and not is_local_search_url(cur_url) and not self.incognito:
                 self.history_mgr.add(view.title(), cur_url.toString())
+            if cur_url.scheme() in ("http", "https"):
+                self._apply_domain_rule_to_view(view)
+                if not self.incognito and getattr(self.config, "password_autofill", True):
+                    self._inject_password_helper(view)
         if view == self.current_view():
             pane = self._find_pane_for_view(view)
             if pane is not None and pane.is_internal():
@@ -3911,6 +3944,104 @@ class BrowserWindow(QMainWindow):
             self.progress_bar.setVisible(False)
             self._update_nav_buttons(view)
             self._update_bookmark_star()
+
+    def _effective_adblock_whitelist(self, cfg: BrowserConfig | None = None) -> list[str]:
+        base = list((cfg or self.config).adblock_whitelist)
+        if hasattr(self, "domain_rules"):
+            for dom, rule in self.domain_rules.list_rules().items():
+                if rule.get("adblock") == "allow" and dom not in base:
+                    base.append(dom.lstrip("*."))
+        return base
+
+    def _apply_domain_rule_to_view(self, view: QWebEngineView):
+        if not hasattr(self, "domain_rules") or view is None:
+            return
+        host = view.url().host()
+        rule = self.domain_rules.match(host)
+        page = view.page()
+        if rule is None:
+            page.settings().setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, True)
+            return
+        page.settings().setAttribute(
+            QWebEngineSettings.WebAttribute.JavascriptEnabled,
+            bool(rule.get("js_enabled", True)),
+        )
+        zoom = float(rule.get("zoom", 1.0))
+        if abs(view.zoomFactor() - zoom) > 0.01:
+            view.setZoomFactor(zoom)
+            if view == self.current_view():
+                self._update_zoom_badge(zoom)
+        dark_mode = rule.get("dark_mode", "default")
+        if dark_mode == "force":
+            page.runJavaScript(
+                "document.documentElement.style.filter='invert(0.92) hue-rotate(180deg)';"
+                "document.documentElement.style.background='#111';"
+            )
+        elif dark_mode == "off":
+            page.runJavaScript("document.documentElement.style.filter='';")
+
+    def _inject_password_helper(self, view: QWebEngineView):
+        if not hasattr(self, "password_mgr") or view is None:
+            return
+        host = view.url().host().lower().removeprefix("www.")
+        if not host:
+            return
+        matches = self.password_mgr.match_domain(host)
+        creds_json = json.dumps(
+            [{"u": m["username"], "p": m["password"]} for m in matches[:5]],
+            ensure_ascii=False,
+        )
+        js = f"""(function() {{
+  const creds = {creds_json};
+  const pwInputs = Array.from(document.querySelectorAll('input[type="password"]'));
+  if (!pwInputs.length) return;
+  if (creds.length > 0) {{
+    const first = creds[0];
+    pwInputs.forEach((pw) => {{
+      if (!pw.value) pw.value = first.p;
+      const form = pw.form || pw.closest('form') || document;
+      const userField = form.querySelector('input[type="email"],input[type="text"],input[name*="user" i],input[name*="login" i],input[name*="mail" i]');
+      if (userField && !userField.value) userField.value = first.u;
+    }});
+  }}
+  if (window.__aveorPwHooked) return;
+  window.__aveorPwHooked = true;
+  document.addEventListener('submit', function(ev) {{
+    const form = ev.target;
+    if (!form || !form.querySelector) return;
+    const pw = form.querySelector('input[type="password"]');
+    if (!pw || !pw.value) return;
+    const userField = form.querySelector('input[type="email"],input[type="text"],input[name*="user" i],input[name*="login" i],input[name*="mail" i]');
+    const u = userField ? (userField.value || '').trim() : '';
+    if (!u) return;
+    console.info('__AVEOR_PW__:' + JSON.stringify({{ domain: location.hostname, origin: location.origin, username: u, password: pw.value }}));
+  }}, true);
+}})();"""
+        view.page().runJavaScript(js)
+
+    def on_password_submitted(self, raw_json: str, source_page: QWebEnginePage):
+        if self.incognito or not hasattr(self, "password_banner"):
+            return
+        try:
+            data = json.loads(raw_json)
+        except Exception:
+            return
+        dom = (data.get("domain") or source_page.url().host() or "").strip().lower().removeprefix("www.")
+        user = (data.get("username") or "").strip()
+        pw = data.get("password") or ""
+        if not dom or not user or not pw:
+            return
+        for existing in self.password_mgr.match_domain(dom):
+            if existing.get("username") == user and existing.get("password") == pw:
+                return
+        self.password_banner.show_prompt(dom, user, pw, self.config.theme_mode, self.config.accent_color)
+
+    def _save_submitted_password(self, domain: str, username: str, password: str):
+        try:
+            self.password_mgr.add_or_update(domain, username, password)
+            self._show_toast(f"Пароль для {domain} сохранён", "lock")
+        except Exception:
+            pass
 
     def _update_nav_buttons(self, view: QWebEngineView):
         history = view.history()

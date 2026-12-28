@@ -1227,6 +1227,62 @@ class CrashRecoveryBanner(QFrame):
         self.setVisible(True)
 
 
+class PasswordSaveBanner(QFrame):
+    """Non-blocking bar offering to save credentials submitted on a web page."""
+
+    save_clicked = Signal(str, str, str)
+    dismiss_clicked = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("FindBar")
+        self.setVisible(False)
+        self._domain = ""
+        self._username = ""
+        self._password = ""
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(14, 7, 12, 7)
+        lay.setSpacing(8)
+
+        self.icon_lbl = QLabel(self)
+        self.icon_lbl.setFixedSize(16, 16)
+        self.lbl_text = QLabel("", self)
+        self.lbl_text.setWordWrap(True)
+
+        self.btn_save = QPushButton("Сохранить пароль", self)
+        self.btn_save.setObjectName("AccentButton")
+        self.btn_save.clicked.connect(self._on_save)
+
+        self.btn_close = QPushButton("", self)
+        self.btn_close.setObjectName("TabCloseBtn")
+        self.btn_close.setToolTip("Не сохранять")
+        self.btn_close.clicked.connect(self._on_dismiss)
+
+        lay.addWidget(self.icon_lbl)
+        lay.addWidget(self.lbl_text, 1)
+        lay.addWidget(self.btn_save)
+        lay.addWidget(self.btn_close)
+
+    def _on_save(self):
+        self.setVisible(False)
+        self.save_clicked.emit(self._domain, self._username, self._password)
+
+    def _on_dismiss(self):
+        self.setVisible(False)
+        self.dismiss_clicked.emit()
+
+    def show_prompt(self, domain: str, username: str, password: str, mode: str, accent: str):
+        self._domain = domain
+        self._username = username
+        self._password = password
+        p = build_m3_palette(mode, accent)
+        self.icon_lbl.setPixmap(load_m3_pixmap("lock", p["primary"], 16))
+        self.btn_close.setIcon(load_m3_icon("close", p["on_surface_variant"], 12))
+        self.lbl_text.setText(f"Сохранить пароль для «{username}» на {domain}?")
+        self.setVisible(True)
+
+
 class DraggableTabListWidget(QListWidget):
     """Vertical tab list supporting drag-and-drop reordering without breaking item widgets."""
 

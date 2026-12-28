@@ -29,6 +29,7 @@ hiddenimports = [
     "extensions",
     "history_dialog",
     "register_windows",
+    "security_data",
     "settings_dialog",
     "suggestions",
     "theme",

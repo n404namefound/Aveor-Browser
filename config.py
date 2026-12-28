@@ -105,6 +105,16 @@ class BrowserConfig:
     side_panel_url: str = ""
     setup_completed: bool = False
     adblock_whitelist: list[str] = field(default_factory=list)
+    permission_defaults: dict[str, str] = field(
+        default_factory=lambda: {
+            "notifications": "ask",
+            "geolocation": "ask",
+            "camera": "ask",
+            "microphone": "ask",
+            "clipboard": "ask",
+        }
+    )
+    password_autofill: bool = True
     enabled_extensions: list[str] = field(
         default_factory=lambda: ["adblock_lite", "youtube_enhancer"]
     )

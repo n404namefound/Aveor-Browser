@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -39,6 +40,14 @@ from config import (
 from chrome_extensions import ChromeExtensionsCard
 from extensions import ExtensionManager
 import register_windows
+from security_data import (
+    DomainRulesManager,
+    PasswordManager,
+    create_profile_backup_zip,
+    export_sync_bundle,
+    import_sync_bundle,
+    restore_profile_backup_zip,
+)
 from theme import THEME_PRESETS, build_m3_palette, build_stylesheet
 from widgets import permission_type_label
 
@@ -296,6 +305,9 @@ class SettingsPageWidget(QWidget):
         "performance",
         "extensions",
         "privacy",
+        "passwords",
+        "domain_rules",
+        "sync_backup",
         "system",
     )
 
@@ -306,6 +318,10 @@ class SettingsPageWidget(QWidget):
         self.ext_manager = ext_manager
         self._dialog_mode = dialog_mode
         self._ext_checks: dict[str, QCheckBox] = {}
+        self._perm_default_combos: dict[str, QComboBox] = {}
+        self._pw_revealed = False
+        self.password_mgr = PasswordManager()
+        self.domain_rules = DomainRulesManager()
         self._cache_clearing_with_cookies = False
         self._custom_bg_color = config.newtab_bg_color
         self._custom_bg_image = config.newtab_bg_image
@@ -362,6 +378,9 @@ class SettingsPageWidget(QWidget):
             "Производительность и сеть",
             "Расширения",
             "Приватность и сброс",
+            "Пароли",
+            "Правила доменов",
+            "Бэкап и синхронизация",
             "Система и клавиши",
         ):
             self.nav.addItem(label)
@@ -374,6 +393,9 @@ class SettingsPageWidget(QWidget):
         self.pages.addWidget(self._wrap_scroll(self._build_performance_tab()))
         self.pages.addWidget(self._wrap_scroll(self._build_extensions_tab()))
         self.pages.addWidget(self._wrap_scroll(self._build_privacy_tab()))
+        self.pages.addWidget(self._wrap_scroll(self._build_passwords_tab()))
+        self.pages.addWidget(self._wrap_scroll(self._build_domain_rules_tab()))
+        self.pages.addWidget(self._wrap_scroll(self._build_sync_backup_tab()))
         self.pages.addWidget(self._wrap_scroll(self._build_system_tab()))
 
         self.nav.currentRowChanged.connect(self.pages.setCurrentIndex)
@@ -938,6 +960,221 @@ class SettingsPageWidget(QWidget):
         d_lay.addLayout(reset_row)
 
         lay.addWidget(data_card)
+
+        pol_card, pol_lay = self._make_card(page, "Политики разрешений по умолчанию")
+        pol_lay.setContentsMargins(12, 10, 12, 10)
+        pol_lay.setSpacing(6)
+        pol_grid = QGridLayout()
+        pol_grid.setSpacing(8)
+        perm_names = [
+            ("notifications", "Уведомления"),
+            ("geolocation", "Геолокация"),
+            ("camera", "Камера"),
+            ("microphone", "Микрофон"),
+            ("clipboard", "Буфер обмена"),
+        ]
+        cur_defaults = getattr(self.config, "permission_defaults", {}) or {}
+        for row_i, (pkey, plabel) in enumerate(perm_names):
+            lbl = QLabel(plabel, pol_card)
+            combo = QComboBox(pol_card)
+            combo.addItem("Спрашивать", "ask")
+            combo.addItem("Разрешать", "allow")
+            combo.addItem("Запрещать", "deny")
+            cur_val = cur_defaults.get(pkey, "ask")
+            idx = combo.findData(cur_val)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+            self._perm_default_combos[pkey] = combo
+            pol_grid.addWidget(lbl, row_i // 2, (row_i % 2) * 2)
+            pol_grid.addWidget(combo, row_i // 2, (row_i % 2) * 2 + 1)
+        pol_lay.addLayout(pol_grid)
+        lay.addWidget(pol_card)
+
+        lay.addStretch(1)
+        return page
+
+    def _build_passwords_tab(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("SettingsPage")
+        lay = QVBoxLayout(page)
+        lay.setSpacing(12)
+
+        card, c_lay = self._make_card(page, "Менеджер паролей Aveor")
+        self.chk_pw_autofill = QCheckBox("Автозаполнение и предложение сохранения паролей на сайтах", card)
+        self.chk_pw_autofill.setChecked(bool(getattr(self.config, "password_autofill", True)))
+        c_lay.addWidget(self.chk_pw_autofill)
+
+        self.pw_list = QListWidget(card)
+        self.pw_list.setObjectName("ZenTabList")
+        self.pw_list.setMinimumHeight(180)
+        c_lay.addWidget(self.pw_list)
+
+        add_row = QHBoxLayout()
+        add_row.setSpacing(6)
+        self.edit_pw_domain = QLineEdit(card)
+        self.edit_pw_domain.setPlaceholderText("Домен (например, github.com)")
+        self.edit_pw_user = QLineEdit(card)
+        self.edit_pw_user.setPlaceholderText("Логин / Email")
+        self.edit_pw_pass = QLineEdit(card)
+        self.edit_pw_pass.setEchoMode(QLineEdit.EchoMode.Password)
+        self.edit_pw_pass.setPlaceholderText("Пароль")
+        btn_pw_add = QPushButton("Добавить", card)
+        btn_pw_add.setObjectName("TonalButton")
+        btn_pw_add.clicked.connect(self._add_password_entry)
+        add_row.addWidget(self.edit_pw_domain, 1)
+        add_row.addWidget(self.edit_pw_user, 1)
+        add_row.addWidget(self.edit_pw_pass, 1)
+        add_row.addWidget(btn_pw_add)
+        c_lay.addLayout(add_row)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.btn_pw_toggle = QPushButton("Показать пароли", card)
+        self.btn_pw_toggle.setObjectName("EssentialTile")
+        self.btn_pw_toggle.clicked.connect(self._toggle_reveal_passwords)
+        self.btn_pw_copy = QPushButton("Копировать пароль", card)
+        self.btn_pw_copy.setObjectName("EssentialTile")
+        self.btn_pw_copy.clicked.connect(self._copy_selected_password)
+        self.btn_pw_del = QPushButton("Удалить", card)
+        self.btn_pw_del.setObjectName("DangerButton")
+        self.btn_pw_del.clicked.connect(self._delete_selected_password)
+        btn_row.addWidget(self.btn_pw_toggle)
+        btn_row.addWidget(self.btn_pw_copy)
+        btn_row.addStretch(1)
+        btn_row.addWidget(self.btn_pw_del)
+        c_lay.addLayout(btn_row)
+
+        self._refresh_passwords_list()
+        lay.addWidget(card)
+        lay.addStretch(1)
+        return page
+
+    def _build_domain_rules_tab(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("SettingsPage")
+        lay = QVBoxLayout(page)
+        lay.setSpacing(12)
+
+        card, c_lay = self._make_card(page, "Правила для доменов")
+        info = QLabel("Настройте AdBlock, тему, масштаб, JS и всплывающие окна для отдельных сайтов (поддерживается *.domain).", card)
+        info.setObjectName("MutedText")
+        info.setWordWrap(True)
+        c_lay.addWidget(info)
+
+        self.rules_list = QListWidget(card)
+        self.rules_list.setObjectName("ZenTabList")
+        self.rules_list.setMinimumHeight(140)
+        c_lay.addWidget(self.rules_list)
+
+        form = QGridLayout()
+        form.setSpacing(8)
+        self.edit_rule_domain = QLineEdit(card)
+        self.edit_rule_domain.setPlaceholderText("Домен (например, youtube.com или *.example.com)")
+        self.combo_rule_adblock = QComboBox(card)
+        self.combo_rule_adblock.addItem("AdBlock: по умолчанию", "default")
+        self.combo_rule_adblock.addItem("AdBlock: отключить (белый список)", "allow")
+        self.combo_rule_adblock.addItem("AdBlock: строгий", "strict")
+
+        self.combo_rule_dark = QComboBox(card)
+        self.combo_rule_dark.addItem("Тема: по умолчанию", "default")
+        self.combo_rule_dark.addItem("Тема: принудительно тёмная", "force")
+        self.combo_rule_dark.addItem("Тема: выключить", "off")
+
+        self.combo_rule_popups = QComboBox(card)
+        self.combo_rule_popups.addItem("Всплывающие: по умолчанию", "default")
+        self.combo_rule_popups.addItem("Всплывающие: разрешить", "allow")
+        self.combo_rule_popups.addItem("Всплывающие: блокировать", "block")
+
+        self.spin_rule_zoom = QSpinBox(card)
+        self.spin_rule_zoom.setRange(50, 250)
+        self.spin_rule_zoom.setSingleStep(10)
+        self.spin_rule_zoom.setValue(100)
+        self.spin_rule_zoom.setSuffix("%")
+
+        self.chk_rule_js = QCheckBox("JavaScript включён", card)
+        self.chk_rule_js.setChecked(True)
+
+        form.addWidget(self.edit_rule_domain, 0, 0, 1, 2)
+        form.addWidget(self.combo_rule_adblock, 1, 0)
+        form.addWidget(self.combo_rule_dark, 1, 1)
+        form.addWidget(self.combo_rule_popups, 2, 0)
+        form.addWidget(self.spin_rule_zoom, 2, 1)
+        form.addWidget(self.chk_rule_js, 3, 0, 1, 2)
+        c_lay.addLayout(form)
+
+        row_btns = QHBoxLayout()
+        self.btn_rule_save = QPushButton("Сохранить правило", card)
+        self.btn_rule_save.setObjectName("AccentButton")
+        self.btn_rule_save.clicked.connect(self._save_domain_rule)
+        self.btn_rule_del = QPushButton("Удалить выбранное", card)
+        self.btn_rule_del.setObjectName("DangerButton")
+        self.btn_rule_del.clicked.connect(self._delete_domain_rule)
+        row_btns.addWidget(self.btn_rule_save)
+        row_btns.addStretch(1)
+        row_btns.addWidget(self.btn_rule_del)
+        c_lay.addLayout(row_btns)
+
+        self._refresh_domain_rules_list()
+        lay.addWidget(card)
+        lay.addStretch(1)
+        return page
+
+    def _build_sync_backup_tab(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("SettingsPage")
+        lay = QVBoxLayout(page)
+        lay.setSpacing(12)
+
+        bak_card, b_lay = self._make_card(page, "Резервная копия профиля (.zip)")
+        lbl_bak = QLabel(
+            "Сохраняет настройки, закладки, историю, загрузки, пароли, правила доменов и расширения в ZIP-архив.",
+            bak_card,
+        )
+        lbl_bak.setObjectName("MutedText")
+        lbl_bak.setWordWrap(True)
+        b_lay.addWidget(lbl_bak)
+        b_row = QHBoxLayout()
+        self.btn_backup_zip = QPushButton("Создать резервную копию (.zip)", bak_card)
+        self.btn_backup_zip.setObjectName("TonalButton")
+        self.btn_backup_zip.clicked.connect(self._export_backup_zip)
+        self.btn_restore_zip = QPushButton("Восстановить из копии (.zip)", bak_card)
+        self.btn_restore_zip.setObjectName("EssentialTile")
+        self.btn_restore_zip.clicked.connect(self._import_backup_zip)
+        b_row.addWidget(self.btn_backup_zip)
+        b_row.addWidget(self.btn_restore_zip)
+        b_row.addStretch(1)
+        b_lay.addLayout(b_row)
+        lay.addWidget(bak_card)
+
+        sync_card, s_lay = self._make_card(page, "Зашифрованная синхронизация (.aveor)")
+        lbl_sync = QLabel(
+            "Создайте зашифрованный пакет переноса (PBKDF2 + HMAC-SHA256) для синхронизации закладок, паролей и правил между ПК.",
+            sync_card,
+        )
+        lbl_sync.setObjectName("MutedText")
+        lbl_sync.setWordWrap(True)
+        s_lay.addWidget(lbl_sync)
+        self.edit_sync_pass = QLineEdit(sync_card)
+        self.edit_sync_pass.setEchoMode(QLineEdit.EchoMode.Password)
+        self.edit_sync_pass.setPlaceholderText("Парольная фраза для шифрования/расшифровки пакета")
+        s_lay.addWidget(self.edit_sync_pass)
+
+        s_row = QHBoxLayout()
+        self.btn_sync_export = QPushButton("Экспорт пакета (.aveor)", sync_card)
+        self.btn_sync_export.setObjectName("AccentButton")
+        self.btn_sync_export.clicked.connect(self._export_sync_pkg)
+        self.btn_sync_import = QPushButton("Импорт пакета (.aveor)", sync_card)
+        self.btn_sync_import.setObjectName("TonalButton")
+        self.btn_sync_import.clicked.connect(self._import_sync_pkg)
+        s_row.addWidget(self.btn_sync_export)
+        s_row.addWidget(self.btn_sync_import)
+        s_row.addStretch(1)
+        s_lay.addLayout(s_row)
+        self.lbl_sync_status = QLabel("", sync_card)
+        self.lbl_sync_status.setObjectName("MutedText")
+        s_lay.addWidget(self.lbl_sync_status)
+        lay.addWidget(sync_card)
+
         lay.addStretch(1)
         return page
 
@@ -1162,6 +1399,138 @@ class SettingsPageWidget(QWidget):
             if self._dialog_mode:
                 self.close_requested.emit()
 
+    def _refresh_passwords_list(self):
+        if not hasattr(self, "pw_list"):
+            return
+        self.pw_list.clear()
+        self.password_mgr.load()
+        for e in self.password_mgr.list_all():
+            pw_text = e["password"] if self._pw_revealed else "•" * min(10, len(e["password"]))
+            item = QListWidgetItem(f"{e['domain']}  —  {e['username']}  ({pw_text})")
+            item.setData(Qt.ItemDataRole.UserRole, e["id"])
+            self.pw_list.addItem(item)
+
+    def _toggle_reveal_passwords(self):
+        self._pw_revealed = not self._pw_revealed
+        self.btn_pw_toggle.setText("Скрыть пароли" if self._pw_revealed else "Показать пароли")
+        self._refresh_passwords_list()
+
+    def _add_password_entry(self):
+        dom = self.edit_pw_domain.text().strip()
+        user = self.edit_pw_user.text().strip()
+        pw = self.edit_pw_pass.text()
+        if not dom or not user or not pw:
+            return
+        self.password_mgr.add_or_update(dom, user, pw)
+        self.edit_pw_domain.clear()
+        self.edit_pw_user.clear()
+        self.edit_pw_pass.clear()
+        self._refresh_passwords_list()
+
+    def _copy_selected_password(self):
+        item = self.pw_list.currentItem()
+        if item is None:
+            return
+        eid = item.data(Qt.ItemDataRole.UserRole)
+        for e in self.password_mgr.list_all():
+            if e.get("id") == eid:
+                QApplication.clipboard().setText(e.get("password", ""))
+                break
+
+    def _delete_selected_password(self):
+        item = self.pw_list.currentItem()
+        if item is None:
+            return
+        eid = item.data(Qt.ItemDataRole.UserRole)
+        if self.password_mgr.delete(eid):
+            self._refresh_passwords_list()
+
+    def _refresh_domain_rules_list(self):
+        if not hasattr(self, "rules_list"):
+            return
+        self.rules_list.clear()
+        self.domain_rules.load()
+        for dom, r in self.domain_rules.list_rules().items():
+            txt = (
+                f"{dom}  |  AdBlock: {r['adblock']}  |  Тема: {r['dark_mode']}"
+                f"  |  Popups: {r['popups']}  |  Zoom: {int(r['zoom'] * 100)}%  |  JS: {'on' if r['js_enabled'] else 'off'}"
+            )
+            item = QListWidgetItem(txt)
+            item.setData(Qt.ItemDataRole.UserRole, dom)
+            self.rules_list.addItem(item)
+
+    def _save_domain_rule(self):
+        dom = self.edit_rule_domain.text().strip()
+        if not dom:
+            return
+        self.domain_rules.set_rule(
+            dom,
+            {
+                "adblock": self.combo_rule_adblock.currentData(),
+                "dark_mode": self.combo_rule_dark.currentData(),
+                "popups": self.combo_rule_popups.currentData(),
+                "zoom": self.spin_rule_zoom.value() / 100.0,
+                "js_enabled": self.chk_rule_js.isChecked(),
+            },
+        )
+        self.edit_rule_domain.clear()
+        self._refresh_domain_rules_list()
+
+    def _delete_domain_rule(self):
+        item = self.rules_list.currentItem()
+        if item is None:
+            return
+        dom = item.data(Qt.ItemDataRole.UserRole)
+        if self.domain_rules.delete_rule(dom):
+            self._refresh_domain_rules_list()
+
+    def _export_backup_zip(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Сохранить резервную копию", "aveor_backup.zip", "ZIP (*.zip)")
+        if not path:
+            return
+        create_profile_backup_zip(Path(path))
+        if hasattr(self, "lbl_sync_status"):
+            self.lbl_sync_status.setText(f"Резервная копия сохранена: {Path(path).name}")
+
+    def _import_backup_zip(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Выбрать резервную копию", "", "ZIP (*.zip)")
+        if not path:
+            return
+        restored = restore_profile_backup_zip(Path(path))
+        self._refresh_passwords_list()
+        self._refresh_domain_rules_list()
+        if hasattr(self, "lbl_sync_status"):
+            self.lbl_sync_status.setText(f"Восстановлено файлов: {len(restored)}")
+
+    def _export_sync_pkg(self):
+        pw = self.edit_sync_pass.text()
+        if not pw:
+            self.lbl_sync_status.setText("Введите парольную фразу для шифрования.")
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Экспорт пакета синхронизации", "aveor_sync.aveor", "Aveor Sync (*.aveor)")
+        if not path:
+            return
+        export_sync_bundle(Path(path), pw)
+        self.lbl_sync_status.setText(f"Пакет синхронизации экспортирован: {Path(path).name}")
+
+    def _import_sync_pkg(self):
+        pw = self.edit_sync_pass.text()
+        if not pw:
+            self.lbl_sync_status.setText("Введите парольную фразу для расшифровки.")
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Импорт пакета синхронизации", "", "Aveor Sync (*.aveor)")
+        if not path:
+            return
+        try:
+            res = import_sync_bundle(Path(path), pw, merge=True)
+            self._refresh_passwords_list()
+            self._refresh_domain_rules_list()
+            self.lbl_sync_status.setText(
+                f"Импортировано: паролей — {res['passwords']}, правил доменов — {res['domain_rules']}."
+            )
+        except Exception as exc:
+            self.lbl_sync_status.setText(f"Ошибка импорта: {exc}")
+
     def _remove_whitelist_domain(self):
         row = self.wl_list.currentRow()
         if row >= 0:
@@ -1221,6 +1590,13 @@ class SettingsPageWidget(QWidget):
         self.config.adblock_whitelist = [
             self.wl_list.item(i).text() for i in range(self.wl_list.count())
         ]
+        if hasattr(self, "chk_pw_autofill"):
+            self.config.password_autofill = self.chk_pw_autofill.isChecked()
+        if self._perm_default_combos:
+            self.config.permission_defaults = {
+                k: combo.currentData() or "ask"
+                for k, combo in self._perm_default_combos.items()
+            }
 
     def _visual_state_key(self) -> tuple:
         return (

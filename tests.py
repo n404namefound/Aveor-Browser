@@ -1299,6 +1299,73 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(w_rec.stack.count(), 2)
         w_rec.close()
 
+    def test_block2_passwords_domain_rules_sync_backup_and_permissions(self):
+        import security_data
+
+        td = Path(self._tmp.name)
+        # 1) Encrypted PasswordManager roundtrip & domain matching
+        pm = security_data.PasswordManager()
+        entry = pm.add_or_update("www.github.com", "kruassan", "s3cr3t-pass!")
+        self.assertEqual(entry["domain"], "github.com")
+        pm2 = security_data.PasswordManager()
+        self.assertEqual(len(pm2.match_domain("gist.github.com")), 1)
+        self.assertEqual(pm2.match_domain("gist.github.com")[0]["password"], "s3cr3t-pass!")
+
+        # 2) DomainRulesManager wildcard + BrowserWindow application
+        rm = security_data.DomainRulesManager()
+        rm.set_rule("*.example.org", {"adblock": "allow", "dark_mode": "force", "popups": "allow", "zoom": 1.4, "js_enabled": False})
+        matched = rm.match("docs.example.org")
+        self.assertIsNotNone(matched)
+        self.assertEqual(matched["zoom"], 1.4)
+        self.assertFalse(matched["js_enabled"])
+
+        w = BrowserWindow("about:blank")
+        v = w.current_view()
+        with patch.object(v, "url", return_value=QUrl("https://docs.example.org/page")):
+            w._apply_domain_rule_to_view(v)
+        self.assertAlmostEqual(v.zoomFactor(), 1.4)
+        self.assertFalse(v.page().settings().testAttribute(v.page().settings().WebAttribute.JavascriptEnabled))
+
+        # 3) Permission default policy 'deny' rejects without banner
+        w.config.permission_defaults["notifications"] = "deny"
+        perm = MagicMock()
+        perm.isValid.return_value = True
+        perm.permissionType.return_value = QWebEnginePermission.PermissionType.Notifications
+        w._on_permission_requested(v.page(), perm)
+        perm.deny.assert_called_once()
+        self.assertTrue(w.permission_banner.isHidden())
+
+        # 4) PasswordSaveBanner prompt
+        w.on_password_submitted(json.dumps({"domain": "gitlab.com", "username": "u1", "password": "pw1"}), v.page())
+        self.assertFalse(w.password_banner.isHidden())
+        w.password_banner.btn_save.click()
+        self.assertTrue(w.password_banner.isHidden())
+        self.assertEqual(len(w.password_mgr.match_domain("gitlab.com")), 1)
+
+        # 5) Encrypted sync bundle export/import & wrong-password rejection
+        w.config.bookmarks.append({"title": "GitLab", "url": "https://gitlab.com"})
+        w.config.save()
+        sync_file = td / "sync_pkg.aveor"
+        security_data.export_sync_bundle(sync_file, "master-key-123")
+        with self.assertRaises(ValueError):
+            security_data.import_sync_bundle(sync_file, "wrong-key")
+
+        w.password_mgr.clear()
+        w.domain_rules.delete_rule("*.example.org")
+        res = security_data.import_sync_bundle(sync_file, "master-key-123", merge=True)
+        self.assertGreaterEqual(res["passwords"], 2)
+        self.assertGreaterEqual(res["domain_rules"], 1)
+
+        # 6) ZIP profile backup & restore
+        bak_zip = td / "profile_bak.zip"
+        security_data.create_profile_backup_zip(bak_zip)
+        self.assertTrue(bak_zip.exists())
+        (td / "domain_rules.json").unlink(missing_ok=True)
+        restored = security_data.restore_profile_backup_zip(bak_zip)
+        self.assertIn("domain_rules.json", restored)
+        self.assertTrue((td / "domain_rules.json").exists())
+        w.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
