@@ -1,0 +1,252 @@
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import Qt
+from PySide6.QtWebEngineCore import QWebEngineDownloadRequest
+from PySide6.QtWidgets import (
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QProgressBar,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+import config as app_config
+
+
+def _fmt_size(num_bytes: int) -> str:
+    if num_bytes <= 0:
+        return "—"
+    for unit in ("Б", "КБ", "МБ", "ГБ"):
+        if num_bytes < 1024:
+            return f"{num_bytes:.0f} {unit}" if unit == "Б" else f"{num_bytes:.1f} {unit}"
+        num_bytes /= 1024.0
+    return f"{num_bytes:.1f} ТБ"
+
+
+class DownloadRow(QWidget):
+    """Download entry card with progress, open-file, and open-folder buttons."""
+
+    def __init__(
+        self,
+        file_path: Path,
+        download: QWebEngineDownloadRequest | None = None,
+        saved_meta: dict[str, Any] | None = None,
+        on_state_change=None,
+    ):
+        super().__init__()
+        self.download = download
+        self.file_path = file_path
+        self._on_state_change = on_state_change
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(6)
+
+        top = QHBoxLayout()
+        info = QVBoxLayout()
+        info.setSpacing(2)
+
+        self.lbl_name = QLabel(file_path.name, self)
+        self.lbl_name.setObjectName("TabTitle")
+
+        status_text = "Загрузка…"
+        if saved_meta is not None:
+            status_text = saved_meta.get("status", "Готово")
+        self.lbl_status = QLabel(status_text, self)
+        self.lbl_status.setObjectName("MutedText")
+
+        info.addWidget(self.lbl_name)
+        info.addWidget(self.lbl_status)
+
+        self.btn_open = QPushButton("Открыть", self)
+        self.btn_open.setObjectName("TonalButton")
+        self.btn_open.setVisible(saved_meta is not None and file_path.exists())
+        self.btn_open.clicked.connect(self._open_file)
+
+        self.btn_folder = QPushButton("Папка", self)
+        self.btn_folder.setObjectName("EssentialTile")
+        self.btn_folder.clicked.connect(self._open_folder)
+
+        top.addLayout(info, 1)
+        top.addWidget(self.btn_open)
+        top.addWidget(self.btn_folder)
+        lay.addLayout(top)
+
+        self.bar = QProgressBar(self)
+        self.bar.setRange(0, 100)
+        if saved_meta is not None:
+            self.bar.setValue(100 if status_text.startswith("Готово") else 0)
+            self.bar.setVisible(False)
+        lay.addWidget(self.bar)
+
+        if download is not None:
+            download.receivedBytesChanged.connect(self._update_progress)
+            download.stateChanged.connect(self._update_state)
+
+    def _open_file(self):
+        if self.file_path.exists():
+            os.startfile(str(self.file_path))
+
+    def _open_folder(self):
+        if self.file_path.parent.exists():
+            os.startfile(str(self.file_path.parent))
+
+    def _update_progress(self):
+        if self.download is None:
+            return
+        total = self.download.totalBytes()
+        recv = self.download.receivedBytes()
+        if total > 0:
+            pct = int(recv * 100 / total)
+            self.bar.setValue(pct)
+            self.lbl_status.setText(f"{pct}%  •  {_fmt_size(recv)} / {_fmt_size(total)}")
+        else:
+            self.lbl_status.setText(f"Скачано {_fmt_size(recv)}")
+
+    def _update_state(self, state):
+        if state == QWebEngineDownloadRequest.DownloadState.DownloadCompleted:
+            total = self.download.totalBytes() if self.download else 0
+            self.bar.setValue(100)
+            self.bar.setVisible(False)
+            self.lbl_status.setText(f"Готово  •  {_fmt_size(total)}")
+            self.btn_open.setVisible(True)
+        elif state == QWebEngineDownloadRequest.DownloadState.DownloadCancelled:
+            self.bar.setVisible(False)
+            self.lbl_status.setText("Отменено")
+        elif state == QWebEngineDownloadRequest.DownloadState.DownloadInterrupted:
+            self.bar.setVisible(False)
+            self.lbl_status.setText("Ошибка загрузки")
+        if self._on_state_change is not None:
+            self._on_state_change(self.file_path, self.lbl_status.text())
+
+
+class DownloadsPageWidget(QWidget):
+    """In-browser persistent downloads manager page (Ctrl+J)."""
+
+    def __init__(self, parent=None, storage_path: Path | None = None):
+        super().__init__(parent)
+        self.setObjectName("InternalPageHost")
+        self.storage_path = storage_path if storage_path is not None else app_config.DOWNLOADS_PATH
+        self._records: list[dict[str, Any]] = self._load_records()
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(28, 22, 28, 22)
+        root.setSpacing(12)
+
+        header = QHBoxLayout()
+        title = QLabel("Загрузки", self)
+        title.setObjectName("SectionTitle")
+        btn_clear = QPushButton("Очистить список", self)
+        btn_clear.setObjectName("TonalButton")
+        btn_clear.clicked.connect(self.clear_history)
+        header.addWidget(title)
+        header.addStretch(1)
+        header.addWidget(btn_clear)
+        root.addLayout(header)
+
+        card = QFrame(self)
+        card.setObjectName("Card")
+        c_lay = QVBoxLayout(card)
+        c_lay.setContentsMargins(8, 8, 8, 8)
+
+        self.list_widget = QListWidget(card)
+        self.list_widget.setObjectName("ZenTabList")
+        c_lay.addWidget(self.list_widget, 1)
+
+        self.empty_lbl = QLabel("Пока нет активных или завершённых загрузок.", card)
+        self.empty_lbl.setObjectName("MutedText")
+        self.empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        c_lay.addWidget(self.empty_lbl)
+        root.addWidget(card, 1)
+
+        self._restore_saved()
+
+    def _load_records(self) -> list[dict[str, Any]]:
+        if not self.storage_path.exists():
+            return []
+        try:
+            data = json.loads(self.storage_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except (OSError, json.JSONDecodeError):
+            return []
+
+    def _save_records(self):
+        try:
+            self.storage_path.write_text(
+                json.dumps(self._records[:100], ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+    def _restore_saved(self):
+        for rec in self._records:
+            p = Path(rec.get("path", ""))
+            if not p.name:
+                continue
+            self.empty_lbl.hide()
+            item = QListWidgetItem()
+            row = DownloadRow(p, saved_meta=rec)
+            item.setSizeHint(row.sizeHint())
+            self.list_widget.addItem(item)
+            self.list_widget.setItemWidget(item, row)
+
+    def _on_row_finished(self, file_path: Path, status: str):
+        self._records = [r for r in self._records if r.get("path") != str(file_path)]
+        self._records.insert(0, {"path": str(file_path), "status": status})
+        self._save_records()
+
+    def add_download(self, download: QWebEngineDownloadRequest, file_path: Path):
+        self.empty_lbl.hide()
+        item = QListWidgetItem()
+        row = DownloadRow(file_path, download=download, on_state_change=self._on_row_finished)
+        item.setSizeHint(row.sizeHint())
+        self.list_widget.insertItem(0, item)
+        self.list_widget.setItemWidget(item, row)
+
+    def clear_history(self):
+        self._records.clear()
+        self._save_records()
+        self.list_widget.clear()
+        self.empty_lbl.show()
+
+
+class DownloadsDialog(QDialog):
+    """Dialog wrapper kept for API compatibility; browser opens DownloadsPageWidget inside a tab."""
+
+    def __init__(self, parent=None, storage_path: Path | None = None):
+        super().__init__(parent)
+        self.setWindowTitle("Загрузки — Aveor Browser")
+        self.setMinimumSize(560, 420)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.page_widget = DownloadsPageWidget(self, storage_path=storage_path)
+        lay.addWidget(self.page_widget)
+        self.storage_path = self.page_widget.storage_path
+        self.list_widget = self.page_widget.list_widget
+        self.empty_lbl = self.page_widget.empty_lbl
+
+    @property
+    def _records(self) -> list[dict[str, Any]]:
+        return self.page_widget._records
+
+    @_records.setter
+    def _records(self, val: list[dict[str, Any]]):
+        self.page_widget._records = val
+
+    def _save_records(self):
+        self.page_widget._save_records()
+
+    def add_download(self, download: QWebEngineDownloadRequest, file_path: Path):
+        self.page_widget.add_download(download, file_path)
+
+    def clear_history(self):
+        self.page_widget.clear_history()

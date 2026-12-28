@@ -1,0 +1,270 @@
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+from PySide6.QtWebEngineCore import (
+    QWebEngineProfile,
+    QWebEngineScript,
+    QWebEngineUrlRequestInfo,
+    QWebEngineUrlRequestInterceptor,
+)
+
+import config as app_config
+
+EXTENSIONS_DIR = app_config.DATA_DIR / "extensions"
+
+AD_HOSTS = (
+    "doubleclick.net",
+    "googlesyndication.com",
+    "googleadservices.com",
+    "adservice.google.com",
+    "pagead2.googlesyndication.com",
+    "ads.youtube.com",
+    "an.yandex.ru",
+    "mc.yandex.ru",
+    "adfox.ru",
+    "taboola.com",
+    "outbrain.com",
+    "criteo.com",
+    "criteo.net",
+    "amazon-adsystem.com",
+    "adnxs.com",
+    "pubmatic.com",
+    "rubiconproject.com",
+    "openx.net",
+    "scorecardresearch.com",
+    "quantserve.com",
+    "hotjar.com",
+    "mixpanel.com",
+    "amplitude.com",
+    "segment.io",
+    "connect.facebook.net",
+    "pixel.facebook.com",
+    "analytics.tiktok.com",
+    "ads.tiktok.com",
+    "ads-twitter.com",
+    "static.ads-twitter.com",
+    "clarity.ms",
+    "moatads.com",
+    "zedo.com",
+    "adroll.com",
+    "casalemedia.com",
+    "bidswitch.net",
+    "mgid.com",
+)
+
+
+AD_HOSTS_SET = frozenset(AD_HOSTS)
+
+
+@dataclass
+class ExtensionInfo:
+    ext_id: str
+    name: str
+    description: str
+    script_path: Path
+
+
+BUILTIN_EXTENSIONS = {
+    "adblock_lite.js": (
+        "adblock_lite",
+        "AdBlock Shield",
+        "Блокирует рекламные/трекерные домены и скрывает баннеры на страницах.",
+        """
+(function() {
+  if (location.protocol === 'file:') return;
+  const style = document.createElement('style');
+  style.id = 'aveor-adblock-cosmetic';
+  style.textContent = `
+    .ytp-ad-overlay-container, .ytd-display-ad-renderer,
+    ytd-promoted-sparkles-web-renderer, ytd-ad-slot-renderer,
+    #masthead-ad, [id^="google_ads_iframe"],
+    ins.adsbygoogle[data-ad-status="unfilled"],
+    .ad-banner, .sponsored-card { display: none !important; }
+  `;
+  (document.head || document.documentElement).appendChild(style);
+})();
+""".strip(),
+    ),
+    "youtube_enhancer.js": (
+        "youtube_enhancer",
+        "YouTube Enhancer",
+        "Авто-пропуск рекламы, скрытие назойливых попапов и быстрый PiP (Alt+P).",
+        """
+(function() {
+  if (!location.hostname.includes('youtube.com')) return;
+  setInterval(() => {
+    const skip = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern');
+    if (skip) skip.click();
+    const adPlaying = document.querySelector('.ad-showing video');
+    if (adPlaying && isFinite(adPlaying.duration) && adPlaying.duration > 0) {
+      adPlaying.muted = true;
+      adPlaying.playbackRate = 8.0;
+    }
+    const dismiss = document.querySelector(
+      'ytd-popup-container tp-yt-paper-dialog #dismiss-button, yt-confirm-dialog-renderer #confirm-button'
+    );
+    if (dismiss) dismiss.click();
+  }, 900);
+})();
+""".strip(),
+    ),
+    "force_dark.js": (
+        "force_dark",
+        "Smart Dark Pages",
+        "Умная тёмная тема для светлых сайтов (не инвертирует уже тёмные сайты и медиа).",
+        """
+(function() {
+  if (location.protocol === 'file:') return;
+  const applyIfLight = () => {
+    const bg = getComputedStyle(document.body || document.documentElement).backgroundColor;
+    const m = bg.match(/\\d+/g);
+    if (m && m.length >= 3) {
+      const lum = (0.299 * +m[0] + 0.587 * +m[1] + 0.114 * +m[2]) / 255;
+      const alpha = m.length >= 4 ? +m[3] : 1;
+      if (alpha > 0.2 && lum < 0.35) return;
+    }
+    if (document.getElementById('aveor-force-dark')) return;
+    const style = document.createElement('style');
+    style.id = 'aveor-force-dark';
+    style.textContent = `
+      html { filter: invert(0.92) hue-rotate(180deg) !important; background: #101218 !important; }
+      img, video, picture, canvas, svg, iframe, [style*="background-image"] {
+        filter: invert(1) hue-rotate(180deg) !important;
+      }
+    `;
+    (document.head || document.documentElement).appendChild(style);
+  };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', applyIfLight, { once: true });
+  } else {
+    applyIfLight();
+  }
+})();
+""".strip(),
+    ),
+    "pip_shortcut.js": (
+        "pip_shortcut",
+        "Picture-in-Picture (Alt+P)",
+        "Быстрый запуск «Картинка в картинке» для любого видео на странице по Alt+P.",
+        """
+(function() {
+  document.addEventListener('keydown', (e) => {
+    if (e.altKey && (e.key === 'p' || e.key === 'P' || e.key === 'з' || e.key === 'З')) {
+      const vids = Array.from(document.querySelectorAll('video')).filter(v => v.readyState > 0);
+      const vid = vids.find(v => !v.paused) || vids[0];
+      if (!vid) return;
+      e.preventDefault();
+      if (document.pictureInPictureElement) {
+        document.exitPictureInPicture().catch(() => {});
+      } else if (vid.requestPictureInPicture) {
+        vid.requestPictureInPicture().catch(() => {});
+      }
+    }
+  });
+})();
+""".strip(),
+    ),
+}
+
+
+class AdBlockInterceptor(QWebEngineUrlRequestInterceptor):
+    """Network-level ad/tracker blocker with per-site whitelist and live telemetry."""
+
+    def __init__(self, enabled: bool = True, on_blocked: Callable[[str, str], None] | None = None):
+        super().__init__()
+        self.enabled = enabled
+        self.whitelist: set[str] = set()
+        self.total_blocked = 0
+        self.blocked_by_site: dict[str, int] = {}
+        self.on_blocked = on_blocked
+
+    def set_whitelist(self, domains: list[str]) -> None:
+        self.whitelist = {d.lower().removeprefix("www.") for d in domains if d}
+
+    def _is_whitelisted(self, first_party_host: str) -> bool:
+        h = first_party_host.lower().removeprefix("www.")
+        return any(h == w or h.endswith("." + w) for w in self.whitelist)
+
+    def _host_matches_ad(self, host: str) -> bool:
+        if host in AD_HOSTS_SET:
+            return True
+        idx = host.find(".")
+        while idx != -1:
+            if host[idx + 1 :] in AD_HOSTS_SET:
+                return True
+            idx = host.find(".", idx + 1)
+        return False
+
+    def interceptRequest(self, info: QWebEngineUrlRequestInfo):
+        if not self.enabled:
+            return
+        req_host = info.requestUrl().host().lower()
+        if not req_host or not self._host_matches_ad(req_host):
+            return
+        first_party = info.firstPartyUrl().host().lower()
+        if first_party and self._is_whitelisted(first_party):
+            return
+        info.block(True)
+        self.total_blocked += 1
+        site_key = first_party or req_host
+        self.blocked_by_site[site_key] = self.blocked_by_site.get(site_key, 0) + 1
+        if self.on_blocked is not None:
+            try:
+                self.on_blocked(site_key, req_host)
+            except Exception:
+                pass
+
+
+class ExtensionManager:
+    """Manages built-in and custom .js / .user.js extensions via QWebEngineScript."""
+
+    def __init__(
+        self,
+        profile: QWebEngineProfile,
+        on_blocked: Callable[[str, str], None] | None = None,
+        extensions_dir: Path | None = None,
+    ):
+        self.profile = profile
+        self.extensions_dir = extensions_dir or EXTENSIONS_DIR
+        self.interceptor = AdBlockInterceptor(enabled=True, on_blocked=on_blocked)
+        self.profile.setUrlRequestInterceptor(self.interceptor)
+        self._ensure_builtins(refresh=False)
+
+    def _ensure_builtins(self, refresh: bool = False):
+        self.extensions_dir.mkdir(parents=True, exist_ok=True)
+        for fname, (_, _, _, code) in BUILTIN_EXTENSIONS.items():
+            p = self.extensions_dir / fname
+            if refresh or not p.exists():
+                p.write_text(code, encoding="utf-8")
+
+    def list_extensions(self) -> list[ExtensionInfo]:
+        self._ensure_builtins(refresh=False)
+        result: list[ExtensionInfo] = []
+        meta_by_file = {k: v for k, v in BUILTIN_EXTENSIONS.items()}
+        for path in sorted(self.extensions_dir.glob("*.js")):
+            if path.name in meta_by_file:
+                ext_id, name, desc, _ = meta_by_file[path.name]
+            else:
+                ext_id = path.stem.replace(".user", "")
+                name = ext_id.replace("_", " ").title()
+                desc = f"Пользовательский скрипт ({path.name})"
+            result.append(ExtensionInfo(ext_id, name, desc, path))
+        return result
+
+    def apply(self, enabled_ids: list[str], whitelist: list[str] | None = None):
+        self.interceptor.enabled = "adblock_lite" in enabled_ids
+        if whitelist is not None:
+            self.interceptor.set_whitelist(whitelist)
+        scripts = self.profile.scripts()
+        scripts.clear()
+        for ext in self.list_extensions():
+            if ext.ext_id not in enabled_ids:
+                continue
+            script = QWebEngineScript()
+            script.setName(ext.ext_id)
+            script.setSourceCode(ext.script_path.read_text(encoding="utf-8"))
+            script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentReady)
+            script.setWorldId(QWebEngineScript.ScriptWorldId.ApplicationWorld)
+            script.setRunsOnSubFrames(False)
+            scripts.insert(script)

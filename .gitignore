@@ -1,0 +1,23 @@
+# Python & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+build/
+dist/
+*.log
+
+# User runtime state & browser profile data (never commit personal/test data)
+config.json
+session.json
+history.json
+downloads.json
+.profile_reset_pending
+profile_data/
+extensions/
+icons/_arrow_*.svg
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

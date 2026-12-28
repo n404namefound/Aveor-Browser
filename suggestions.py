@@ -1,0 +1,181 @@
+import json
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote_plus
+
+from PySide6.QtCore import QThread, Signal
+
+import config as app_config
+
+HISTORY_PATH = app_config.DATA_DIR / "history.json"
+
+_SUGGEST_CACHE: dict[tuple[str, str], list[str]] = {}
+
+
+def _fetch_opensearch_list(url: str, timeout: float = 2.0) -> list[str]:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if isinstance(data, list) and len(data) > 1 and isinstance(data[1], list):
+        return [str(item).strip() for item in data[1] if str(item).strip()]
+    return []
+
+
+def get_cached_suggestions(query: str, engine: str = "Google") -> list[str] | None:
+    return _SUGGEST_CACHE.get((engine, query.strip().lower()))
+
+
+def fetch_search_suggestions(query: str, engine: str = "Google", limit: int = 7) -> list[str]:
+    """Fetch live search autocomplete suggestions for the selected search engine with fallback."""
+    q = query.strip()
+    if not q:
+        return []
+
+    cache_key = (engine, q.lower())
+    if cache_key in _SUGGEST_CACHE:
+        return _SUGGEST_CACHE[cache_key][:limit]
+
+    encoded = quote_plus(q)
+    endpoints = {
+        "Google": f"https://suggestqueries.google.com/complete/search?client=firefox&hl=ru&q={encoded}",
+        "Yandex": f"https://suggest.yandex.ru/suggest-ff.cgi?part={encoded}",
+        "DuckDuckGo": f"https://duckduckgo.com/ac/?q={encoded}&type=list",
+    }
+
+    order = []
+    for candidate in (engine, "Google", "Yandex", "DuckDuckGo"):
+        if candidate in endpoints and candidate not in order:
+            order.append(candidate)
+
+    for eng_name in order:
+        try:
+            items = _fetch_opensearch_list(endpoints[eng_name])
+            if items:
+                deduped: list[str] = []
+                seen: set[str] = set()
+                for s in items:
+                    low = s.lower()
+                    if low not in seen:
+                        seen.add(low)
+                        deduped.append(s)
+                    if len(deduped) >= limit:
+                        break
+                if len(_SUGGEST_CACHE) > 250:
+                    _SUGGEST_CACHE.clear()
+                _SUGGEST_CACHE[cache_key] = deduped
+                return deduped
+        except Exception:
+            continue
+    return []
+
+
+class HistoryManager:
+    """Stores visited pages with timestamps and visit frequency."""
+
+    def __init__(self, path: Path | None = None, limit: int = 500):
+        self.path = path if path is not None else HISTORY_PATH
+        self.limit = limit
+        self.items: list[dict[str, Any]] = self._load()
+
+    def _load(self) -> list[dict[str, Any]]:
+        if not self.path.exists():
+            return []
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except (OSError, json.JSONDecodeError):
+            return []
+
+    def _save(self) -> None:
+        try:
+            self.path.write_text(
+                json.dumps(self.items, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+    def add(self, title: str, url: str) -> None:
+        if not url or url.startswith(("file://", "about:", "data:", "devtools://")):
+            return
+        prev_visits = 0
+        filtered = []
+        for x in self.items:
+            if x.get("url") == url:
+                prev_visits = int(x.get("visits", 1))
+            else:
+                filtered.append(x)
+        filtered.insert(
+            0,
+            {
+                "title": (title or url).strip(),
+                "url": url,
+                "visited_at": time.time(),
+                "visits": prev_visits + 1,
+            },
+        )
+        self.items = filtered[: self.limit]
+        self._save()
+
+    def remove(self, url: str) -> None:
+        self.items = [x for x in self.items if x.get("url") != url]
+        self._save()
+
+    def clear(self) -> None:
+        self.items.clear()
+        if self.path.exists():
+            self.path.unlink(missing_ok=True)
+
+    def match(self, query: str, limit: int = 4) -> list[dict[str, Any]]:
+        q = query.lower().strip()
+        if not q:
+            return self.items[:limit]
+        return [
+            x
+            for x in self.items
+            if q in str(x.get("title", "")).lower() or q in str(x.get("url", "")).lower()
+        ][:limit]
+
+    def top_sites(self, limit: int = 6) -> list[dict[str, Any]]:
+        seen_hosts: set[str] = set()
+        result: list[dict[str, Any]] = []
+        ranked = sorted(
+            self.items,
+            key=lambda x: (int(x.get("visits", 1)), float(x.get("visited_at", 0))),
+            reverse=True,
+        )
+        for item in ranked:
+            url = str(item.get("url", ""))
+            host = url.split("/")[2] if "://" in url and len(url.split("/")) > 2 else url
+            if host and host not in seen_hosts:
+                seen_hosts.add(host)
+                result.append(item)
+            if len(result) >= limit:
+                break
+        return result
+
+
+class SuggestWorker(QThread):
+    """Fetches live search suggestions asynchronously."""
+
+    results_ready = Signal(str, list)
+
+    def __init__(self, query: str, engine: str = "Google", parent=None):
+        super().__init__(parent)
+        self.query = query
+        self.engine = engine
+
+    def run(self):
+        q = self.query.strip()
+        if not q:
+            return
+        suggestions = fetch_search_suggestions(q, engine=self.engine, limit=7)
+        self.results_ready.emit(q, suggestions)

@@ -1,0 +1,153 @@
+from datetime import datetime
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from suggestions import HistoryManager
+
+
+class HistoryPageWidget(QWidget):
+    """In-browser history viewer page with instant search and removal (Ctrl+H)."""
+
+    open_url = Signal(str)
+
+    def __init__(self, history_mgr: HistoryManager, parent=None):
+        super().__init__(parent)
+        self.setObjectName("InternalPageHost")
+        self.history_mgr = history_mgr
+        self._build_ui()
+        self.refresh()
+
+    def _build_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(28, 22, 28, 22)
+        root.setSpacing(12)
+
+        header = QHBoxLayout()
+        title = QLabel("История посещений", self)
+        title.setObjectName("SectionTitle")
+
+        self.btn_del_sel = QPushButton("Удалить выбранное", self)
+        self.btn_del_sel.setObjectName("EssentialTile")
+        self.btn_del_sel.clicked.connect(self._delete_selected)
+
+        self.btn_clear = QPushButton("Очистить всё", self)
+        self.btn_clear.setObjectName("DangerButton")
+        self.btn_clear.clicked.connect(self._clear_history)
+
+        header.addWidget(title)
+        header.addStretch(1)
+        header.addWidget(self.btn_del_sel)
+        header.addWidget(self.btn_clear)
+        root.addLayout(header)
+
+        self.search = QLineEdit(self)
+        self.search.setPlaceholderText("Поиск по названию или адресу…")
+        self.search.textChanged.connect(self._populate)
+        root.addWidget(self.search)
+
+        card = QFrame(self)
+        card.setObjectName("Card")
+        c_lay = QVBoxLayout(card)
+        c_lay.setContentsMargins(8, 8, 8, 8)
+
+        self.list_widget = QListWidget(card)
+        self.list_widget.setObjectName("ZenTabList")
+        self.list_widget.itemDoubleClicked.connect(self._on_open)
+        c_lay.addWidget(self.list_widget, 1)
+        root.addWidget(card, 1)
+
+        footer = QHBoxLayout()
+        hint = QLabel("Двойной клик по записи откроет страницу.", self)
+        hint.setObjectName("MutedText")
+        btn_open = QPushButton("Открыть", self)
+        btn_open.setObjectName("FilledButton")
+        btn_open.clicked.connect(lambda: self._on_open(self.list_widget.currentItem()))
+        footer.addWidget(hint)
+        footer.addStretch(1)
+        footer.addWidget(btn_open)
+        root.addLayout(footer)
+
+    def refresh(self):
+        self._populate(self.search.text())
+
+    def _populate(self, query: str):
+        self.list_widget.clear()
+        for entry in self.history_mgr.match(query, limit=200):
+            title = str(entry.get("title", "Страница"))[:52]
+            url = str(entry.get("url", ""))
+            ts = entry.get("visited_at")
+            ts_str = ""
+            if isinstance(ts, (int, float)) and ts > 0:
+                ts_str = datetime.fromtimestamp(ts).strftime("%d.%m %H:%M  •  ")
+            item = QListWidgetItem(f"{ts_str}{title}  —  {url}")
+            item.setData(Qt.ItemDataRole.UserRole, url)
+            item.setToolTip(url)
+            self.list_widget.addItem(item)
+
+    def _on_open(self, item: QListWidgetItem | None):
+        if item is None:
+            return
+        url = item.data(Qt.ItemDataRole.UserRole)
+        if url:
+            self.open_url.emit(url)
+
+    def _delete_selected(self):
+        item = self.list_widget.currentItem()
+        if item is None:
+            return
+        url = item.data(Qt.ItemDataRole.UserRole)
+        if url:
+            self.history_mgr.remove(url)
+            self._populate(self.search.text())
+
+    def _clear_history(self):
+        self.history_mgr.clear()
+        self._populate("")
+
+
+class HistoryDialog(QDialog):
+    """Dialog wrapper kept for API compatibility; browser opens HistoryPageWidget inside a tab."""
+
+    open_url = Signal(str)
+
+    def __init__(self, history_mgr: HistoryManager, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("История — Aveor Browser")
+        self.setMinimumSize(620, 500)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.page_widget = HistoryPageWidget(history_mgr, self)
+        self.page_widget.open_url.connect(self._forward_open)
+        lay.addWidget(self.page_widget)
+        self.search = self.page_widget.search
+        self.list_widget = self.page_widget.list_widget
+        self.btn_del_sel = self.page_widget.btn_del_sel
+        self.btn_clear = self.page_widget.btn_clear
+
+    def _forward_open(self, url: str):
+        self.open_url.emit(url)
+        self.accept()
+
+    def _populate(self, query: str):
+        self.page_widget._populate(query)
+
+    def _delete_selected(self):
+        self.page_widget._delete_selected()
+
+    def _clear_history(self):
+        self.page_widget._clear_history()
+
+    def _on_open(self, item: QListWidgetItem | None):
+        self.page_widget._on_open(item)

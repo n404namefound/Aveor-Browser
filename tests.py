@@ -1,0 +1,1184 @@
+import gc
+import json
+import socket
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs
+
+from PySide6.QtCore import QEventLoop, QObject, QPoint, Qt, QTimer, QUrl, QUrlQuery
+from PySide6.QtTest import QTest
+from PySide6.QtWebEngineCore import (
+    QWebEngineCertificateError,
+    QWebEnginePage,
+    QWebEnginePermission,
+    QWebEngineProfile,
+)
+from PySide6.QtWebEngineWidgets import QWebEngineView
+from PySide6.QtWidgets import QApplication, QMessageBox
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import browser
+import config
+import extensions
+import suggestions
+import zenit_search
+from browser import BrowserWindow
+from config import BrowserConfig, apply_pending_profile_reset
+from history_dialog import HistoryDialog
+from settings_dialog import OnboardingDialog, SettingsDialog
+from suggestions import HistoryManager, fetch_search_suggestions, get_cached_suggestions
+from theme import build_m3_palette, build_stylesheet, load_m3_icon
+
+APP = QApplication.instance() or QApplication([])
+
+
+class BrowserTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        td = Path(self._tmp.name)
+        self._patches = [
+            patch.object(config, "CONFIG_PATH", td / "config.json"),
+            patch.object(config, "SESSION_PATH", td / "session.json"),
+            patch.object(config, "DOWNLOADS_PATH", td / "downloads.json"),
+            patch.object(suggestions, "HISTORY_PATH", td / "history.json"),
+            patch.object(browser, "PROFILE_DIR", td / "profile_data"),
+            patch.object(browser, "ALLOWED_PROFILE_ROOT", td),
+            patch.object(extensions, "EXTENSIONS_DIR", td / "extensions"),
+        ]
+        for p in self._patches:
+            p.start()
+
+    def tearDown(self):
+        for w in list(APP.topLevelWidgets()):
+            if isinstance(w, BrowserWindow):
+                w.close()
+                pages = list(w.findChildren(browser.BrowserWebPage))
+                for view in w.findChildren(QWebEngineView):
+                    p = view.page()
+                    if p is not None and p not in pages:
+                        pages.append(p)
+                    view.setParent(None)
+                    view.deleteLater()
+                APP.processEvents()
+                for page in pages:
+                    page.deleteLater()
+                APP.processEvents()
+                w.deleteLater()
+        gc.collect()
+        for _ in range(5):
+            APP.processEvents()
+        for p in reversed(self._patches):
+            p.stop()
+        self._tmp.cleanup()
+    def test_config_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "config.json"
+            cfg = BrowserConfig(theme_mode="light", shape_style="sharp", font_size=15)
+            cfg.save(p)
+            loaded = BrowserConfig.load(p)
+            self.assertEqual(loaded.theme_mode, "light")
+            self.assertEqual(loaded.shape_style, "sharp")
+            self.assertEqual(loaded.font_size, 15)
+            self.assertEqual(loaded.workspaces, ["Основное"])
+            self.assertEqual(loaded.bookmarks, [])
+            self.assertEqual(loaded.home_url, "")
+            self.assertEqual(loaded.side_panel_url, "")
+
+    def test_theme_and_icons(self):
+        for mode in ("dark", "light"):
+            pal = build_m3_palette(mode, "#cfbcff")
+            self.assertIn("primary_container", pal)
+            ss = build_stylesheet(mode, "#cfbcff", "expressive", "comfortable", 13)
+            self.assertIn("SuggestList", ss)
+            self.assertIn("FloatingCard", ss)
+        icon = load_m3_icon("settings", "#ffffff")
+        self.assertFalse(icon.isNull())
+
+    def test_history_manager_and_dialog(self):
+        with tempfile.TemporaryDirectory() as td:
+            hm = HistoryManager(Path(td) / "history.json")
+            hm.add("Example", "https://example.com")
+            hm.add("YouTube", "https://www.youtube.com")
+            self.assertEqual(len(hm.match("you")), 1)
+            dlg = HistoryDialog(hm)
+            self.assertEqual(dlg.list_widget.count(), 2)
+            dlg.close()
+
+    def test_browser_tabs_pin_mute_zoom_workspaces_suggest(self):
+        w = BrowserWindow("https://example.com")
+        self.assertEqual(w.stack.count(), 1)
+
+        # Pinning protects from close
+        w._toggle_pin_tab(0)
+        self.assertIn(w.current_view(), w._pinned)
+        w.close_tab(0)
+        self.assertEqual(w.stack.count(), 1)
+
+        # Mute & zoom
+        w._toggle_mute_view(w.current_view())
+        self.assertTrue(w.current_view().page().isAudioMuted())
+        w._zoom_by(0.2)
+        self.assertFalse(w.btn_zoom.isHidden())
+        self.assertEqual(w.btn_zoom.text(), "120%")
+        w._reset_zoom()
+        self.assertTrue(w.btn_zoom.isHidden())
+
+        # Workspaces (default is single 'Основное'; switching creates/uses named workspace)
+        self.assertEqual(w.config.workspaces, ["Основное"])
+        w.config.workspaces.append("Работа")
+        w.switch_workspace("Работа")
+        self.assertEqual(w.current_workspace, "Работа")
+        self.assertGreaterEqual(w.stack.count(), 2)
+
+        # Suggestions (Omnibox + cache + New Tab handler with user-added bookmark)
+        w.config.bookmarks.append({"title": "YouTube", "url": "https://www.youtube.com"})
+        w.url_bar.setFocus()
+        w._update_local_suggestions("you", ["youtube music"])
+        self.assertGreaterEqual(w.suggest_popup.count(), 2)
+        w.suggest_popup.hide()
+
+        nt_items = w._build_newtab_suggest_items("you", ["youtube music"])
+        self.assertTrue(any(it["type"] == "bookmark" for it in nt_items))
+        self.assertTrue(any(it["type"] == "search" and it["value"] == "youtube music" for it in nt_items))
+
+        live = fetch_search_suggestions("python", engine="Google", limit=5)
+        self.assertGreater(len(live), 0)
+        self.assertIsNotNone(get_cached_suggestions("python", "Google"))
+
+        # Settings dialog opens cleanly
+        dlg = SettingsDialog(w.config, w.ext_manager, w)
+        self.assertGreaterEqual(len(dlg._ext_checks), 3)
+        dlg.close()
+
+        # Reopen closed tab (Ctrl+Shift+T)
+        w.add_new_tab(QUrl("https://example.org"), "Org")
+        w.close_tab(w.stack.currentIndex())
+        w.reopen_closed_tab()
+        self.assertTrue(w.current_view().url().toString().startswith("https://example.org"))
+
+        # Split View
+        w.toggle_split_view()
+        self.assertTrue(w.current_pane().is_split())
+        w.toggle_split_view()
+        self.assertFalse(w.current_pane().is_split())
+
+        # Command Palette & Side Drawer
+        w.open_command_palette()
+        self.assertFalse(w.command_palette.isHidden())
+        w.command_palette.hide()
+        w.toggle_side_drawer()
+        self.assertFalse(w.side_drawer.isHidden())
+        w.toggle_side_drawer()
+        self.assertTrue(w.side_drawer.isHidden())
+
+        # Find bar & Incognito
+        w._open_find_bar()
+        self.assertFalse(w.find_bar.isHidden())
+        w._close_find_bar()
+        self.assertTrue(w.find_bar.isHidden())
+        inc = BrowserWindow("https://example.com", incognito=True)
+        self.assertTrue(inc.incognito)
+        self.assertFalse(inc.lbl_incognito.isHidden())
+        inc.close()
+        w.close()
+
+    def test_zenith_action_restricted_to_local_newtab(self):
+        td = Path(self._tmp.name)
+        self.assertTrue(browser.is_local_newtab_url(QUrl.fromLocalFile(str(browser.NEWTAB_HTML))))
+        with_query = QUrl.fromLocalFile(str(browser.NEWTAB_HTML))
+        with_query.setQuery("accent=%23ff2e63&mode=dark")
+        self.assertTrue(browser.is_local_newtab_url(with_query))
+        self.assertFalse(browser.is_local_newtab_url(QUrl("https://evil.com/newtab.html")))
+        self.assertFalse(browser.is_local_newtab_url(QUrl.fromLocalFile(str(td / "newtab.html"))))
+
+        class FakeWin(QObject):
+            def __init__(self):
+                super().__init__()
+                self.handle_aveor_action = MagicMock()
+                self.handle_zenith_action = self.handle_aveor_action
+                self.handle_search_navigation = MagicMock()
+
+        prof = QWebEngineProfile()
+        win = FakeWin()
+        page = browser.BrowserWebPage(prof, win)
+
+        page.url = lambda: QUrl("https://evil.com/newtab.html")
+        self.assertFalse(
+            page.acceptNavigationRequest(
+                QUrl("aveor://open_settings"),
+                QWebEnginePage.NavigationType.NavigationTypeLinkClicked,
+                True,
+            )
+        )
+        self.assertEqual(win.handle_aveor_action.call_count, 0)
+
+        page.url = lambda: with_query
+        self.assertFalse(
+            page.acceptNavigationRequest(
+                QUrl("aveor://open_settings"),
+                QWebEnginePage.NavigationType.NavigationTypeLinkClicked,
+                False,
+            )
+        )
+        self.assertEqual(win.handle_aveor_action.call_count, 0)
+
+        self.assertFalse(
+            page.acceptNavigationRequest(
+                QUrl("aveor://open_settings"),
+                QWebEnginePage.NavigationType.NavigationTypeLinkClicked,
+                True,
+            )
+        )
+        self.assertEqual(win.handle_aveor_action.call_count, 1)
+
+        # End-to-end aveor:// query parsing on local newtab.html
+        w = BrowserWindow()
+        loop = QEventLoop()
+        v = w.current_view()
+        v.loadFinished.connect(lambda ok: QTimer.singleShot(50, loop.quit) if browser.is_local_newtab_url(v.url()) else None)
+        QTimer.singleShot(6000, loop.quit)
+        loop.exec()
+        self.assertTrue(browser.is_local_newtab_url(v.url()))
+        self.assertFalse(
+            v.page().acceptNavigationRequest(
+                QUrl("aveor://set_engine?name=DuckDuckGo"),
+                QWebEnginePage.NavigationType.NavigationTypeLinkClicked,
+                True,
+            )
+        )
+        self.assertEqual(w.config.search_engine, "DuckDuckGo")
+        self.assertFalse(
+            v.page().acceptNavigationRequest(
+                QUrl("aveor://add_bookmark?title=Test&url=https%3A%2F%2Fexample.com"),
+                QWebEnginePage.NavigationType.NavigationTypeLinkClicked,
+                True,
+            )
+        )
+        self.assertTrue(any(b.get("url") == "https://example.com" for b in w.config.bookmarks))
+        self.assertFalse(
+            v.page().acceptNavigationRequest(
+                QUrl("aveor://remove_bookmark?url=https%3A%2F%2Fexample.com"),
+                QWebEnginePage.NavigationType.NavigationTypeLinkClicked,
+                True,
+            )
+        )
+        self.assertFalse(any(b.get("url") == "https://example.com" for b in w.config.bookmarks))
+        self.assertFalse(
+            v.page().acceptNavigationRequest(
+                QUrl("aveor://set_wallpaper?name=sunset"),
+                QWebEnginePage.NavigationType.NavigationTypeLinkClicked,
+                True,
+            )
+        )
+        self.assertEqual(w.config.newtab_wallpaper, "sunset")
+        w.close()
+
+    def test_reader_mode_sanitizes_xss(self):
+        prof = QWebEngineProfile()
+        page = QWebEnginePage(prof)
+        html = """<!doctype html><html><head><title>Test</title></head><body>
+        <article onload="window.__x0=1">
+          <h1>&lt;img src=x onerror=window.__h1=1&gt; Safe Title</h1>
+          <p onclick="window.__x1=1" ONMOUSEOVER="window.__x2=1">Text</p>
+          <a id="bad1" href="javascript:alert(1)">bad1</a>
+          <a id="bad2" href="  JaVa&#x09;ScRiPt:alert(1)">bad2</a>
+          <a id="good" href="https://example.com">good</a>
+        </article></body></html>"""
+        loop = QEventLoop()
+        result = {}
+
+        def on_load(ok):
+            js = (
+                browser.READER_MODE_JS.replace("__BG__", "#111")
+                .replace("__FG__", "#eee")
+                .replace("__ACCENT__", "#f00")
+            )
+
+            def after_reader(active):
+                check_js = """JSON.stringify((() => {
+                  const ov = document.getElementById('aveor-reader-overlay');
+                  return {
+                    active: !!ov,
+                    h1Text: ov.querySelector('h1').textContent,
+                    h1Children: ov.querySelector('h1').children.length,
+                    hasOn: !!(ov.querySelector('[onclick]') || ov.querySelector('[onmouseover]') || ov.querySelector('[onload]')),
+                    bad1Href: ov.querySelector('#bad1')?.getAttribute('href'),
+                    bad2Href: ov.querySelector('#bad2')?.getAttribute('href'),
+                    goodHref: ov.querySelector('#good')?.getAttribute('href'),
+                    xssRan: !!(window.__x0 || window.__x1 || window.__x2 || window.__h1)
+                  };
+                })())"""
+                page.runJavaScript(
+                    check_js,
+                    lambda raw: (result.update(json.loads(raw)), loop.quit()),
+                )
+
+            page.runJavaScript(js, after_reader)
+
+        page.loadFinished.connect(on_load)
+        page.setHtml(html)
+        QTimer.singleShot(8000, loop.quit)
+        loop.exec()
+        self.assertTrue(result.get("active"))
+        self.assertEqual(result.get("h1Children"), 0)
+        self.assertIn("<img", result.get("h1Text", ""))
+        self.assertFalse(result.get("hasOn"))
+        self.assertIsNone(result.get("bad1Href"))
+        self.assertIsNone(result.get("bad2Href"))
+        self.assertEqual(result.get("goodHref"), "https://example.com")
+        self.assertFalse(result.get("xssRan"))
+
+    def test_adblock_removeprefix_and_extension_preservation(self):
+        ic = extensions.AdBlockInterceptor()
+        ic.set_whitelist(["www.web.dev", "wiki.org"])
+        self.assertIn("web.dev", ic.whitelist)
+        self.assertNotIn("eb.dev", ic.whitelist)
+        self.assertTrue(ic._is_whitelisted("web.dev"))
+        self.assertTrue(ic._is_whitelisted("www.web.dev"))
+        self.assertFalse(ic._is_whitelisted("eb.dev"))
+        self.assertTrue(ic._is_whitelisted("wiki.org"))
+        self.assertFalse(ic._is_whitelisted("iki.org"))
+
+        prof = QWebEngineProfile()
+        ext_dir = Path(self._tmp.name) / "ext_preserve"
+        extensions.ExtensionManager(prof, extensions_dir=ext_dir)
+        target = ext_dir / "adblock_lite.js"
+        custom_code = "// user edited extension\nconsole.log('kept');\n"
+        target.write_text(custom_code, encoding="utf-8")
+        (ext_dir / "force_dark.js").unlink()
+        extensions.ExtensionManager(prof, extensions_dir=ext_dir)
+        self.assertEqual(target.read_text(encoding="utf-8"), custom_code)
+        self.assertTrue((ext_dir / "force_dark.js").exists())
+
+    def test_paths_isolated_in_temp(self):
+        td = Path(self._tmp.name)
+        w = BrowserWindow("about:blank")
+        self.assertEqual(w.history_mgr.path, td / "history.json")
+        self.assertEqual(w.downloads_dlg.storage_path, td / "downloads.json")
+        self.assertTrue(Path(w.profile.persistentStoragePath()).is_relative_to(td))
+        w._save_current_session()
+        w.close()
+
+    def test_permissions_prompt_and_management(self):
+        w = BrowserWindow("about:blank")
+        v = w.current_view()
+        loop = QEventLoop()
+        state = {"done": False, "timed_out": False}
+
+        def on_loaded(ok):
+            if v.url().scheme() != "https":
+                return
+            v.page().runJavaScript("Notification.requestPermission()", lambda _: wait_banner())
+
+        def wait_banner():
+            if state["timed_out"]:
+                return
+            if not w.permission_banner.isHidden():
+                verify()
+            else:
+                QTimer.singleShot(50, wait_banner)
+
+        def on_timeout():
+            state["timed_out"] = True
+            loop.quit()
+
+        def verify():
+            self.assertFalse(w.permission_banner.isHidden())
+            w.permission_banner.btn_allow.click()
+            self.assertTrue(w.permission_banner.isHidden())
+            perms = w.profile.listAllPermissions()
+            self.assertEqual(len(perms), 1)
+            self.assertEqual(perms[0].state(), QWebEnginePermission.State.Granted)
+
+            dlg = SettingsDialog(w.config, w.ext_manager, w)
+            self.assertEqual(dlg.perm_list.count(), 1)
+            dlg.perm_list.setCurrentRow(0)
+            dlg._toggle_selected_permission()
+            self.assertEqual(
+                w.profile.listAllPermissions()[0].state(),
+                QWebEnginePermission.State.Denied,
+            )
+            dlg._reset_selected_permission()
+            self.assertEqual(len(w.profile.listAllPermissions()), 0)
+            dlg.close()
+            state["done"] = True
+            loop.quit()
+
+        v.loadFinished.connect(on_loaded)
+        v.setHtml("<script></script>", QUrl("https://perm-test.example/"))
+        QTimer.singleShot(8000, on_timeout)
+        loop.exec()
+        w.close()
+        self.assertTrue(state["done"])
+
+    def test_crash_and_error_pages(self):
+        w = BrowserWindow("about:blank")
+        pane = w.current_pane()
+        v = w.current_view()
+
+        # Normal exit must not show crash screen
+        w._on_render_process_terminated(
+            QWebEnginePage.RenderProcessTerminationStatus.NormalTerminationStatus, 0, v
+        )
+        self.assertFalse(pane.is_crashed(v))
+
+        # Crash exit shows crash screen and reload clears it
+        w._on_render_process_terminated(
+            QWebEnginePage.RenderProcessTerminationStatus.CrashedTerminationStatus, 11, v
+        )
+        self.assertTrue(pane.is_crashed(v))
+        pane.pri_crash.btn_reload.click()
+        self.assertFalse(pane.is_crashed(v))
+
+        # Connection refused error page
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        dead_port = s.getsockname()[1]
+        s.close()
+        loop = QEventLoop()
+        v.page().loadingChanged.connect(
+            lambda info: QTimer.singleShot(20, loop.quit)
+            if info.status().name == "LoadFailedStatus"
+            else None
+        )
+        v.setUrl(QUrl(f"http://127.0.0.1:{dead_port}/"))
+        QTimer.singleShot(12000, loop.quit)
+        loop.exec()
+        self.assertTrue(pane.is_error_shown(v))
+        self.assertTrue(pane.pri_error.btn_unsafe.isHidden())
+
+        # Certificate errors must never be silently accepted
+        cert_sub = MagicMock()
+        cert_sub.isMainFrame.return_value = False
+        w._on_certificate_error(cert_sub, v)
+        cert_sub.rejectCertificate.assert_called_once()
+        cert_sub.acceptCertificate.assert_not_called()
+
+        cert_main = MagicMock()
+        cert_main.isMainFrame.return_value = True
+        cert_main.isOverridable.return_value = True
+        cert_main.url.return_value = QUrl("https://bad-cert.example/")
+        cert_main.description.return_value = "Недоверенный сертификат"
+        cert_main.type.return_value = QWebEngineCertificateError.Type.CertificateAuthorityInvalid
+        w._on_certificate_error(cert_main, v)
+        cert_main.defer.assert_called_once()
+        cert_main.acceptCertificate.assert_not_called()
+        self.assertTrue(pane.is_error_shown(v))
+        self.assertFalse(pane.pri_error.btn_unsafe.isHidden())
+        pane.pri_error.btn_home.click()
+        cert_main.rejectCertificate.assert_called_once()
+        w.close()
+
+    def test_clear_cookies_and_cache_and_popup_blocking(self):
+        w = BrowserWindow("about:blank")
+        w.show()
+        v = w.current_view()
+        cs = w.profile.cookieStore()
+        cookies_seen = set()
+        cs.cookieAdded.connect(lambda c: cookies_seen.add(bytes(c.name()).decode()))
+        cs.cookieRemoved.connect(lambda c: cookies_seen.discard(bytes(c.name()).decode()))
+        cs.loadAllCookies()
+
+        loop = QEventLoop()
+        state = {"done": False}
+
+        def on_loaded(ok):
+            if v.url().scheme() != "https":
+                return
+            v.page().runJavaScript(
+                "document.cookie = 'zenith_test=123; path=/; max-age=3600'; window.open('https://popup.example/ads', '_blank');",
+                lambda _: wait_cookie_added(),
+            )
+
+        def wait_cookie_added():
+            if "zenith_test" in cookies_seen and not w.popup_banner.isHidden():
+                check_blocked_and_cookies()
+            else:
+                QTimer.singleShot(50, wait_cookie_added)
+
+        def check_blocked_and_cookies():
+            self.assertIn("zenith_test", cookies_seen)
+            self.assertEqual(w.stack.count(), 1)
+            self.assertFalse(w.popup_banner.isHidden())
+
+            dlg = SettingsDialog(w.config, w.ext_manager, w)
+            dlg.btn_clear_cookies.click()
+            dlg.btn_clear_cache.click()
+            wait_cookie_cleared(dlg)
+
+        def wait_cookie_cleared(dlg):
+            if "zenith_test" not in cookies_seen:
+                after_clear(dlg)
+            else:
+                QTimer.singleShot(50, lambda: wait_cookie_cleared(dlg))
+
+        def after_clear(dlg):
+            self.assertNotIn("zenith_test", cookies_seen)
+            dlg.close()
+            w.activateWindow()
+            w.raise_()
+            APP.processEvents()
+            QTest.qWait(50)
+            # User-initiated click on <a target="_blank"> must open
+            target_widget = v.focusProxy() or v
+            QTest.mouseClick(target_widget, Qt.MouseButton.LeftButton, pos=QPoint(40, 25))
+            wait_popup_opened()
+
+        def wait_popup_opened():
+            if state["timed_out"]:
+                return
+            if w.stack.count() >= 2:
+                finish()
+            else:
+                QTimer.singleShot(50, wait_popup_opened)
+
+        def finish():
+            self.assertEqual(w.stack.count(), 2)
+            state["done"] = True
+            loop.quit()
+
+        state["timed_out"] = False
+
+        def on_timeout():
+            state["timed_out"] = True
+            loop.quit()
+
+        v.loadFinished.connect(on_loaded)
+        v.setHtml(
+            "<body style='margin:0'><a href='https://popup.example/user' target='_blank' style='display:block;width:240px;height:80px'>Open</a></body>",
+            QUrl("https://opener.example/"),
+        )
+        QTimer.singleShot(8000, on_timeout)
+        loop.exec()
+        w.close()
+        self.assertTrue(state["done"])
+
+    def test_factory_reset_and_onboarding_and_new_layout(self):
+        td = Path(self._tmp.name)
+        fake_download = td / "downloaded_file.txt"
+        fake_download.write_text("keep me", encoding="utf-8")
+        custom_ext = td / "extensions" / "custom_user.js"
+        custom_ext.parent.mkdir(parents=True, exist_ok=True)
+        custom_ext.write_text("// keep user extension", encoding="utf-8")
+
+        w = BrowserWindow()
+        # Step 3: vertical mode shows sidebar and hides title_header, shows Ctrl K badge when url empty
+        self.assertTrue(w.title_header.isHidden())
+        self.assertFalse(w.lbl_kbd_hint.isHidden())
+        w._update_omnibox_state(QUrl("https://example.com"))
+        self.assertTrue(w.lbl_kbd_hint.isHidden())
+
+        # Horizontal mode brings title_header back
+        w.config.tab_layout = "horizontal"
+        w.apply_config(w.config)
+        self.assertFalse(w.title_header.isHidden())
+
+        # Populate dirty state before factory reset
+        w.config.bookmarks = [{"title": "Site", "url": "https://example.com"}]
+        w.config.workspaces = ["Основное", "Работа"]
+        w.config.accent_color = "#ff0655"
+        w.config.setup_completed = True
+        w.config.save()
+        config.save_session({"workspace": "Работа", "tabs": [{"url": "https://example.com", "title": "Ex"}]})
+        w.history_mgr.add("Ex", "https://example.com")
+        w.downloads_dlg._records = [{"path": str(fake_download), "status": "Готово"}]
+        w.downloads_dlg._save_records()
+
+        # Perform factory reset without blocking modal
+        w.perform_factory_reset(run_onboarding=False)
+        self.assertFalse(config.SESSION_PATH.exists())
+        self.assertEqual(w.history_mgr.items, [])
+        self.assertEqual(w.downloads_dlg._records, [])
+        self.assertEqual(w.config.bookmarks, [])
+        self.assertEqual(w.config.workspaces, ["Основное"])
+        self.assertEqual(w.config.home_url, "")
+        self.assertEqual(w.config.side_panel_url, "")
+        self.assertEqual(w.config.accent_color, "#d8c8fa")
+        self.assertFalse(w.config.setup_completed)
+        self.assertTrue(fake_download.exists())
+        self.assertTrue(custom_ext.exists())
+        self.assertTrue((td / config.PROFILE_RESET_MARKER_NAME).exists())
+
+        # Onboarding wizard: skip step 0 (theme), configure search + workspace
+        wiz = OnboardingDialog(w.config, w)
+        wiz._skip_step()  # skip theme step
+        wiz._next_or_finish()  # accept default layout
+        wiz.combo_search.setCurrentText("Yandex")
+        wiz._next_or_finish()  # accept search
+        wiz.edit_ws.setText("Проекты")
+        wiz._add_ws()
+        wiz._next_or_finish()  # finish
+        self.assertTrue(w.config.setup_completed)
+        self.assertEqual(w.config.search_engine, "Yandex")
+        self.assertIn("Проекты", w.config.workspaces)
+        w.close()
+        APP.processEvents()
+
+        # Pending profile reset deletes profile directory inside td before next profile creation
+        stale_profile = td / "stale_profile_data"
+        prof_file = stale_profile / "storage" / "Cookies"
+        prof_file.parent.mkdir(parents=True, exist_ok=True)
+        prof_file.write_text("stale", encoding="utf-8")
+        self.assertTrue(config.schedule_profile_reset(stale_profile, allowed_root=td))
+        self.assertTrue(apply_pending_profile_reset(stale_profile, allowed_root=td))
+        self.assertFalse(stale_profile.exists())
+        self.assertFalse((stale_profile.parent / config.PROFILE_RESET_MARKER_NAME).exists())
+
+        # Safety guard: refuses to delete outside allowed_root
+        outside = Path(tempfile.gettempdir()) / "zenith_should_not_delete_outside"
+        self.assertFalse(apply_pending_profile_reset(outside, allowed_root=td))
+
+    def test_workspace_create_and_delete(self):
+        td = Path(self._tmp.name)
+        w = BrowserWindow("https://example.com")
+        self.assertEqual(w.config.workspaces, ["Основное"])
+
+        # Cannot delete the last remaining workspace (menu action disabled too)
+        menu_single = w._build_workspace_menu()
+        del_act_single = next(a for a in menu_single.actions() if "Удалить пространство" in a.text())
+        self.assertFalse(del_act_single.isEnabled())
+        self.assertFalse(w.delete_workspace("Основное"))
+        self.assertEqual(w.config.workspaces, ["Основное"])
+
+        # Create workspace, open extra tab + pinned tab inside it
+        self.assertTrue(w.create_workspace("Работа"))
+        menu_multi = w._build_workspace_menu()
+        del_act_multi = next(a for a in menu_multi.actions() if "Удалить пространство" in a.text())
+        self.assertTrue(del_act_multi.isEnabled())
+        self.assertIsNotNone(del_act_multi.menu())
+        sub_labels = [a.text() for a in del_act_multi.menu().actions()]
+        self.assertEqual(sub_labels, ["Основное", "Работа (текущее)"])
+        self.assertEqual(w.config.workspaces, ["Основное", "Работа"])
+        self.assertEqual(w.current_workspace, "Работа")
+        w.add_new_tab(QUrl("https://example.org"), "Work2")
+        w._toggle_pin_tab(w.stack.currentIndex())
+        tabs_in_work = w._workspace_tab_indices("Работа")
+        self.assertEqual(len(tabs_in_work), 2)
+
+        # Cancel confirmation -> workspace stays untouched
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+            self.assertFalse(w.delete_workspace("Работа", confirm=True))
+        self.assertIn("Работа", w.config.workspaces)
+        self.assertEqual(len(w._workspace_tab_indices("Работа")), 2)
+
+        # Confirm deletion -> workspace and its tabs (including pinned) are removed cleanly
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            self.assertTrue(w.delete_workspace("Работа", confirm=True))
+        self.assertEqual(w.config.workspaces, ["Основное"])
+        self.assertEqual(w.current_workspace, "Основное")
+        self.assertEqual(w.lbl_ws_name.text(), "Основное")
+        self.assertEqual(w._workspace_tab_indices("Работа"), [])
+        self.assertEqual(w.stack.count(), 1)
+        self.assertEqual(w.v_tab_list.count(), 1)
+        self.assertEqual(len(w.h_tab_strip.pills), 1)
+        self.assertEqual(len(w._pinned), 0)
+        reloaded = BrowserConfig.load(td / "config.json")
+        self.assertEqual(reloaded.workspaces, ["Основное"])
+
+        # Deleting via SettingsDialog updates button state and apply_config cleans orphaned tabs
+        w.create_workspace("Проекты")
+        self.assertEqual(w.config.workspaces, ["Основное", "Проекты"])
+        dlg = SettingsDialog(w.config, w.ext_manager, w)
+        self.assertTrue(dlg.btn_del_ws.isEnabled())
+        row_proj = next(
+            i for i in range(dlg.ws_list.count()) if dlg.ws_list.item(i).text() == "Проекты"
+        )
+        dlg.ws_list.setCurrentRow(row_proj)
+        dlg._remove_workspace()
+        self.assertFalse(dlg.btn_del_ws.isEnabled())
+        dlg._collect_into_config()
+        dlg.close()
+        w.apply_config(w.config)
+        self.assertEqual(w.config.workspaces, ["Основное"])
+        self.assertEqual(w.current_workspace, "Основное")
+        self.assertEqual(w._workspace_tab_indices("Проекты"), [])
+
+        # OnboardingDialog also updates delete button state cleanly
+        wiz = OnboardingDialog(w.config, w)
+        self.assertFalse(wiz.btn_del_ws.isEnabled())
+        wiz.edit_ws.setText("Личное")
+        wiz._add_ws()
+        self.assertTrue(wiz.btn_del_ws.isEnabled())
+        wiz._del_ws()
+        self.assertFalse(wiz.btn_del_ws.isEnabled())
+        wiz.close()
+
+        # Config.load sanitizes empty/duplicate workspace names
+        cfg_path = td / "sanitized_ws.json"
+        cfg_path.write_text('{"workspaces": [" ", "A", "A", "B"]}', encoding="utf-8")
+        cleaned = BrowserConfig.load(cfg_path)
+        self.assertEqual(cleaned.workspaces, ["A", "B"])
+
+        w.close()
+        APP.processEvents()
+
+    def test_aveor_zenit_search_internal_tabs_onboarding_and_first_run(self):
+        td = Path(self._tmp.name)
+        cfg_file = td / "config.json"
+        self.assertTrue(BrowserConfig.is_first_run(cfg_file))
+
+        # Zenit search safe AST calculator + color + local payload
+        self.assertEqual(zenit_search.try_eval_math("2 + 3 * 4"), "14")
+        self.assertIsNone(zenit_search.try_eval_math("__import__('os').system('echo 1')"))
+        self.assertEqual(zenit_search.try_parse_color("#d8c8fa")["hex"], "#d8c8fa")
+        self.assertEqual(BrowserConfig().search_engine, "Zenit")
+        self.assertFalse((browser.BASE_DIR / "extras.js").exists())
+
+        # First-run onboarding opens INSIDE BrowserWindow with hover live preview
+        w = BrowserWindow(first_run=True)
+        w.resize(1200, 780)
+        w._update_window_mask()
+        self.assertFalse(w.mask().isEmpty())
+        self.assertIn("Aveor", w.windowTitle())
+        self.assertEqual(w.side_brand_title.text(), "Aveor")
+        self.assertIsNotNone(w._onboarding_host)
+        self.assertIs(w.viewport_stack.currentWidget(), w._onboarding_host)
+        self.assertFalse(w.btn_settings.isHidden())
+        self.assertFalse(hasattr(w.addons, "proxy_button"))
+
+        # Hover preview changes ONLY MiniBrowserPreview; window stylesheet updates ONLY on click
+        preview_events = []
+        w._onboarding_host.live_preview_changed.connect(lambda p: preview_events.append(p))
+        light_btn = w._onboarding_host._theme_btns["light"]
+        light_btn.hovered.emit()
+        self.assertEqual(w._onboarding_host.preview._last_state[0], "light")
+        self.assertEqual(preview_events, [])
+        self.assertEqual(w.config.theme_mode, "dark")
+        light_btn.unhovered.emit()
+        self.assertEqual(w._onboarding_host.preview._last_state[0], "dark")
+        self.assertEqual(preview_events, [])
+        light_btn.click()
+        self.assertEqual(len(preview_events), 1)
+        self.assertEqual(preview_events[0].get("theme_mode"), "light")
+        light_btn.click()
+        self.assertEqual(len(preview_events), 1)
+        w._onboarding_host._theme_btns["dark"].click()
+
+        w._onboarding_host._next_or_finish()
+        w._onboarding_host._next_or_finish()
+        w._onboarding_host._next_or_finish()
+        w._onboarding_host._next_or_finish()
+        APP.processEvents()
+        self.assertIsNone(w._onboarding_host)
+        self.assertIs(w.viewport_stack.currentWidget(), w.stack)
+        self.assertFalse(BrowserConfig.is_first_run(cfg_file))
+
+        # Settings, History, and Downloads ALL open as overlays over the active tab without spawning tabs
+        tab_count_before = w.stack.count()
+        before_url = w.url_bar.text()
+        w._open_settings("privacy")
+        self.assertFalse(w.settings_overlay.isHidden())
+        self.assertEqual(w.settings_overlay.current_kind, "settings")
+        self.assertIs(w.settings_overlay.parent(), w.web_container)
+        self.assertEqual(w.stack.count(), tab_count_before)
+        self.assertEqual(w.url_bar.text(), before_url)
+        settings_pg = w.settings_overlay.settings_widget
+        self.assertLessEqual(settings_pg.wl_list.maximumHeight(), 100)
+        self.assertLessEqual(settings_pg.perm_list.maximumHeight(), 100)
+        w.settings_overlay.btn_close.click()
+        APP.processEvents()
+        self.assertTrue(w.settings_overlay.isHidden())
+        self.assertIsNone(w.settings_overlay.settings_widget)
+
+        w._open_history()
+        self.assertFalse(w.settings_overlay.isHidden())
+        self.assertEqual(w.settings_overlay.current_kind, "history")
+        self.assertEqual(w.stack.count(), tab_count_before)
+        w.settings_overlay.close_overlay()
+        APP.processEvents()
+        self.assertTrue(w.settings_overlay.isHidden())
+
+        w._open_downloads()
+        self.assertFalse(w.settings_overlay.isHidden())
+        self.assertEqual(w.settings_overlay.current_kind, "downloads")
+        self.assertEqual(w.stack.count(), tab_count_before)
+        # Close Downloads overlay must detach (not destroy) persistent downloads widget back to downloads_dlg
+        w.settings_overlay.close_overlay()
+        APP.processEvents()
+        self.assertTrue(w.settings_overlay.isHidden())
+        self.assertIsNotNone(w.downloads_dlg.page_widget)
+        self.assertIs(w.downloads_dlg.page_widget.parent(), w.downloads_dlg)
+
+        # Horizontal tab pills fit cleanly inside TitleHeader / HorizontalTabStrip without vertical clipping
+        self.assertGreaterEqual(w.h_tab_strip.scroll.height(), 34)
+        self.assertLessEqual(w.h_tab_strip.pills[0].height(), 30)
+        self.assertGreaterEqual(w.title_header.height(), 40)
+
+        # Aveor DevTools panel + standalone AveorDevToolsWindow + internal theme CSS
+        v_cur = w.current_view()
+        w.open_devtools()
+        self.assertFalse(w.devtools_panel.isHidden())
+        self.assertIs(w.devtools_panel._target_page, v_cur.page())
+        w._popout_devtools()
+        self.assertTrue(w.devtools_panel.isHidden())
+        self.assertEqual(len(w._devtools_windows), 1)
+        dt_win = w._devtools_windows[0]
+        from widgets import build_devtools_theme_js
+        dt_js = build_devtools_theme_js("dark", "#d8c8fa")
+        self.assertIn("--sys-color-cdt-base-container", dt_js)
+        self.assertIn("#171719", dt_js)
+        w._dock_devtools_window(dt_win)
+        APP.processEvents()
+        self.assertFalse(w.devtools_panel.isHidden())
+        w.open_devtools()  # second F12 toggles closed cleanly
+        self.assertTrue(w.devtools_panel.isHidden())
+
+        # Instant calculator suggestions in Omnibox and New Tab
+        w.url_bar.setFocus()
+        w._update_local_suggestions("2 + 3 * 4")
+        sug_texts = [w.suggest_popup.list_widget.item(i).text() for i in range(w.suggest_popup.count())]
+        w.suggest_popup.hide()
+        self.assertTrue(any("= 14" in t for t in sug_texts))
+        nt_calc = w._build_newtab_suggest_items("2 + 3 * 4", [])
+        self.assertTrue(any(it.get("title") == "= 14" for it in nt_calc))
+
+        # Zenit search: default 'auto' backend routes to Google SERP + local fallback works
+        self.assertEqual(w.config.zenit_backend, "auto")
+        serp_url = w._search_url("скачать blender", w.current_view().page())
+        self.assertEqual(serp_url.host(), "www.google.com")
+        self.assertEqual(w._zenit_queries.get(w.current_view().page()), "скачать blender")
+        w.config.zenit_backend = "local"
+        w.navigate_to("python programming")
+        self.assertTrue(browser.is_local_search_url(w.current_view().url()))
+
+        # Isolated-world Zenit-over-Google UI renders extracted Google answers inside #aveor-zenit-page and skips /sorry
+        ov_loop = QEventLoop()
+        ov_res = {}
+        ov_view = w.add_new_tab(None, "SERP", switch=True)
+        def on_ov_load(_ok):
+            payload = zenit_search.build_local_payload("2 + 3 * 4", w.config.bookmarks, w.history_mgr.items)
+            js = zenit_search.build_zenit_google_page_js("2 + 3 * 4", "dark", "#d8c8fa", payload)
+            from PySide6.QtWebEngineCore import QWebEngineScript
+            ov_view.page().runJavaScript(
+                js,
+                QWebEngineScript.ScriptWorldId.ApplicationWorld,
+                lambda ok_bar: ov_view.page().runJavaScript(
+                    "JSON.stringify({"
+                    "hasStyle: !!document.getElementById('aveor-zenit-google-style'),"
+                    "hasPage: !!document.getElementById('aveor-zenit-page'),"
+                    "hasHeader: !!document.getElementById('aveor-zenit-google-header'),"
+                    "hasForm: !!document.getElementById('aveor-zenit-search-form'),"
+                    "pageText: document.getElementById('aveor-zenit-page')?.textContent || '',"
+                    "searchHidden: getComputedStyle(document.getElementById('searchform')).display === 'none',"
+                    "rawHidden: getComputedStyle(document.getElementById('main')).display === 'none',"
+                    "cardsAttr: document.documentElement.getAttribute('data-zenit-cards'),"
+                    "title: document.title"
+                    "})",
+                    QWebEngineScript.ScriptWorldId.ApplicationWorld,
+                    lambda raw: (ov_res.update(json.loads(raw)), ov_loop.quit()),
+                ),
+            )
+        ov_view.loadFinished.connect(on_ov_load)
+        ov_view.setHtml(
+            "<html><body>"
+            "<div id='searchform'>Google bar</div>"
+            "<div id='main'><div id='rcnt'><div id='center_col'><div id='rso'>"
+            "<div class='MjjYud'><a href='https://example.com/calc'><h3>14 - Google Result</h3></a><div class='VwiC3b'>Calculation answer from Google</div></div>"
+            "</div></div></div></div>"
+            "</body></html>",
+            QUrl("https://www.google.com/search?q=2%2B3*4"),
+        )
+        QTimer.singleShot(5000, ov_loop.quit)
+        ov_loop.exec()
+        self.assertTrue(ov_res.get("hasStyle"))
+        self.assertTrue(ov_res.get("hasPage"))
+        self.assertTrue(ov_res.get("hasHeader"))
+        self.assertTrue(ov_res.get("hasForm"))
+        self.assertTrue(ov_res.get("searchHidden"))
+        self.assertTrue(ov_res.get("rawHidden"))
+        self.assertEqual(ov_res.get("cardsAttr"), "1")
+        self.assertIn("= 14", ov_res.get("pageText", ""))
+        self.assertIn("14 - Google Result", ov_res.get("pageText", ""))
+        self.assertEqual(ov_res.get("title"), "2 + 3 * 4 — Zenit")
+
+        # Never inject Zenit Google skin on /sorry CAPTCHA pages
+        cap_loop = QEventLoop()
+        cap_res = {}
+        ov_view.loadFinished.disconnect(on_ov_load)
+        def on_cap_load(_ok):
+            payload = zenit_search.build_local_payload("test", [], [])
+            js = zenit_search.build_zenit_google_page_js("test", "dark", "#d8c8fa", payload)
+            from PySide6.QtWebEngineCore import QWebEngineScript
+            ov_view.page().runJavaScript(
+                js,
+                QWebEngineScript.ScriptWorldId.ApplicationWorld,
+                lambda injected: (cap_res.update({"injected": injected}), cap_loop.quit()),
+            )
+        ov_view.loadFinished.connect(on_cap_load)
+        ov_view.setHtml("<html><body><form id='captcha-form'></form></body></html>", QUrl("https://www.google.com/sorry/index"))
+        QTimer.singleShot(5000, cap_loop.quit)
+        cap_loop.exec()
+        self.assertFalse(cap_res.get("injected"))
+
+        # Lazy session restore: background tab stays queued until selected
+        config.save_session(
+            {
+                "workspace": "Основное",
+                "active_index": 0,
+                "tabs": [
+                    {"url": "https://example.com", "title": "First", "workspace": "Основное"},
+                    {"url": "https://example.org", "title": "Second", "workspace": "Основное"},
+                ],
+            }
+        )
+        w2 = BrowserWindow()
+        self.assertEqual(w2.stack.count(), 2)
+        second_pane = w2.stack.widget(1)
+        self.assertIn(second_pane, w2._pending_tab_urls)
+        w2._select_tab(1)
+        self.assertNotIn(second_pane, w2._pending_tab_urls)
+        w2.close()
+        w.close()
+        APP.processEvents()
+
+    def test_hover_preview_no_lag_and_zenit_search_all_paths_with_fallback(self):
+        import settings_dialog
+        import theme as app_theme
+
+        def wait_until(cond, timeout_ms: int = 6000) -> bool:
+            if cond():
+                return True
+            loop = QEventLoop()
+            done = [False]
+            tick = QTimer()
+            tick.setInterval(25)
+
+            def check():
+                if cond():
+                    done[0] = True
+                    loop.quit()
+
+            tick.timeout.connect(check)
+            tick.start()
+            QTimer.singleShot(timeout_ms, loop.quit)
+            loop.exec()
+            tick.stop()
+            return done[0]
+
+        app_theme._STYLESHEET_CACHE.clear()
+        orig_builder = browser.build_stylesheet
+        build_calls = []
+
+        def tracked_builder(*args, **kwargs):
+            build_calls.append(args)
+            return orig_builder(*args, **kwargs)
+
+        with (
+            patch.object(browser, "build_stylesheet", side_effect=tracked_builder),
+            patch.object(settings_dialog, "build_stylesheet", side_effect=tracked_builder),
+        ):
+            w = BrowserWindow(first_run=True)
+            init_calls = len(build_calls)
+            self.assertGreaterEqual(init_calls, 1)
+
+            wiz = w._onboarding_host
+            self.assertIsNotNone(wiz)
+            # Hovering all option types in onboarding updates ONLY MiniBrowserPreview, never window stylesheet
+            wiz._theme_btns["light"].hovered.emit()
+            self.assertEqual(wiz.preview._last_state[0], "light")
+            wiz._theme_btns["light"].unhovered.emit()
+            self.assertEqual(wiz.preview._last_state[0], "dark")
+            wiz._layout_btns["horizontal"].hovered.emit()
+            self.assertEqual(wiz.preview._last_state[2], "horizontal")
+            wiz._layout_btns["horizontal"].unhovered.emit()
+            wiz._shape_btns["sharp"].hovered.emit()
+            self.assertEqual(wiz.preview._last_state[3], "sharp")
+            wiz._shape_btns["sharp"].unhovered.emit()
+            wiz._wp_btns["sunset"].hovered.emit()
+            self.assertEqual(wiz.preview._last_state[5], "sunset")
+            wiz._wp_btns["sunset"].unhovered.emit()
+            self.assertEqual(len(build_calls), init_calls)
+
+            # Clicking a new style updates window stylesheet once; clicking same value again does not rebuild
+            wiz._theme_btns["light"].click()
+            self.assertEqual(len(build_calls), init_calls + 1)
+            wiz._theme_btns["light"].click()
+            self.assertEqual(len(build_calls), init_calls + 1)
+
+            # Clicking non-chrome options (wallpaper / search engine) updates mini-preview without stylesheet rebuild
+            wiz._wp_btns["sunset"].click()
+            wiz._search_btns["Google"].click()
+            self.assertEqual(len(build_calls), init_calls + 1)
+
+            # Restore dark before finishing onboarding
+            wiz._theme_btns["dark"].click()
+            wiz._search_btns["Zenit"].click()
+            after_toggle_calls = len(build_calls)
+            wiz._next_or_finish()
+            wiz._next_or_finish()
+            wiz._next_or_finish()
+            wiz._next_or_finish()
+            APP.processEvents()
+            # Visual values didn't change on finish -> no extra stylesheet rebuild
+            self.assertEqual(len(build_calls), after_toggle_calls)
+
+            # In Settings overlay, repeated preview/preset with unchanged values does not rebuild stylesheet
+            w._open_settings("appearance")
+            self.assertFalse(w.settings_overlay.isHidden())
+            pg = w.settings_overlay.settings_widget
+            before_settings_calls = len(build_calls)
+            pg._apply_preset("dark", w.config.accent_color)
+            pg._live_preview()
+            w._apply_visual_theme(w.config)
+            self.assertEqual(len(build_calls), before_settings_calls)
+            pg._apply_preset("dark", "#38bdf8")
+            self.assertEqual(len(build_calls), before_settings_calls + 1)
+            pg._apply_preset("dark", "#38bdf8")
+            self.assertEqual(len(build_calls), before_settings_calls + 1)
+            # Clicking outside card or calling close_overlay closes Settings over the active tab
+            w.settings_overlay.close_overlay()
+            self.assertTrue(w.settings_overlay.isHidden())
+
+            # Zenit Search all 3 paths (Omnibox, newtab.html submit, search.html submit)
+            w.show()
+            w.config.search_engine = "Zenit"
+            w.config.zenit_backend = "local"
+            v = w.add_new_tab(None, switch=True)
+            load_ok_history = []
+            v.loadFinished.connect(lambda ok: load_ok_history.append(ok))
+            v.setUrl(w._new_tab_url())
+            self.assertTrue(
+                wait_until(
+                    lambda: browser.is_local_newtab_url(v.url()) and len(load_ok_history) > 0,
+                    timeout_ms=10000,
+                )
+            )
+
+            fake_live = {
+                "card": {
+                    "title": "Python",
+                    "text": "Язык программирования",
+                    "url": "https://ru.wikipedia.org/wiki/Python",
+                    "source": "Википедия (RU)",
+                },
+                "results": [
+                    {
+                        "title": "Python Documentation",
+                        "url": "https://docs.python.org/3/",
+                        "snippet": "Official Python docs",
+                        "source": "Zenit",
+                    }
+                ],
+            }
+            with patch.object(browser, "fetch_zenit_web_results", return_value=fake_live):
+                # 1) Omnibox
+                load_ok_history.clear()
+                w.url_bar.setText("python docs")
+                w._on_url_entered()
+                self.assertTrue(
+                    wait_until(
+                        lambda: browser.is_local_search_url(v.url())
+                        and len(load_ok_history) > 0
+                        and parse_qs(v.url().query(QUrl.ComponentFormattingOption.FullyEncoded)).get("q", [""])[0] == "python docs"
+                    )
+                )
+                self.assertTrue(all(load_ok_history))
+
+                # 2) New tab page (#searchForm -> aveor://search?q=...)
+                load_ok_history.clear()
+                v.setUrl(w._new_tab_url())
+                self.assertTrue(wait_until(lambda: browser.is_local_newtab_url(v.url()) and len(load_ok_history) > 0))
+                load_ok_history.clear()
+                v.page().runJavaScript(
+                    "document.getElementById('q').value = 'blender shaders';"
+                    "document.querySelector('#searchForm button[type=submit]').click();"
+                )
+                self.assertTrue(
+                    wait_until(
+                        lambda: browser.is_local_search_url(v.url())
+                        and len(load_ok_history) > 0
+                        and parse_qs(v.url().query(QUrl.ComponentFormattingOption.FullyEncoded)).get("q", [""])[0] == "blender shaders"
+                    )
+                )
+                self.assertTrue(all(load_ok_history))
+
+                # 3) Search results page (#searchForm -> aveor://search?q=...)
+                load_ok_history.clear()
+                v.page().runJavaScript(
+                    "document.getElementById('searchInput').value = 'c++ pointers';"
+                    "document.querySelector('#searchForm button[type=submit]').click();"
+                )
+                self.assertTrue(
+                    wait_until(
+                        lambda: browser.is_local_search_url(v.url())
+                        and len(load_ok_history) > 0
+                        and parse_qs(v.url().query(QUrl.ComponentFormattingOption.FullyEncoded)).get("q", [""])[0] == "c++ pointers"
+                    )
+                )
+                self.assertTrue(all(load_ok_history))
+
+            # Fallback when Wikipedia and DuckDuckGo fail / do not respond
+            with (
+                patch.object(zenit_search, "_fetch_bing_rss", side_effect=TimeoutError("bing down")),
+                patch.object(zenit_search, "_fetch_duckduckgo_ia", side_effect=TimeoutError("ddg down")),
+                patch.object(zenit_search, "_fetch_wikipedia", side_effect=TimeoutError("wiki down")),
+            ):
+                empty_res = zenit_search.fetch_zenit_web_results("запрос без ответа")
+                self.assertEqual(empty_res, {"card": None, "results": []})
+
+            # When online sources return empty or fail, Zenit opens normal web search results of chosen engine
+            captured_external: list[QUrl] = []
+            orig_set_url = v.setUrl
+
+            def spy_set_url(u: QUrl):
+                if u.scheme() in ("http", "https"):
+                    captured_external.append(QUrl(u))
+                    return
+                orig_set_url(u)
+
+            with (
+                patch.object(browser, "fetch_zenit_web_results", side_effect=TimeoutError("wiki & ddg down")),
+                patch.object(v, "setUrl", side_effect=spy_set_url),
+            ):
+                # Default fallback when online Zenit sources fail opens Google SERP
+                w.config.zenit_backend = "local"
+                w.config.yandex_to_google = False
+                load_ok_history.clear()
+                w.url_bar.setText("новости науки")
+                w._on_url_entered()
+                self.assertTrue(wait_until(lambda: len(captured_external) >= 1))
+                self.assertEqual(captured_external[-1].host(), "www.google.com")
+                self.assertEqual(
+                    parse_qs(captured_external[-1].query(QUrl.ComponentFormattingOption.FullyEncoded)).get("q", [""])[0],
+                    "новости науки",
+                )
+
+                # Explicit Yandex search_engine fallback opens yandex.ru cleanly
+                captured_external.clear()
+                w.config.search_engine = "Yandex"
+                w.navigate_to("aveor://search?q=%D0%BF%D0%BE%D0%B3%D0%BE%D0%B4%D0%B0")
+                self.assertTrue(wait_until(lambda: len(captured_external) >= 1))
+                self.assertEqual(captured_external[-1].host(), "yandex.ru")
+                w.config.search_engine = "Zenit"
+
+                # With yandex_to_google=True, fallback opens Google SERP cleanly
+                captured_external.clear()
+                w.config.yandex_to_google = True
+                w.url_bar.setText("python asyncio")
+                w._on_url_entered()
+                self.assertTrue(wait_until(lambda: len(captured_external) >= 1))
+                self.assertEqual(captured_external[-1].host(), "www.google.com")
+                self.assertEqual(
+                    parse_qs(captured_external[-1].query(QUrl.ComponentFormattingOption.FullyEncoded)).get("q", [""])[0],
+                    "python asyncio",
+                )
+
+                # Pure math expression stays on search.html even if Wiki/DDG fail
+                captured_external.clear()
+                load_ok_history.clear()
+                w.url_bar.setText("2 + 3 * 4")
+                w._on_url_entered()
+                self.assertTrue(wait_until(lambda: len(load_ok_history) > 0))
+                QTest.qWait(120)
+                self.assertEqual(captured_external, [])
+
+            w.close()
+            APP.processEvents()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
