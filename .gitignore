@@ -11,7 +11,14 @@ config.json
 session.json
 history.json
 downloads.json
+passwords.aveor
+domain_rules.json
+automations.json
+scheduler.json
+stats.json
 .profile_reset_pending
+.session_dirty
+.startup_pending
 profile_data/
 extensions/
 icons/_arrow_*.svg
