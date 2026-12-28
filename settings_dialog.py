@@ -1449,15 +1449,19 @@ class SettingsPageWidget(QWidget):
         lay.addLayout(stat_diag_row)
 
         # 4) Updates & Changelog
-        upd_card, u_lay = self._make_card(page, f"Обновления и Changelog (Aveor v{APP_VERSION})")
-        self.lbl_update_status = QLabel(f"Установлена актуальная сборка v{APP_VERSION}.", upd_card)
+        self.upd_card, u_lay = self._make_card(page, f"Обновления и Changelog (Aveor v{APP_VERSION})")
+        self.lbl_update_status = QLabel(f"Установлена актуальная сборка v{APP_VERSION}.", self.upd_card)
         self.lbl_update_status.setObjectName("MutedText")
         u_lay.addWidget(self.lbl_update_status)
 
-        btn_check_upd = QPushButton("Проверить обновления", upd_card)
+        btn_check_upd = QPushButton("Проверить обновления", self.upd_card)
         btn_check_upd.setObjectName("TonalButton")
         btn_check_upd.clicked.connect(
-            lambda: self.lbl_update_status.setText(f"Aveor v{APP_VERSION} — новейшая версия (актуально).")
+            lambda: self.lbl_update_status.setText(
+                f"Aveor v{APP_VERSION} — up to date."
+                if (self.combo_language.currentData() if hasattr(self, "combo_language") else "ru") == "en"
+                else f"Aveor v{APP_VERSION} — новейшая версия (актуально)."
+            )
         )
         u_lay.addWidget(btn_check_upd, 0, Qt.AlignmentFlag.AlignLeft)
 
@@ -1466,11 +1470,11 @@ class SettingsPageWidget(QWidget):
             ch_lines.append(f"v{rel['version']} ({rel['date']}):")
             for item_txt in rel["items"]:
                 ch_lines.append(f"  • {item_txt}")
-        lbl_changelog = QLabel("\n".join(ch_lines), upd_card)
-        lbl_changelog.setWordWrap(True)
-        lbl_changelog.setObjectName("MutedText")
-        u_lay.addWidget(lbl_changelog)
-        lay.addWidget(upd_card)
+        self.lbl_changelog = QLabel("\n".join(ch_lines), self.upd_card)
+        self.lbl_changelog.setWordWrap(True)
+        self.lbl_changelog.setObjectName("MutedText")
+        u_lay.addWidget(self.lbl_changelog)
+        lay.addWidget(self.upd_card)
 
         lay.addStretch(1)
         return page
@@ -2003,13 +2007,23 @@ class SettingsPageWidget(QWidget):
             return
         self.stats_mgr.load()
         d = self.stats_mgr.data
-        top = ", ".join(f"{k} ({v})" for k, v in self.stats_mgr.top_domains(5)) or "пока нет"
-        self.lbl_stats.setText(
-            f"Запусков: {d.get('launches', 0)}\n"
-            f"Открыто страниц: {d.get('pages_loaded', 0)}\n"
-            f"Заблокировано рекламы: {d.get('ads_blocked', 0)}\n"
-            f"Топ сайтов: {top}"
-        )
+        lang = self.combo_language.currentData() if hasattr(self, "combo_language") else getattr(self.config, "language", "ru")
+        is_en = (lang or "ru").lower().startswith("en")
+        top = ", ".join(f"{k} ({v})" for k, v in self.stats_mgr.top_domains(5)) or ("none yet" if is_en else "пока нет")
+        if is_en:
+            self.lbl_stats.setText(
+                f"Launches: {d.get('launches', 0)}\n"
+                f"Pages opened: {d.get('pages_loaded', 0)}\n"
+                f"Ads blocked: {d.get('ads_blocked', 0)}\n"
+                f"Top sites: {top}"
+            )
+        else:
+            self.lbl_stats.setText(
+                f"Запусков: {d.get('launches', 0)}\n"
+                f"Открыто страниц: {d.get('pages_loaded', 0)}\n"
+                f"Заблокировано рекламы: {d.get('ads_blocked', 0)}\n"
+                f"Топ сайтов: {top}"
+            )
 
     def _reset_stats(self):
         self.stats_mgr.reset()
@@ -2019,12 +2033,22 @@ class SettingsPageWidget(QWidget):
         if not hasattr(self, "lbl_diag"):
             return
         info = run_diagnostics(check_network=check_net)
-        self.lbl_diag.setText(
-            f"Aveor v{info['app_version']} | PySide6 {info['pyside6']} | Chromium {info['chromium']}\n"
-            f"ОС: {info['os']} | Профиль: {info['profile_size_mb']}\n"
-            f"Сеть: {info['network_dns']}\n"
-            f"Лог старта: {info['startup_log']}"
-        )
+        lang = self.combo_language.currentData() if hasattr(self, "combo_language") else getattr(self.config, "language", "ru")
+        is_en = (lang or "ru").lower().startswith("en")
+        if is_en:
+            self.lbl_diag.setText(
+                f"Aveor v{info['app_version']} | PySide6 {info['pyside6']} | Chromium {info['chromium']}\n"
+                f"OS: {info['os']} | Profile: {info['profile_size_mb']}\n"
+                f"Network: {info['network_dns']}\n"
+                f"Startup log: {info['startup_log']}"
+            )
+        else:
+            self.lbl_diag.setText(
+                f"Aveor v{info['app_version']} | PySide6 {info['pyside6']} | Chromium {info['chromium']}\n"
+                f"ОС: {info['os']} | Профиль: {info['profile_size_mb']}\n"
+                f"Сеть: {info['network_dns']}\n"
+                f"Лог старта: {info['startup_log']}"
+            )
 
     def _make_tb_row_widget(self, key: str, checked: bool) -> QWidget:
         row_w = QWidget()
@@ -2187,6 +2211,13 @@ class SettingsPageWidget(QWidget):
                             w.setPlaceholderText(tr_ph)
         if hasattr(self, "ui_builder_preview"):
             self._sync_ui_builder_preview()
+        self._refresh_stats_label()
+        self._refresh_diagnostics_label(check_net=False)
+        if hasattr(self, "lbl_update_status"):
+            is_en = (lang or "ru").lower().startswith("en")
+            self.lbl_update_status.setText(
+                f"Installed latest build v{APP_VERSION}." if is_en else f"Установлена актуальная сборка v{APP_VERSION}."
+            )
 
     def _export_settings_json(self):
         self._collect_into_config()

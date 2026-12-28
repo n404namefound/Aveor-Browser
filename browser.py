@@ -60,7 +60,7 @@ import config as app_config
 from downloads_dialog import DownloadsDialog
 from extensions import ExtensionManager
 from history_dialog import HistoryDialog, HistoryPageWidget
-from i18n import tr
+from i18n import tr, translate_ui_text
 from power_tools import AutomationManager, SiteScheduler, StatsManager
 from security_data import DomainRulesManager, PasswordManager
 from settings_dialog import OnboardingDialog, OnboardingPageWidget, SettingsDialog, SettingsPageWidget
@@ -1829,6 +1829,7 @@ class BrowserWindow(QMainWindow):
             self._syncing_tabs = False
 
     def _build_workspace_menu(self) -> QMenu:
+        lang = getattr(self.config, "language", "ru")
         p = build_m3_palette(self.config.theme_mode, self.config.accent_color)
         menu = QMenu(self)
         menu.setToolTipsVisible(True)
@@ -1839,18 +1840,19 @@ class BrowserWindow(QMainWindow):
         menu.addSeparator()
         act_new = menu.addAction(
             load_m3_icon("plus", p["primary"], 14),
-            "Создать пространство…",
+            translate_ui_text("Создать пространство…", lang),
             self._prompt_create_workspace,
         )
-        act_new.setToolTip("Добавить новое рабочее пространство")
+        act_new.setToolTip("Add new workspace" if lang == "en" else "Добавить новое рабочее пространство")
 
         if len(self.config.workspaces) > 1:
             del_menu = menu.addMenu(
                 load_m3_icon("trash", p["danger"], 14),
-                "Удалить пространство",
+                translate_ui_text("Удалить пространство", lang),
             )
             for ws in self.config.workspaces:
-                label = f"{ws} (текущее)" if ws == self.current_workspace else ws
+                cur_tag = " (current)" if lang == "en" else " (текущее)"
+                label = f"{ws}{cur_tag}" if ws == self.current_workspace else ws
                 del_menu.addAction(
                     label,
                     lambda _=False, name=ws: self.delete_workspace(name, confirm=True),
@@ -1858,10 +1860,10 @@ class BrowserWindow(QMainWindow):
         else:
             act_del = menu.addAction(
                 load_m3_icon("trash", p["on_surface_variant"], 14),
-                "Удалить пространство",
+                translate_ui_text("Удалить пространство", lang),
             )
             act_del.setEnabled(False)
-            act_del.setToolTip("Должно остаться хотя бы одно пространство")
+            act_del.setToolTip("At least one workspace must remain" if lang == "en" else "Должно остаться хотя бы одно пространство")
         return menu
 
     def _open_workspace_menu(self, _checked: bool = False, from_sidebar: bool = False):
@@ -2316,12 +2318,14 @@ class BrowserWindow(QMainWindow):
             self.settings_overlay.content_widget.refresh()
             self.settings_overlay.raise_()
             return
+        lang = getattr(self.config, "language", "ru")
         widget = HistoryPageWidget(self.history_mgr, self.settings_overlay.card)
+        self._translate_widget_tree(widget, lang)
         widget.open_url.connect(
             lambda u: (self.settings_overlay.close_overlay(), self.add_new_tab(QUrl(u), switch=True))
         )
         self.settings_overlay.open_panel(
-            "history", "История посещений", widget, self.config.theme_mode, self.config.accent_color
+            "history", tr("history", lang), widget, self.config.theme_mode, self.config.accent_color
         )
 
     def _return_downloads_widget(self, widget: QWidget):
@@ -2334,12 +2338,14 @@ class BrowserWindow(QMainWindow):
         if not self.settings_overlay.isHidden() and self.settings_overlay.current_kind == "downloads":
             self.settings_overlay.raise_()
             return
+        lang = getattr(self.config, "language", "ru")
         widget = self.downloads_dlg.page_widget
         if self.downloads_dlg.layout() is not None:
             self.downloads_dlg.layout().removeWidget(widget)
+        self._translate_widget_tree(widget, lang)
         self.settings_overlay.open_panel(
             "downloads",
-            "Загрузки",
+            tr("downloads", lang),
             widget,
             self.config.theme_mode,
             self.config.accent_color,
@@ -2401,7 +2407,27 @@ class BrowserWindow(QMainWindow):
         self.site_shield_popup.hide()
         self.current_view().reload()
 
+    def _translate_widget_tree(self, root_widget: QWidget, lang: str):
+        for w in root_widget.findChildren(QWidget):
+            if isinstance(w, (QLabel, QPushButton)):
+                orig = w.property("_ru_text")
+                if orig is None:
+                    orig = w.text()
+                    if orig:
+                        w.setProperty("_ru_text", orig)
+                if orig:
+                    w.setText(translate_ui_text(orig, lang))
+            elif isinstance(w, QLineEdit):
+                orig_ph = w.property("_ru_ph")
+                if orig_ph is None:
+                    orig_ph = w.placeholderText()
+                    if orig_ph:
+                        w.setProperty("_ru_ph", orig_ph)
+                if orig_ph:
+                    w.setPlaceholderText(translate_ui_text(orig_ph, lang))
+
     def _open_extensions_popover(self):
+        self.ext_popover.set_lang(getattr(self.config, "language", "ru"))
         self.ext_popover.populate(self.ext_manager.list_extensions(), self.config.enabled_extensions)
         if QApplication.instance() is None:
             self.ext_popover.setStyleSheet(self._current_qss or self.styleSheet())

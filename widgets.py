@@ -1496,9 +1496,9 @@ class ExtensionsPopover(FloatingPopup):
         self.card_layout.setContentsMargins(16, 14, 16, 14)
         self.card_layout.setSpacing(8)
 
-        title = QLabel("Расширения и скрипты", self.card)
-        title.setObjectName("SectionTitle")
-        self.card_layout.addWidget(title)
+        self.title_lbl = QLabel("Расширения и скрипты", self.card)
+        self.title_lbl.setObjectName("SectionTitle")
+        self.card_layout.addWidget(self.title_lbl)
 
         self.list_host = QVBoxLayout()
         self.list_host.setSpacing(6)
@@ -1508,10 +1508,15 @@ class ExtensionsPopover(FloatingPopup):
         sep.setObjectName("Hairline")
         self.card_layout.addWidget(sep)
 
-        btn_manage = QPushButton("Управление расширениями…", self.card)
-        btn_manage.setObjectName("TonalButton")
-        btn_manage.clicked.connect(lambda: (self.hide(), self.open_settings_requested.emit()))
-        self.card_layout.addWidget(btn_manage)
+        self.btn_manage = QPushButton("Управление расширениями…", self.card)
+        self.btn_manage.setObjectName("TonalButton")
+        self.btn_manage.clicked.connect(lambda: (self.hide(), self.open_settings_requested.emit()))
+        self.card_layout.addWidget(self.btn_manage)
+
+    def set_lang(self, lang: str):
+        is_en = (lang or "ru").lower().startswith("en")
+        self.title_lbl.setText("Extensions & Scripts" if is_en else "Расширения и скрипты")
+        self.btn_manage.setText("Manage extensions…" if is_en else "Управление расширениями…")
 
     def populate(self, extensions, enabled_ids: list[str]):
         while self.list_host.count():

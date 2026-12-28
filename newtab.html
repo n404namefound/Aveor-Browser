@@ -695,6 +695,14 @@
       if (recTitle) recTitle.textContent = isEn ? "Recent" : "Недавние";
       const custSpan = document.querySelector("#btnCustomize span");
       if (custSpan) custSpan.textContent = isEn ? "Customize" : "Настроить";
+      const modalTitle = document.querySelector("#addModal h3");
+      if (modalTitle) modalTitle.textContent = isEn ? "Add link" : "Добавить ссылку";
+      const bmTitleEl = document.getElementById("bmTitle");
+      if (bmTitleEl) bmTitleEl.placeholder = isEn ? "Site title" : "Название сайта";
+      const btnCancelMod = document.getElementById("btnCancelModal");
+      if (btnCancelMod) btnCancelMod.textContent = isEn ? "Cancel" : "Отмена";
+      const btnSubmitMod = document.querySelector('#addModal button[type="submit"]');
+      if (btnSubmitMod) btnSubmitMod.textContent = isEn ? "Add" : "Добавить";
       tick();
 
       const grid = document.getElementById("bookmarksGrid");
@@ -734,7 +742,7 @@
             <path d="M12 5v14M5 12h14"/>
           </svg>
         </span>
-        <span class="link-label">Добавить</span>
+        <span class="link-label">${isEn ? "Add" : "Добавить"}</span>
       `;
       addBtn.addEventListener("click", () => {
         document.getElementById("addModal").classList.add("open");
