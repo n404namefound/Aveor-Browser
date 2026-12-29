@@ -765,6 +765,53 @@ def _resize_hwnd(hwnd: int, w: int, h: int) -> None:
             pass
 
 
+def _measure_devtools_insets(dt_hwnd: int) -> tuple[int, int, int, int]:
+    """Return (left, top, right, bottom) non-client Views chrome insets around Chrome_RenderWidgetHostHWND."""
+    if sys.platform != "win32" or not dt_hwnd:
+        return (0, 0, 0, 0)
+    user32 = ctypes.windll.user32
+    r_dt = wintypes.RECT()
+    if not user32.GetWindowRect(dt_hwnd, ctypes.byref(r_dt)):
+        return (7, 30, 7, 7)
+    found: list[tuple[int, int, int, int]] = []
+    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+    def _cb(ch, _lparam):
+        cls_buf = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(ch, cls_buf, 64)
+        if cls_buf.value == "Chrome_RenderWidgetHostHWND":
+            r_ch = wintypes.RECT()
+            if user32.GetWindowRect(ch, ctypes.byref(r_ch)):
+                pad_l = max(0, r_ch.left - r_dt.left)
+                pad_t = max(0, r_ch.top - r_dt.top)
+                pad_r = max(0, r_dt.right - r_ch.right)
+                pad_b = max(0, r_dt.bottom - r_ch.bottom)
+                if pad_t >= 20:
+                    found.append((pad_l, pad_t, pad_r, pad_b))
+                    return False
+        return True
+
+    user32.EnumChildWindows(dt_hwnd, WNDENUMPROC(_cb), 0)
+    return found[0] if found else (7, 30, 7, 7)
+
+
+def _resize_embedded_devtools(dt_hwnd: int, view_w: int, view_h: int) -> None:
+    if sys.platform != "win32" or not dt_hwnd:
+        return
+    try:
+        pad_l, pad_t, pad_r, pad_b = _measure_devtools_insets(dt_hwnd)
+        ctypes.windll.user32.MoveWindow(
+            dt_hwnd,
+            -pad_l,
+            -pad_t,
+            max(1, view_w + pad_l + pad_r),
+            max(1, view_h + pad_t + pad_b),
+            True,
+        )
+    except Exception:
+        pass
+
+
 def _find_devtools_hwnds() -> set[int]:
     """Return top-level DevTools window HWNDs owned by the current process."""
     if sys.platform != "win32":
@@ -834,7 +881,7 @@ def _embed_hwnd(child_hwnd: int, parent_hwnd: int, width: int, height: int) -> N
         max(1, height),
         SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
     )
-    user32.MoveWindow(child_hwnd, 0, 0, max(1, width), max(1, height), True)
+    _resize_embedded_devtools(child_hwnd, width, height)
     user32.ShowWindow(child_hwnd, SW_SHOWNA)
 
 
@@ -914,7 +961,7 @@ class CefWebView(QWidget):
 
     def _sync_bounds(self) -> None:
         if self._embedded_hwnd:
-            _resize_hwnd(self._embedded_hwnd, self.width(), self.height())
+            _resize_embedded_devtools(self._embedded_hwnd, self.width(), self.height())
             return
         if self._cef_browser is None:
             return
