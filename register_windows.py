@@ -39,7 +39,7 @@ def delete_tree(key: str) -> None:
 def register() -> None:
     put(CLASS, f"{NAME} HTML")
     put(CLASS, "", "URL Protocol")
-    put(rf"{CLASS}\shell\open\command", f'{COMMAND} "%1"')
+    put(rf"{CLASS}\shell\open\command", f'{COMMAND} --untrusted-args "%1"')
 
     put(CLIENT, NAME)
     put(rf"{CLIENT}\shell\open\command", COMMAND)

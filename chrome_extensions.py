@@ -1,14 +1,25 @@
 """Расширения Chrome (только Manifest V3) через встроенный менеджер Qt 6.10+."""
 import atexit
+import json
 import shutil
 import tempfile
 import warnings
+import zipfile
 from pathlib import Path
 
 from PySide6.QtCore import QTimer, QUrl, Qt
 from PySide6.QtWebEngineCore import QWebEnginePage
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtWidgets import QFileDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMessageBox,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
 
 _TEMP_EXTRACT_DIRS: list[Path] = []
 
@@ -37,6 +48,54 @@ def crx_to_zip(path: Path) -> Path:
     out = tmp_dir / (path.stem + ".zip")
     out.write_bytes(data[start:])
     return out
+
+
+def read_extension_manifest_permissions(source_path: Path) -> tuple[str, list[str], list[str]]:
+    """Read (name, permissions, host_permissions) from a folder, .zip, or .crx extension."""
+    manifest_data: dict = {}
+    if source_path.is_dir():
+        mf = source_path / "manifest.json"
+        if mf.exists():
+            manifest_data = json.loads(mf.read_text(encoding="utf-8"))
+    else:
+        zip_path = crx_to_zip(source_path) if source_path.suffix.lower() == ".crx" else source_path
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            for name in zf.namelist():
+                if name == "manifest.json" or name.endswith("/manifest.json"):
+                    manifest_data = json.loads(zf.read(name).decode("utf-8", errors="replace"))
+                    break
+    if not isinstance(manifest_data, dict):
+        manifest_data = {}
+    ext_name = str(manifest_data.get("name") or source_path.stem)
+    perms = [str(p) for p in (manifest_data.get("permissions") or []) if isinstance(p, str)]
+    hosts = [str(h) for h in (manifest_data.get("host_permissions") or []) if isinstance(h, str)]
+    return ext_name, perms, hosts
+
+
+def confirm_chrome_extension_install(parent, source_path: Path) -> bool:
+    """Show manifest.json permissions and require explicit user confirmation."""
+    try:
+        ext_name, perms, hosts = read_extension_manifest_permissions(source_path)
+    except Exception as exc:
+        QMessageBox.warning(parent, "Ошибка расширения", f"Не удалось прочитать manifest.json:\n{exc}")
+        return False
+    lines = [f"Установить расширение «{ext_name}»?", ""]
+    if perms:
+        lines.append("Разрешения (permissions):")
+        lines.extend(f"  • {p}" for p in perms)
+    if hosts:
+        lines.append("Доступ к сайтам (host_permissions):")
+        lines.extend(f"  • {h}" for h in hosts)
+    if not perms and not hosts:
+        lines.append("Дополнительные разрешения в manifest.json не запрошены.")
+    ans = QMessageBox.question(
+        parent,
+        "Установка расширения Chrome",
+        "\n".join(lines),
+        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        QMessageBox.StandardButton.No,
+    )
+    return ans == QMessageBox.StandardButton.Yes
 
 
 def _safe_extensions(manager) -> tuple[list, bool]:
@@ -113,11 +172,16 @@ class ChromeExtensionsCard(QFrame):
     def _from_file(self):
         path, _ = QFileDialog.getOpenFileName(self, "Расширение", "", "Расширения (*.zip *.crx)")
         if path:
-            self.manager.installExtension(str(crx_to_zip(Path(path))))
+            src = Path(path)
+            if not confirm_chrome_extension_install(self, src):
+                return
+            self.manager.installExtension(str(crx_to_zip(src)))
 
     def _from_folder(self):
         path = QFileDialog.getExistingDirectory(self, "Папка с manifest.json")
         if path:
+            if not confirm_chrome_extension_install(self, Path(path)):
+                return
             self.manager.installExtension(path)
 
     def _installed(self, info):

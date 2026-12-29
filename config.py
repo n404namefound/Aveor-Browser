@@ -154,35 +154,24 @@ class BrowserConfig:
         return not bool(raw.get("setup_completed", False))
 
     @classmethod
-    def load(cls, path: Path | None = None) -> "BrowserConfig":
-        target = path if path is not None else CONFIG_PATH
-        if not target.exists():
-            cfg = cls()
-            cfg.save(target)
-            return cfg
-        try:
-            raw: dict[str, Any] = json.loads(target.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            cfg = cls()
-            cfg.save(target)
-            return cfg
-
-        defaults = asdict(cls())
+    def sanitize_raw(cls, raw: dict[str, Any], base: "BrowserConfig | None" = None) -> dict[str, Any]:
+        """Validate and clamp raw config dict using BrowserConfig type/range rules."""
+        defaults = asdict(base) if base is not None else asdict(cls())
         merged = {k: raw.get(k, v) for k, v in defaults.items()}
         if merged["tab_layout"] not in ("vertical", "horizontal"):
-            merged["tab_layout"] = "vertical"
+            merged["tab_layout"] = defaults["tab_layout"]
         if merged["theme_mode"] not in ("dark", "light"):
-            merged["theme_mode"] = "dark"
+            merged["theme_mode"] = defaults["theme_mode"]
         if merged["shape_style"] not in ("expressive", "balanced", "sharp"):
-            merged["shape_style"] = "expressive"
+            merged["shape_style"] = defaults["shape_style"]
         if merged["density"] not in ("comfortable", "compact"):
-            merged["density"] = "compact"
+            merged["density"] = defaults["density"]
         if merged["newtab_wallpaper"] not in NEWTAB_WALLPAPERS:
-            merged["newtab_wallpaper"] = "aurora"
-        if not isinstance(merged.get("newtab_bg_dim"), int):
+            merged["newtab_wallpaper"] = defaults["newtab_wallpaper"]
+        if not isinstance(merged.get("newtab_bg_dim"), int) or isinstance(merged.get("newtab_bg_dim"), bool):
             merged["newtab_bg_dim"] = 28
         merged["newtab_bg_dim"] = max(0, min(80, merged["newtab_bg_dim"]))
-        if not isinstance(merged.get("newtab_bg_blur"), int):
+        if not isinstance(merged.get("newtab_bg_blur"), int) or isinstance(merged.get("newtab_bg_blur"), bool):
             merged["newtab_bg_blur"] = 0
         merged["newtab_bg_blur"] = max(0, min(24, merged["newtab_bg_blur"]))
         if merged.get("newtab_bg_fit") not in ("cover", "contain", "center"):
@@ -200,15 +189,26 @@ class BrowserConfig:
         merged["newtab_show_clock"] = bool(merged.get("newtab_show_clock", True))
         merged["newtab_show_bookmarks"] = bool(merged.get("newtab_show_bookmarks", True))
         merged["proxy_enabled"] = bool(merged.get("proxy_enabled", False))
-        if not isinstance(merged["tab_sleep_seconds"], int):
+        merged["proxy"] = str(merged.get("proxy") or "").strip()
+        if not isinstance(merged["tab_sleep_seconds"], int) or isinstance(merged["tab_sleep_seconds"], bool):
             merged["tab_sleep_seconds"] = 20
         merged["tab_sleep_seconds"] = max(0, min(600, merged["tab_sleep_seconds"]))
         if not isinstance(merged["bookmarks"], list):
             merged["bookmarks"] = defaults["bookmarks"]
+        else:
+            merged["bookmarks"] = [
+                {"title": str(b.get("title", "")), "url": str(b.get("url", ""))}
+                for b in merged["bookmarks"]
+                if isinstance(b, dict) and isinstance(b.get("url"), str)
+            ]
         if not isinstance(merged["enabled_extensions"], list):
             merged["enabled_extensions"] = defaults["enabled_extensions"]
+        else:
+            merged["enabled_extensions"] = [str(x) for x in merged["enabled_extensions"] if isinstance(x, str)]
         if not isinstance(merged["adblock_whitelist"], list):
             merged["adblock_whitelist"] = []
+        else:
+            merged["adblock_whitelist"] = [str(x) for x in merged["adblock_whitelist"] if isinstance(x, str)]
         if not isinstance(merged["workspaces"], list):
             merged["workspaces"] = list(defaults["workspaces"])
         else:
@@ -218,13 +218,46 @@ class BrowserConfig:
                 if name and name not in seen_ws:
                     seen_ws.append(name)
             merged["workspaces"] = seen_ws or list(defaults["workspaces"])
-        if not isinstance(merged["font_size"], int):
+        if not isinstance(merged["font_size"], int) or isinstance(merged["font_size"], bool):
             merged["font_size"] = 12
         merged["font_size"] = max(11, min(18, merged["font_size"]))
-        if not isinstance(merged["sidebar_width"], int):
+        if not isinstance(merged["sidebar_width"], int) or isinstance(merged["sidebar_width"], bool):
             merged["sidebar_width"] = 220
         merged["sidebar_width"] = max(180, min(360, merged["sidebar_width"]))
+        if not isinstance(merged.get("permission_defaults"), dict):
+            merged["permission_defaults"] = dict(defaults["permission_defaults"])
+        else:
+            clean_perms: dict[str, str] = {}
+            for k, v in defaults["permission_defaults"].items():
+                val = merged["permission_defaults"].get(k, v)
+                clean_perms[k] = val if val in ("ask", "allow", "deny") else v
+            merged["permission_defaults"] = clean_perms
+        if merged.get("language") not in ("ru", "en"):
+            merged["language"] = "ru"
+        if merged.get("sidebar_position") not in ("left", "right"):
+            merged["sidebar_position"] = "left"
+        if not isinstance(merged.get("toolbar_buttons"), list):
+            merged["toolbar_buttons"] = list(defaults["toolbar_buttons"])
+        else:
+            merged["toolbar_buttons"] = [str(x) for x in merged["toolbar_buttons"] if isinstance(x, str)]
         merged["setup_completed"] = bool(merged.get("setup_completed", False))
+        return merged
+
+    @classmethod
+    def load(cls, path: Path | None = None) -> "BrowserConfig":
+        target = path if path is not None else CONFIG_PATH
+        if not target.exists():
+            cfg = cls()
+            cfg.save(target)
+            return cfg
+        try:
+            raw: dict[str, Any] = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            cfg = cls()
+            cfg.save(target)
+            return cfg
+
+        merged = cls.sanitize_raw(raw)
         if raw.get("ui_version") not in (2, 3):
             merged.update(font_size=12, sidebar_width=220, density="compact", ui_version=3)
         else:

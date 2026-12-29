@@ -8,8 +8,24 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, quote, quote_plus
 
-from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QRectF, QSize, Qt, QThread, QTimer, QUrl, QUrlQuery, Signal
+from PySide6.QtCore import (
+    QCoreApplication,
+    QEvent,
+    QFile,
+    QObject,
+    QPoint,
+    QRectF,
+    QSize,
+    Qt,
+    QThread,
+    QTimer,
+    QUrl,
+    QUrlQuery,
+    Signal,
+    Slot,
+)
 from PySide6.QtGui import QAction, QColor, QCursor, QFont, QIcon, QKeySequence, QPainterPath, QPixmap, QRegion, QShortcut
+from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtWebEngineCore import (
     QWebEngineCertificateError,
     QWebEngineLoadingInfo,
@@ -62,7 +78,7 @@ from extensions import ExtensionManager
 from history_dialog import HistoryDialog, HistoryPageWidget
 from i18n import tr, translate_ui_text
 from power_tools import APP_VERSION, AutomationManager, SiteScheduler, StatsManager
-from security_data import DomainRulesManager, PasswordManager
+from security_data import DomainRulesManager, PasswordManager, format_https_origin, normalize_https_origin
 from settings_dialog import OnboardingDialog, OnboardingPageWidget, SettingsDialog, SettingsPageWidget
 from suggestions import HistoryManager, SuggestWorker, get_cached_suggestions
 from zenit_search import (
@@ -255,12 +271,44 @@ class ZenitSearchWorker(QThread):
         self.results_ready.emit(self.query, data)
 
 
+_QWEBCHANNEL_JS_CACHE: str | None = None
+
+
+def _get_qwebchannel_js() -> str:
+    global _QWEBCHANNEL_JS_CACHE
+    if _QWEBCHANNEL_JS_CACHE is None:
+        f = QFile(":/qtwebchannel/qwebchannel.js")
+        if f.open(QFile.OpenModeFlag.ReadOnly):
+            _QWEBCHANNEL_JS_CACHE = bytes(f.readAll()).decode("utf-8", errors="replace")
+            f.close()
+        else:
+            _QWEBCHANNEL_JS_CACHE = ""
+    return _QWEBCHANNEL_JS_CACHE
+
+
+class _PasswordBridge(QObject):
+    """QWebChannel bridge exposed ONLY in UserWorld for password form capture."""
+
+    def __init__(self, page: QWebEnginePage, browser_window: "BrowserWindow"):
+        super().__init__(page)
+        self._page = page
+        self._browser_window = browser_window
+
+    @Slot(str, str)
+    def submitPassword(self, username: str, password: str):
+        self._browser_window.on_password_submitted_from_page(self._page, username, password)
+
+
 class BrowserWebPage(QWebEnginePage):
     """Custom QWebEnginePage handling popups and internal aveor:// actions."""
 
     def __init__(self, profile: QWebEngineProfile, browser_window: "BrowserWindow"):
         super().__init__(profile, browser_window)
         self.browser_window = browser_window
+        self._pw_channel = QWebChannel(self)
+        self._pw_bridge = _PasswordBridge(self, browser_window)
+        self._pw_channel.registerObject("aveorPwBridge", self._pw_bridge)
+        self.setWebChannel(self._pw_channel, QWebEngineScript.ScriptWorldId.UserWorld)
 
     def _dispatch_aveor_url(self, url: QUrl):
         if url.scheme() not in ("aveor", "zenith"):
@@ -299,9 +347,6 @@ class BrowserWebPage(QWebEnginePage):
                 if not source_id or is_local_newtab_url(QUrl(source_id)) or is_local_search_url(QUrl(source_id)):
                     self._dispatch_aveor_url(QUrl(message[len(prefix) :]))
                 return
-        if message.startswith("__AVEOR_PW__:") and self.url().scheme() in ("http", "https"):
-            self.browser_window.on_password_submitted(message[len("__AVEOR_PW__:") :], self)
-            return
         super().javaScriptConsoleMessage(level, message, line_number, source_id)
 
 
@@ -917,6 +962,13 @@ class BrowserWindow(QMainWindow):
         self.btn_reader.setToolTip("Режим чтения (Alt+R)")
         self.btn_reader.clicked.connect(self.toggle_reader_mode)
 
+        self.btn_passwords = QPushButton("", self.omnibox)
+        self.btn_passwords.setObjectName("OmniActionBtn")
+        self.btn_passwords.setIconSize(QSize(15, 15))
+        self.btn_passwords.setToolTip("Сохранённые пароли")
+        self.btn_passwords.setVisible(False)
+        self.btn_passwords.clicked.connect(self._open_password_autofill_menu)
+
         self.btn_zoom = QPushButton("100%", self.omnibox)
         self.btn_zoom.setObjectName("ZoomBadge")
         self.btn_zoom.setToolTip("Сбросить масштаб (Ctrl+0)")
@@ -935,6 +987,7 @@ class BrowserWindow(QMainWindow):
 
         omni_lay.addWidget(self.btn_security)
         omni_lay.addWidget(self.url_bar, 1)
+        omni_lay.addWidget(self.btn_passwords)
         omni_lay.addWidget(self.btn_reader)
         omni_lay.addWidget(self.btn_zoom)
         omni_lay.addWidget(self.btn_bookmark)
@@ -1808,6 +1861,8 @@ class BrowserWindow(QMainWindow):
         self.btn_reload.setIcon(load_m3_icon("close" if self._is_loading else "refresh", fg))
         self.btn_home.setIcon(load_m3_icon("home", fg))
         self.btn_reader.setIcon(load_m3_icon("reader", muted, 15))
+        if hasattr(self, "btn_passwords"):
+            self.btn_passwords.setIcon(load_m3_icon("key", muted, 15))
         self.btn_new_tab_top.setIcon(load_m3_icon("plus", fg))
         self.btn_split.setIcon(load_m3_icon("split", fg))
         self.btn_palette.setIcon(load_m3_icon("command", fg))
@@ -2533,12 +2588,86 @@ class BrowserWindow(QMainWindow):
         p = build_m3_palette(self.config.theme_mode, self.config.accent_color)
         if view is None:
             self.btn_bookmark.setIcon(load_m3_icon("star", p["on_surface_variant"], 15))
+            self._update_password_button()
             return
         url = view.url().toString()
         is_bm = any(b.get("url") == url for b in self.config.bookmarks)
         self.btn_bookmark.setIcon(
             load_m3_icon("star_filled" if is_bm else "star", p["primary"] if is_bm else p["on_surface_variant"], 15)
         )
+        self._update_password_button()
+
+    def _update_password_button(self):
+        if not hasattr(self, "btn_passwords"):
+            return
+        view = self.current_view()
+        if (
+            self.incognito
+            or not getattr(self.config, "password_autofill", True)
+            or not hasattr(self, "password_mgr")
+            or view is None
+            or view.url().scheme().lower() != "https"
+        ):
+            self.btn_passwords.setVisible(False)
+            return
+        matches = self.password_mgr.match_origin(view.url().toString())
+        self.btn_passwords.setVisible(bool(matches))
+
+    def _open_password_autofill_menu(self):
+        view = self.current_view()
+        if (
+            self.incognito
+            or not getattr(self.config, "password_autofill", True)
+            or not hasattr(self, "password_mgr")
+            or view is None
+        ):
+            return
+        url = view.url()
+        if url.scheme().lower() != "https":
+            return
+        matches = self.password_mgr.match_origin(url.toString())
+        if not matches:
+            return
+        port = url.port()
+        expected_origin = f"https://{url.host()}" if port in (-1, 443) else f"https://{url.host()}:{port}"
+        menu = QMenu(self)
+        for m in matches:
+            uname = m.get("username", "")
+            pw = m.get("password", "")
+            act = menu.addAction(f"{uname}")
+            act.triggered.connect(
+                lambda _checked=False, u=uname, p=pw, v=view, eo=expected_origin: self._fill_credentials_on_view(
+                    v, eo, u, p
+                )
+            )
+        menu.exec(self.btn_passwords.mapToGlobal(QPoint(0, self.btn_passwords.height())))
+
+    def _fill_credentials_on_view(self, view: QWebEngineView, expected_origin: str, username: str, password: str):
+        if view is None or view.url().scheme().lower() != "https":
+            return
+        if normalize_https_origin(view.url().toString()) != normalize_https_origin(expected_origin):
+            return
+        eo_json = json.dumps(expected_origin.lower(), ensure_ascii=False)
+        u_json = json.dumps(username, ensure_ascii=False)
+        p_json = json.dumps(password, ensure_ascii=False)
+        js = f"""(function() {{
+  if (location.protocol !== 'https:' || (location.origin || '').toLowerCase() !== {eo_json}) return;
+  const pwInputs = Array.from(document.querySelectorAll('input[type="password"]'));
+  if (!pwInputs.length) return;
+  const setVal = (el, val) => {{
+    if (!el) return;
+    el.value = val;
+    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+  }};
+  pwInputs.forEach((pw) => {{
+    setVal(pw, {p_json});
+    const form = pw.form || pw.closest('form') || document;
+    const userField = form.querySelector('input[type="email"],input[type="text"],input[name*="user" i],input[name*="login" i],input[name*="mail" i]');
+    if (userField) setVal(userField, {u_json});
+  }});
+}})();"""
+        view.page().runJavaScript(js, QWebEngineScript.ScriptWorldId.UserWorld)
 
     def _focus_url_bar(self):
         self.url_bar.setFocus()
@@ -4183,64 +4312,76 @@ class BrowserWindow(QMainWindow):
             page.runJavaScript("document.documentElement.style.filter='';")
 
     def _inject_password_helper(self, view: QWebEngineView):
-        if not hasattr(self, "password_mgr") or view is None:
+        if (
+            self.incognito
+            or not getattr(self.config, "password_autofill", True)
+            or not hasattr(self, "password_mgr")
+            or view is None
+        ):
             return
-        host = view.url().host().lower().removeprefix("www.")
-        if not host:
+        if view.url().scheme().lower() != "https":
             return
-        matches = self.password_mgr.match_domain(host)
-        creds_json = json.dumps(
-            [{"u": m["username"], "p": m["password"]} for m in matches[:5]],
-            ensure_ascii=False,
-        )
-        js = f"""(function() {{
-  const creds = {creds_json};
-  const pwInputs = Array.from(document.querySelectorAll('input[type="password"]'));
-  if (!pwInputs.length) return;
-  if (creds.length > 0) {{
-    const first = creds[0];
-    pwInputs.forEach((pw) => {{
-      if (!pw.value) pw.value = first.p;
-      const form = pw.form || pw.closest('form') || document;
-      const userField = form.querySelector('input[type="email"],input[type="text"],input[name*="user" i],input[name*="login" i],input[name*="mail" i]');
-      if (userField && !userField.value) userField.value = first.u;
-    }});
-  }}
+        qwc_js = _get_qwebchannel_js()
+        hook_js = """
+(function() {
   if (window.__aveorPwHooked) return;
   window.__aveorPwHooked = true;
-  document.addEventListener('submit', function(ev) {{
+  let bridgeObj = null;
+  if (typeof QWebChannel === 'function' && typeof qt !== 'undefined' && qt.webChannelTransport) {
+    new QWebChannel(qt.webChannelTransport, function(channel) {
+      bridgeObj = channel.objects.aveorPwBridge || null;
+    });
+  }
+  document.addEventListener('submit', function(ev) {
+    if (location.protocol !== 'https:') return;
     const form = ev.target;
     if (!form || !form.querySelector) return;
     const pw = form.querySelector('input[type="password"]');
     if (!pw || !pw.value) return;
     const userField = form.querySelector('input[type="email"],input[type="text"],input[name*="user" i],input[name*="login" i],input[name*="mail" i]');
     const u = userField ? (userField.value || '').trim() : '';
-    if (!u) return;
-    console.info('__AVEOR_PW__:' + JSON.stringify({{ domain: location.hostname, origin: location.origin, username: u, password: pw.value }}));
-  }}, true);
-}})();"""
-        view.page().runJavaScript(js)
+    if (!u || !bridgeObj) return;
+    bridgeObj.submitPassword(u, pw.value);
+  }, true);
+})();
+"""
+        view.page().runJavaScript(qwc_js + "\n" + hook_js, QWebEngineScript.ScriptWorldId.UserWorld)
+
+    def on_password_submitted_from_page(self, source_page: QWebEnginePage, username: str, password: str):
+        if self.incognito or not hasattr(self, "password_banner") or source_page is None:
+            return
+        origin_key = normalize_https_origin(source_page.url().toString())
+        if origin_key is None:
+            return
+        dom = origin_key[1]
+        canon_origin = format_https_origin(origin_key)
+        user = (username or "").strip()
+        pw = password or ""
+        if not dom or not user or not pw:
+            return
+        for existing in self.password_mgr.match_origin(canon_origin):
+            if existing.get("username") == user and existing.get("password") == pw:
+                return
+        self._pending_pw_origin = canon_origin
+        self.password_banner.show_prompt(dom, user, pw, self.config.theme_mode, self.config.accent_color)
 
     def on_password_submitted(self, raw_json: str, source_page: QWebEnginePage):
-        if self.incognito or not hasattr(self, "password_banner"):
+        if self.incognito or not hasattr(self, "password_banner") or source_page is None:
             return
         try:
             data = json.loads(raw_json)
         except Exception:
             return
-        dom = (data.get("domain") or source_page.url().host() or "").strip().lower().removeprefix("www.")
-        user = (data.get("username") or "").strip()
-        pw = data.get("password") or ""
-        if not dom or not user or not pw:
+        if not isinstance(data, dict):
             return
-        for existing in self.password_mgr.match_domain(dom):
-            if existing.get("username") == user and existing.get("password") == pw:
-                return
-        self.password_banner.show_prompt(dom, user, pw, self.config.theme_mode, self.config.accent_color)
+        self.on_password_submitted_from_page(source_page, str(data.get("username") or ""), str(data.get("password") or ""))
 
     def _save_submitted_password(self, domain: str, username: str, password: str):
         try:
-            self.password_mgr.add_or_update(domain, username, password)
+            origin = getattr(self, "_pending_pw_origin", "")
+            self._pending_pw_origin = ""
+            self.password_mgr.add_or_update(domain, username, password, origin=origin)
+            self._update_password_button()
             self._show_toast(f"Пароль для {domain} сохранён", "lock")
         except Exception:
             pass
@@ -4429,7 +4570,9 @@ def listen_for_links(window: "BrowserWindow") -> QLocalServer:
                 return
             url = bytes(sock.readLine()).decode("utf-8", "ignore").strip()
             if url:
-                window.add_new_tab(QUrl.fromUserInput(url), label="Вкладка")
+                parsed = QUrl.fromUserInput(url)
+                if parsed.isValid() and parsed.scheme().lower() in ("http", "https", "file"):
+                    window.add_new_tab(parsed, label="Вкладка")
             if window.isMinimized():
                 window.showNormal()
             window.raise_()
@@ -4477,10 +4620,33 @@ def _append_startup_log(text: str):
         pass
 
 
+def _parse_startup_args(argv: list[str]) -> tuple[list[str], bool, bool]:
+    """Parse CLI arguments safely, isolating --untrusted-args from trusted flags."""
+    args = argv[1:]
+    if "--untrusted-args" in args:
+        idx = args.index("--untrusted-args")
+        trusted = args[:idx]
+        untrusted = args[idx + 1 :]
+        safe_mode = "--safe-mode" in trusted
+        force_no_sandbox = "--no-sandbox" in trusted
+        cli_args: list[str] = []
+        if len(untrusted) == 1:
+            raw_target = untrusted[0].strip()
+            parsed = QUrl(raw_target)
+            if not parsed.scheme() and os.path.exists(raw_target):
+                parsed = QUrl.fromLocalFile(os.path.abspath(raw_target))
+            if parsed.isValid() and parsed.scheme().lower() in ("http", "https", "file"):
+                cli_args = [parsed.toString()]
+        return cli_args, safe_mode, force_no_sandbox
+
+    cli_args = [a for a in args if not a.startswith("--")]
+    safe_mode = "--safe-mode" in args
+    force_no_sandbox = "--no-sandbox" in args
+    return cli_args, safe_mode, force_no_sandbox
+
+
 def main():
-    cli_args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    safe_mode = "--safe-mode" in sys.argv
-    force_no_sandbox = "--no-sandbox" in sys.argv
+    cli_args, safe_mode, force_no_sandbox = _parse_startup_args(sys.argv)
 
     app_config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     pending_marker = app_config.DATA_DIR / ".startup_pending"
@@ -4501,7 +4667,7 @@ def main():
     os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", _build_chromium_flags(cfg, safe_mode=safe_mode))
     QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
 
-    app = QApplication(sys.argv)
+    app = QApplication(sys.argv[:1])
     app.setApplicationName("Aveor Browser")
     if send_to_running(cli_args[0] if cli_args else ""):
         return

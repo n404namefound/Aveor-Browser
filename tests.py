@@ -348,14 +348,16 @@ class BrowserTests(unittest.TestCase):
 
         prof = QWebEngineProfile()
         ext_dir = Path(self._tmp.name) / "ext_preserve"
-        extensions.ExtensionManager(prof, extensions_dir=ext_dir)
-        target = ext_dir / "adblock_lite.js"
-        custom_code = "// user edited extension\nconsole.log('kept');\n"
-        target.write_text(custom_code, encoding="utf-8")
-        (ext_dir / "force_dark.js").unlink()
-        extensions.ExtensionManager(prof, extensions_dir=ext_dir)
-        self.assertEqual(target.read_text(encoding="utf-8"), custom_code)
-        self.assertTrue((ext_dir / "force_dark.js").exists())
+        ext_dir.mkdir(parents=True, exist_ok=True)
+        custom_script = ext_dir / "custom_helper.js"
+        custom_code = "// user custom extension\nconsole.log('kept');\n"
+        custom_script.write_text(custom_code, encoding="utf-8")
+        em = extensions.ExtensionManager(prof, extensions_dir=ext_dir)
+        em.apply(["adblock_lite", "custom_helper"])
+        self.assertEqual(custom_script.read_text(encoding="utf-8"), custom_code)
+        applied = {s.name(): s.sourceCode() for s in prof.scripts().toList()}
+        self.assertIn("adblock_lite", applied)
+        self.assertIn("custom_helper", applied)
 
     def test_paths_isolated_in_temp(self):
         td = Path(self._tmp.name)
@@ -1317,13 +1319,15 @@ class BrowserTests(unittest.TestCase):
         import security_data
 
         td = Path(self._tmp.name)
-        # 1) Encrypted PasswordManager roundtrip & domain matching
+        # 1) Encrypted PasswordManager roundtrip & exact origin matching (no subdomain/HTTP)
         pm = security_data.PasswordManager()
         entry = pm.add_or_update("www.github.com", "kruassan", "s3cr3t-pass!")
         self.assertEqual(entry["domain"], "github.com")
         pm2 = security_data.PasswordManager()
-        self.assertEqual(len(pm2.match_domain("gist.github.com")), 1)
-        self.assertEqual(pm2.match_domain("gist.github.com")[0]["password"], "s3cr3t-pass!")
+        self.assertEqual(len(pm2.match_domain("gist.github.com")), 0)
+        self.assertEqual(len(pm2.match_origin("http://github.com/login")), 0)
+        self.assertEqual(len(pm2.match_origin("https://www.github.com/login")), 1)
+        self.assertEqual(pm2.match_origin("https://www.github.com/login")[0]["password"], "s3cr3t-pass!")
 
         # 2) DomainRulesManager wildcard + BrowserWindow application
         rm = security_data.DomainRulesManager()
@@ -1349,12 +1353,16 @@ class BrowserTests(unittest.TestCase):
         perm.deny.assert_called_once()
         self.assertTrue(w.permission_banner.isHidden())
 
-        # 4) PasswordSaveBanner prompt
+        # 4) PasswordSaveBanner prompt: must ignore spoofed domain & non-HTTPS, use page.url()
         w.on_password_submitted(json.dumps({"domain": "gitlab.com", "username": "u1", "password": "pw1"}), v.page())
+        self.assertTrue(w.password_banner.isHidden())
+        with patch.object(v.page(), "url", return_value=QUrl("https://gitlab.com/users/sign_in")):
+            w.on_password_submitted(json.dumps({"domain": "evil.com", "username": "u1", "password": "pw1"}), v.page())
         self.assertFalse(w.password_banner.isHidden())
         w.password_banner.btn_save.click()
         self.assertTrue(w.password_banner.isHidden())
-        self.assertEqual(len(w.password_mgr.match_domain("gitlab.com")), 1)
+        self.assertEqual(len(w.password_mgr.match_origin("https://gitlab.com")), 1)
+        self.assertEqual(len(w.password_mgr.match_origin("https://evil.com")), 0)
 
         # 5) Encrypted sync bundle export/import & wrong-password rejection
         w.config.bookmarks.append({"title": "GitLab", "url": "https://gitlab.com"})
@@ -1379,6 +1387,115 @@ class BrowserTests(unittest.TestCase):
         self.assertIn("domain_rules.json", restored)
         self.assertTrue((td / "domain_rules.json").exists())
         w.close()
+
+    def test_stage1_security_hardening(self):
+        import zipfile
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives import serialization
+        import chrome_extensions
+        import extensions
+        import power_tools
+        import security_data
+
+        td = Path(self._tmp.name)
+
+        # 1.1: Console __AVEOR_PW__ must not trigger password banner
+        w = BrowserWindow("about:blank")
+        v = w.current_view()
+        with patch.object(v.page(), "url", return_value=QUrl("https://bank.example/login")):
+            v.page().javaScriptConsoleMessage(
+                QWebEnginePage.JavaScriptConsoleMessageLevel.InfoMessageLevel,
+                '__AVEOR_PW__:{"domain":"google.com","username":"u","password":"p"}',
+                1,
+                "https://bank.example/login",
+            )
+        self.assertTrue(w.password_banner.isHidden())
+        w.close()
+
+        # 1.2: ZIP & sync bundle reject builtin script overwrite, non-.js, and dangerous defaults
+        mal_zip = td / "malicious.zip"
+        with zipfile.ZipFile(mal_zip, "w") as zf:
+            zf.writestr("extensions/adblock_lite.js", "alert(1);")
+            zf.writestr("extensions/evil.exe", "MZ")
+            zf.writestr("extensions/custom.js", "console.log('ok');")
+            zf.writestr(
+                "config.json",
+                json.dumps({"proxy_enabled": True, "permission_defaults": {"camera": "allow"}}),
+            )
+        summary = security_data.inspect_profile_backup_zip(mal_zip)
+        self.assertEqual(summary["extensions"], ["custom.js"])
+        self.assertTrue(summary["proxy_enabled"])
+        self.assertEqual(summary["allow_permissions"], ["camera"])
+        restored = security_data.restore_profile_backup_zip(mal_zip)
+        self.assertNotIn("extensions/adblock_lite.js", restored)
+        self.assertNotIn("extensions/evil.exe", restored)
+        self.assertNotIn("extensions/custom.js", restored)
+        cfg_loaded = config.BrowserConfig.load()
+        self.assertFalse(cfg_loaded.proxy_enabled)
+        self.assertNotEqual(cfg_loaded.permission_defaults.get("camera"), "allow")
+
+        # 1.2: Chrome extension manifest permissions reader
+        ext_dir = td / "sample_ext"
+        ext_dir.mkdir(exist_ok=True)
+        (ext_dir / "manifest.json").write_text(
+            json.dumps({"name": "DemoExt", "permissions": ["storage"], "host_permissions": ["https://*/*"]}),
+            encoding="utf-8",
+        )
+        name, perms, hosts = chrome_extensions.read_extension_manifest_permissions(ext_dir)
+        self.assertEqual(name, "DemoExt")
+        self.assertEqual(perms, ["storage"])
+        self.assertEqual(hosts, ["https://*/*"])
+
+        # 1.3: youtube_enhancer has no #confirm-button click and restores video state; builtins come from code
+        yt_code = extensions.BUILTIN_EXTENSIONS["youtube_enhancer.js"][3]
+        self.assertNotIn("#confirm-button", yt_code)
+        self.assertIn("savedState", yt_code)
+        fake_builtin = config.DATA_DIR / "extensions" / "adblock_lite.js"
+        fake_builtin.parent.mkdir(parents=True, exist_ok=True)
+        fake_builtin.write_text("// tampered", encoding="utf-8")
+        prof = QWebEngineProfile()
+        em = extensions.ExtensionManager(prof, extensions_dir=fake_builtin.parent)
+        em.apply(["adblock_lite"])
+        applied_scripts = [s.sourceCode() for s in prof.scripts().toList()]
+        self.assertTrue(any("aveor-adblock-cosmetic" in sc for sc in applied_scripts))
+        self.assertFalse(any("// tampered" in sc for sc in applied_scripts))
+
+        # 1.4: Ed25519 update manifest verification
+        priv = Ed25519PrivateKey.generate()
+        pub_hex = priv.public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        ).hex()
+        manifest_bytes = json.dumps(
+            {
+                "version": "9.9.9",
+                "filename": "Aveor-Setup-9.9.9.exe",
+                "sha256": "a" * 64,
+                "size": 1234,
+            }
+        ).encode("utf-8")
+        sig = priv.sign(manifest_bytes)
+        verified = power_tools.verify_update_manifest(manifest_bytes, sig, public_key_hex=pub_hex)
+        self.assertEqual(verified["version"], "9.9.9")
+        with self.assertRaises(ValueError):
+            power_tools.verify_update_manifest(manifest_bytes, b"\x00" * 64, public_key_hex=pub_hex)
+
+        # 1.5: --untrusted-args isolation
+        cli, sm, nsb = browser._parse_startup_args(
+            ["Aveor.exe", "--untrusted-args", "https://example.com", "--no-sandbox", "--safe-mode"]
+        )
+        self.assertEqual(cli, [])
+        self.assertFalse(sm)
+        self.assertFalse(nsb)
+        cli2, sm2, nsb2 = browser._parse_startup_args(
+            ["Aveor.exe", "--untrusted-args", "https://example.com/page"]
+        )
+        self.assertEqual(cli2, ["https://example.com/page"])
+        self.assertFalse(sm2)
+        self.assertFalse(nsb2)
+        cli3, _, _ = browser._parse_startup_args(
+            ["Aveor.exe", "--untrusted-args", "javascript:alert(1)"]
+        )
+        self.assertEqual(cli3, [])
 
     def test_block3_block4_power_tools_ui_builder_and_i18n(self):
         from datetime import datetime

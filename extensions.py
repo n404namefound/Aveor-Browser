@@ -89,22 +89,33 @@ BUILTIN_EXTENSIONS = {
     "youtube_enhancer.js": (
         "youtube_enhancer",
         "YouTube Enhancer",
-        "Авто-пропуск рекламы, скрытие назойливых попапов и быстрый PiP (Alt+P).",
+        "Авто-пропуск рекламы и быстрый PiP (Alt+P).",
         """
 (function() {
   if (!location.hostname.includes('youtube.com')) return;
+  let savedState = null;
   setInterval(() => {
     const skip = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern');
     if (skip) skip.click();
     const adPlaying = document.querySelector('.ad-showing video');
     if (adPlaying && isFinite(adPlaying.duration) && adPlaying.duration > 0) {
+      if (!savedState) {
+        savedState = {
+          video: adPlaying,
+          muted: adPlaying.muted,
+          playbackRate: adPlaying.playbackRate,
+        };
+      }
       adPlaying.muted = true;
       adPlaying.playbackRate = 8.0;
+    } else if (savedState) {
+      const v = document.querySelector('video') || savedState.video;
+      if (v) {
+        v.muted = savedState.muted;
+        v.playbackRate = savedState.playbackRate;
+      }
+      savedState = null;
     }
-    const dismiss = document.querySelector(
-      'ytd-popup-container tp-yt-paper-dialog #dismiss-button, yt-confirm-dialog-renderer #confirm-button'
-    );
-    if (dismiss) dismiss.click();
   }, 900);
 })();
 """.strip(),
@@ -229,27 +240,25 @@ class ExtensionManager:
         self.extensions_dir = extensions_dir or EXTENSIONS_DIR
         self.interceptor = AdBlockInterceptor(enabled=True, on_blocked=on_blocked)
         self.profile.setUrlRequestInterceptor(self.interceptor)
-        self._ensure_builtins(refresh=False)
 
     def _ensure_builtins(self, refresh: bool = False):
         self.extensions_dir.mkdir(parents=True, exist_ok=True)
-        for fname, (_, _, _, code) in BUILTIN_EXTENSIONS.items():
-            p = self.extensions_dir / fname
-            if refresh or not p.exists():
-                p.write_text(code, encoding="utf-8")
 
     def list_extensions(self) -> list[ExtensionInfo]:
-        self._ensure_builtins(refresh=False)
         result: list[ExtensionInfo] = []
-        meta_by_file = {k: v for k, v in BUILTIN_EXTENSIONS.items()}
-        for path in sorted(self.extensions_dir.glob("*.js")):
-            if path.name in meta_by_file:
-                ext_id, name, desc, _ = meta_by_file[path.name]
-            else:
+        builtin_by_id: dict[str, str] = {}
+        for fname, (ext_id, name, desc, _code) in BUILTIN_EXTENSIONS.items():
+            builtin_by_id[ext_id] = fname
+            result.append(ExtensionInfo(ext_id, name, desc, self.extensions_dir / fname))
+        if self.extensions_dir.exists():
+            builtin_names = {k.lower() for k in BUILTIN_EXTENSIONS}
+            for path in sorted(self.extensions_dir.glob("*.js")):
+                if path.name.lower() in builtin_names:
+                    continue
                 ext_id = path.stem.replace(".user", "")
                 name = ext_id.replace("_", " ").title()
                 desc = f"Пользовательский скрипт ({path.name})"
-            result.append(ExtensionInfo(ext_id, name, desc, path))
+                result.append(ExtensionInfo(ext_id, name, desc, path))
         return result
 
     def apply(self, enabled_ids: list[str], whitelist: list[str] | None = None):
@@ -258,12 +267,19 @@ class ExtensionManager:
             self.interceptor.set_whitelist(whitelist)
         scripts = self.profile.scripts()
         scripts.clear()
+        builtin_code_by_id = {ext_id: code for ext_id, _name, _desc, code in BUILTIN_EXTENSIONS.values()}
         for ext in self.list_extensions():
             if ext.ext_id not in enabled_ids:
                 continue
+            code = builtin_code_by_id.get(ext.ext_id)
+            if code is None:
+                try:
+                    code = ext.script_path.read_text(encoding="utf-8")
+                except OSError:
+                    continue
             script = QWebEngineScript()
             script.setName(ext.ext_id)
-            script.setSourceCode(ext.script_path.read_text(encoding="utf-8"))
+            script.setSourceCode(code)
             script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentReady)
             script.setWorldId(QWebEngineScript.ScriptWorldId.ApplicationWorld)
             script.setRunsOnSubFrames(False)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import hashlib
 import json
 from pathlib import Path
 import platform
@@ -12,12 +13,15 @@ import urllib.error
 import urllib.request
 import uuid
 
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from PySide6 import __version__ as PYSIDE_VERSION
 from PySide6.QtWebEngineCore import qWebEngineChromiumVersion
 
 import config as app_config
 
 APP_VERSION = "1.1.0"
+UPDATE_PUBLIC_KEY_HEX = "201d43c3db9eb8f5d672bf9f23b91584b091efec19fe6e6f9d531c62ab350919"
 
 CHANGELOG: list[dict[str, object]] = [
     {
@@ -353,11 +357,65 @@ def _parse_version(ver: str) -> tuple[int, ...]:
     return tuple(nums) if nums else (0,)
 
 
+def verify_update_manifest(
+    manifest_bytes: bytes,
+    signature_bytes: bytes,
+    public_key_hex: str = UPDATE_PUBLIC_KEY_HEX,
+    current_version: str = APP_VERSION,
+) -> dict[str, object]:
+    """Verify Ed25519 signature over update.json and validate its fields and version."""
+    try:
+        pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key_hex))
+        pub.verify(signature_bytes, manifest_bytes)
+    except (ValueError, InvalidSignature) as exc:
+        raise ValueError("Недействительная подпись обновления (Ed25519)") from exc
+
+    try:
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
+    except Exception as exc:
+        raise ValueError("Повреждённый update.json") from exc
+    if not isinstance(manifest, dict):
+        raise ValueError("Некорректный формат update.json")
+
+    version = str(manifest.get("version") or "").strip().lstrip("vV")
+    filename = str(manifest.get("filename") or "").strip()
+    sha256_hex = str(manifest.get("sha256") or "").strip().lower()
+    size = manifest.get("size")
+
+    if not version or _parse_version(version) <= _parse_version(current_version):
+        raise ValueError(f"Версия обновления ({version or '?'}) не новее текущей ({current_version})")
+    expected_name = f"Aveor-Setup-{version}.exe"
+    if filename != expected_name or "/" in filename or "\\" in filename:
+        raise ValueError(f"Неожиданное имя файла обновления: {filename}")
+    if len(sha256_hex) != 64 or not all(c in "0123456789abcdef" for c in sha256_hex):
+        raise ValueError("Некорректный SHA-256 в update.json")
+    if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+        raise ValueError("Некорректный размер файла в update.json")
+
+    return {
+        "version": version,
+        "filename": filename,
+        "sha256": sha256_hex,
+        "size": size,
+    }
+
+
+def _fetch_https_bytes(url: str, timeout: int = 15, max_bytes: int = 1024 * 1024) -> bytes:
+    if not url.startswith("https://"):
+        raise ValueError("Only HTTPS URLs are allowed")
+    req = urllib.request.Request(url, headers={"User-Agent": f"AveorBrowser/{APP_VERSION}"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = resp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError("Response exceeds maximum allowed size")
+    return data
+
+
 def check_github_updates(
     repo: str = "n404namefound/Aveor-Browser",
     timeout: int = 8,
 ) -> dict[str, object]:
-    """Query GitHub Releases API for the latest release of Aveor Browser."""
+    """Query GitHub Releases API and verify signed update.json manifest."""
     api_url = f"https://api.github.com/repos/{repo}/releases/latest"
     req = urllib.request.Request(
         api_url,
@@ -379,48 +437,103 @@ def check_github_updates(
                 "latest_version": APP_VERSION,
                 "notes": "",
                 "download_url": "",
+                "manifest": None,
                 "html_url": f"https://github.com/{repo}/releases",
             }
         return {"ok": False, "error": f"HTTP {exc.code}"}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
 
-    tag = str(data.get("tag_name") or data.get("name") or "").strip()
-    latest = tag.lstrip("vV") or APP_VERSION
-    has_update = _parse_version(latest) > _parse_version(APP_VERSION)
-    download_url = ""
+    assets_by_name: dict[str, str] = {}
     for asset in data.get("assets") or []:
-        name = str(asset.get("name") or "").lower()
+        name = str(asset.get("name") or "")
         url = str(asset.get("browser_download_url") or "")
-        if url.startswith("https://") and (name.endswith(".exe") or name.endswith(".zip")):
-            download_url = url
-            if name.endswith(".exe"):
-                break
+        if name and url.startswith("https://"):
+            assets_by_name[name] = url
+
+    manifest_url = assets_by_name.get("update.json", "")
+    sig_url = assets_by_name.get("update.json.sig", "")
+    if not manifest_url or not sig_url:
+        return {"ok": False, "error": "В релизе отсутствуют update.json или update.json.sig"}
+
+    try:
+        manifest_bytes = _fetch_https_bytes(manifest_url, timeout=timeout)
+        sig_bytes = _fetch_https_bytes(sig_url, timeout=timeout)
+        manifest = verify_update_manifest(manifest_bytes, sig_bytes)
+    except ValueError as exc:
+        tag = str(data.get("tag_name") or data.get("name") or "").strip().lstrip("vV")
+        if tag and _parse_version(tag) <= _parse_version(APP_VERSION):
+            return {
+                "ok": True,
+                "has_update": False,
+                "no_releases": False,
+                "current_version": APP_VERSION,
+                "latest_version": APP_VERSION,
+                "notes": "",
+                "download_url": "",
+                "manifest": None,
+                "html_url": str(data.get("html_url") or f"https://github.com/{repo}/releases"),
+            }
+        return {"ok": False, "error": str(exc)}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+    latest = str(manifest["version"])
+    expected_asset = str(manifest["filename"])
+    download_url = assets_by_name.get(expected_asset, "")
+    if not download_url:
+        return {"ok": False, "error": f"В релизе отсутствует файл {expected_asset}"}
+
     return {
         "ok": True,
-        "has_update": has_update,
+        "has_update": True,
         "no_releases": False,
         "current_version": APP_VERSION,
         "latest_version": latest,
         "notes": str(data.get("body") or "").strip(),
         "download_url": download_url,
+        "manifest": manifest,
         "html_url": str(data.get("html_url") or f"https://github.com/{repo}/releases"),
     }
 
 
-def download_update_asset(url: str, dest_dir: Path | None = None, timeout: int = 60) -> Path:
-    """Download a release asset over HTTPS into DATA_DIR/updates."""
+def download_update_asset(
+    url: str,
+    expected_sha256: str = "",
+    expected_size: int = 0,
+    expected_filename: str = "",
+    dest_dir: Path | None = None,
+    timeout: int = 60,
+) -> Path:
+    """Download a signed release installer over HTTPS and verify size + SHA-256."""
     if not url.startswith("https://"):
         raise ValueError("Only HTTPS download URLs are allowed")
+    sha_expected = (expected_sha256 or "").strip().lower()
+    if len(sha_expected) != 64 or expected_size <= 0:
+        raise ValueError("Отсутствуют контрольная сумма SHA-256 или размер файла")
     target_dir = dest_dir or (app_config.DATA_DIR / "updates")
     target_dir.mkdir(parents=True, exist_ok=True)
-    filename = Path(url.split("?")[0]).name or "Aveor-Update.exe"
+    filename = Path(expected_filename or url.split("?")[0]).name or "Aveor-Update.exe"
     dest = target_dir / filename
     req = urllib.request.Request(url, headers={"User-Agent": f"AveorBrowser/{APP_VERSION}"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, "wb") as out:
-        while True:
-            chunk = resp.read(65536)
-            if not chunk:
-                break
-            out.write(chunk)
+    hasher = hashlib.sha256()
+    total = 0
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, "wb") as out:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > expected_size:
+                    raise ValueError("Размер загруженного файла превышает ожидаемый")
+                out.write(chunk)
+                hasher.update(chunk)
+        if total != expected_size:
+            raise ValueError(f"Несовпадение размера файла ({total} != {expected_size})")
+        if hasher.hexdigest().lower() != sha_expected:
+            raise ValueError("Несовпадение SHA-256 загруженного обновления")
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
     return dest

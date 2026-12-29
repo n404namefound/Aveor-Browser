@@ -12,7 +12,7 @@ from PySide6.QtNetwork import QNetworkAccessManager, QNetworkProxy, QNetworkRepl
 from PySide6.QtWebEngineCore import QWebEnginePage, qWebEngineChromiumVersion
 from PySide6.QtWidgets import QPushButton
 
-from chrome_extensions import crx_to_zip, enable_extensions
+from chrome_extensions import confirm_chrome_extension_install, crx_to_zip, enable_extensions
 
 STORE = re.compile(r"^https://chromewebstore\.google\.com/detail/(?:[^/]+/)?([a-p]{32})")
 
@@ -193,6 +193,9 @@ class Addons(QObject):
             path = tmp_dir / "store.crx"
             path.write_bytes(data)
             zip_path = crx_to_zip(path)
+            if not confirm_chrome_extension_install(self.window, zip_path):
+                self.reset_button("Отменено")
+                return
             self.manager.installExtension(str(zip_path))
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)

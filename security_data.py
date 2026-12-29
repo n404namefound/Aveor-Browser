@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import struct
 import sys
+from urllib.parse import urlsplit
 import uuid
 import zipfile
 import zlib
@@ -22,6 +23,42 @@ _SYNC_MAGIC = b"AVEOR_SYNC_V1\n"
 _ENC_MAGIC = b"AVEOR_ENC_V1"
 _DPAPI_MAGIC = b"AVEOR_DPAPI1"
 _LOCAL_FALLBACK_MAGIC = b"AVEOR_LOCL1"
+
+BUILTIN_EXTENSION_FILES = frozenset(
+    {"adblock_lite.js", "youtube_enhancer.js", "force_dark.js", "pip_shortcut.js"}
+)
+MAX_ZIP_ENTRY_BYTES = 16 * 1024 * 1024
+MAX_ZIP_TOTAL_BYTES = 64 * 1024 * 1024
+MAX_SYNC_DECOMPRESSED_BYTES = 32 * 1024 * 1024
+
+
+def _read_zip_member_bounded(zf: zipfile.ZipFile, info: zipfile.ZipInfo, remaining: int) -> bytes:
+    if info.file_size > MAX_ZIP_ENTRY_BYTES or info.file_size > remaining:
+        raise ValueError(f"Файл в архиве слишком большой: {info.filename}")
+    chunks: list[bytes] = []
+    total = 0
+    limit = min(MAX_ZIP_ENTRY_BYTES, remaining)
+    with zf.open(info, "r") as fp:
+        while True:
+            chunk = fp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise ValueError(f"Превышен лимит распаковки архива: {info.filename}")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _decompress_zlib_bounded(data: bytes, max_bytes: int = MAX_SYNC_DECOMPRESSED_BYTES) -> bytes:
+    decomp = zlib.decompressobj()
+    out = decomp.decompress(data, max_bytes + 1)
+    if len(out) > max_bytes or decomp.unconsumed_tail:
+        raise ValueError("Превышен допустимый размер распакованного пакета")
+    out_tail = decomp.flush(max_bytes - len(out) + 1)
+    if len(out) + len(out_tail) > max_bytes:
+        raise ValueError("Превышен допустимый размер распакованного пакета")
+    return out + out_tail
 
 DEFAULT_DOMAIN_RULE = {
     "adblock": "default",      # "default", "allow", "strict"
@@ -150,6 +187,32 @@ def _normalize_host(host: str) -> str:
     return (host or "").strip().lower().removeprefix("www.")
 
 
+def normalize_https_origin(url_or_origin: str) -> tuple[str, str, int] | None:
+    """Return canonical (scheme, host_without_www, port) for HTTPS URLs, else None."""
+    raw = (url_or_origin or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() != "https":
+        return None
+    host = _normalize_host(parsed.hostname or "")
+    if not host:
+        return None
+    try:
+        port = parsed.port or 443
+    except ValueError:
+        return None
+    return ("https", host, port)
+
+
+def format_https_origin(origin_key: tuple[str, str, int]) -> str:
+    scheme, host, port = origin_key
+    return f"{scheme}://{host}" if port == 443 else f"{scheme}://{host}:{port}"
+
+
 class PasswordManager:
     """Encrypted local password vault stored in DATA_DIR / 'passwords.aveor'."""
 
@@ -182,6 +245,14 @@ class PasswordManager:
     def list_all(self) -> list[dict[str, str]]:
         return [dict(e) for e in self.entries]
 
+    @staticmethod
+    def _entry_origin_key(entry: dict[str, str]) -> tuple[str, str, int] | None:
+        raw_origin = (entry.get("origin") or "").strip()
+        if raw_origin:
+            return normalize_https_origin(raw_origin)
+        clean_dom = _normalize_host(entry.get("domain", ""))
+        return ("https", clean_dom, 443) if clean_dom else None
+
     def match_domain(self, host: str) -> list[dict[str, str]]:
         clean = _normalize_host(host)
         if not clean:
@@ -189,7 +260,17 @@ class PasswordManager:
         matched = []
         for e in self.entries:
             d = _normalize_host(e.get("domain", ""))
-            if d == clean or clean.endswith("." + d):
+            if d == clean:
+                matched.append(dict(e))
+        return matched
+
+    def match_origin(self, url_or_origin: str) -> list[dict[str, str]]:
+        target = normalize_https_origin(url_or_origin)
+        if target is None:
+            return []
+        matched = []
+        for e in self.entries:
+            if self._entry_origin_key(e) == target:
                 matched.append(dict(e))
         return matched
 
@@ -198,18 +279,29 @@ class PasswordManager:
         user = (username or "").strip()
         if not clean_dom or not user or not password:
             raise ValueError("Домен, логин и пароль обязательны")
+        raw_origin = (origin or "").strip()
+        if raw_origin:
+            origin_key = normalize_https_origin(raw_origin)
+            if origin_key is None:
+                raise ValueError("Только HTTPS-сайты поддерживают сохранение паролей")
+            clean_dom = origin_key[1]
+            canon_origin = format_https_origin(origin_key)
+        else:
+            origin_key = ("https", clean_dom, 443)
+            canon_origin = f"https://{clean_dom}"
         now = datetime.now().strftime("%Y-%m-%d %H:%M")
         for e in self.entries:
-            if _normalize_host(e.get("domain", "")) == clean_dom and e.get("username") == user:
+            if self._entry_origin_key(e) == origin_key and e.get("username") == user:
+                e["domain"] = clean_dom
                 e["password"] = password
-                e["origin"] = origin or e.get("origin", "")
+                e["origin"] = canon_origin
                 e["updated_at"] = now
                 self.save()
                 return dict(e)
         entry = {
             "id": uuid.uuid4().hex[:12],
             "domain": clean_dom,
-            "origin": origin or f"https://{clean_dom}",
+            "origin": canon_origin,
             "username": user,
             "password": password,
             "updated_at": now,
@@ -234,17 +326,30 @@ class PasswordManager:
             except OSError:
                 self.save()
 
-    def import_entries(self, items: list[dict[str, str]], merge: bool = True):
+    def import_entries(self, items: list[dict[str, str]], merge: bool = True, replace_existing: bool = True):
         if not merge:
             self.entries = []
+        existing_keys = {
+            (self._entry_origin_key(e), e.get("username", ""))
+            for e in self.entries
+        }
         for item in items:
             if isinstance(item, dict) and item.get("domain") and item.get("username") and item.get("password"):
+                clean_dom = _normalize_host(item["domain"])
+                origin = item.get("origin", "")
+                origin_key = normalize_https_origin(origin) if origin else ("https", clean_dom, 443)
+                if origin_key is None:
+                    continue
+                key = (origin_key, (item["username"] or "").strip())
+                if not replace_existing and key in existing_keys:
+                    continue
                 self.add_or_update(
                     item["domain"],
                     item["username"],
                     item["password"],
-                    item.get("origin", ""),
+                    origin,
                 )
+                existing_keys.add(key)
 
 
 class DomainRulesManager:
@@ -354,11 +459,24 @@ def create_profile_backup_zip(dest_zip: Path) -> Path:
     return dest_zip
 
 
-def restore_profile_backup_zip(src_zip: Path) -> list[str]:
-    """Restore profile files from a backup ZIP safely inside DATA_DIR (zip-slip safe)."""
-    data_dir = app_config.DATA_DIR.resolve()
-    data_dir.mkdir(parents=True, exist_ok=True)
-    restored: list[str] = []
+def _is_safe_extension_relpath(rel: Path) -> bool:
+    return (
+        len(rel.parts) == 2
+        and rel.parts[0] == "extensions"
+        and rel.name.lower().endswith(".js")
+        and rel.name.lower() not in BUILTIN_EXTENSION_FILES
+    )
+
+
+def inspect_profile_backup_zip(src_zip: Path) -> dict[str, object]:
+    """Inspect a profile backup ZIP without modifying local files."""
+    extensions: list[str] = []
+    proxy_enabled = False
+    allow_permissions: list[str] = []
+    domain_rules_count = 0
+    passwords_present = False
+    files: list[str] = []
+    remaining = MAX_ZIP_TOTAL_BYTES
     allowed_top = {
         app_config.CONFIG_PATH.name,
         app_config.SESSION_PATH.name,
@@ -375,12 +493,103 @@ def restore_profile_backup_zip(src_zip: Path) -> list[str]:
             if rel.is_absolute() or ".." in rel.parts:
                 continue
             if rel.parts[0] == "extensions":
+                if not _is_safe_extension_relpath(rel):
+                    continue
+                raw = _read_zip_member_bounded(zf, info, remaining)
+                remaining -= len(raw)
+                extensions.append(rel.name)
+                files.append(info.filename)
+            elif len(rel.parts) == 1 and rel.name in allowed_top:
+                raw = _read_zip_member_bounded(zf, info, remaining)
+                remaining -= len(raw)
+                files.append(info.filename)
+                if rel.name == app_config.CONFIG_PATH.name:
+                    try:
+                        cfg_raw = json.loads(raw.decode("utf-8"))
+                        if isinstance(cfg_raw, dict):
+                            proxy_enabled = bool(cfg_raw.get("proxy_enabled", False))
+                            perms = cfg_raw.get("permission_defaults")
+                            if isinstance(perms, dict):
+                                allow_permissions = [str(k) for k, v in perms.items() if v == "allow"]
+                    except Exception:
+                        pass
+                elif rel.name == "domain_rules.json":
+                    try:
+                        dr = json.loads(raw.decode("utf-8"))
+                        if isinstance(dr, dict):
+                            domain_rules_count = len(dr)
+                    except Exception:
+                        pass
+                elif rel.name == "passwords.aveor":
+                    passwords_present = True
+    return {
+        "extensions": extensions,
+        "proxy_enabled": proxy_enabled,
+        "allow_permissions": allow_permissions,
+        "domain_rules_count": domain_rules_count,
+        "passwords_present": passwords_present,
+        "files": files,
+    }
+
+
+def restore_profile_backup_zip(
+    src_zip: Path,
+    *,
+    include_extensions: bool = False,
+    include_proxy: bool = False,
+    include_allow_permissions: bool = False,
+    include_domain_rules: bool = True,
+) -> list[str]:
+    """Restore profile files from a backup ZIP safely inside DATA_DIR (zip-slip & size safe)."""
+    data_dir = app_config.DATA_DIR.resolve()
+    data_dir.mkdir(parents=True, exist_ok=True)
+    restored: list[str] = []
+    remaining = MAX_ZIP_TOTAL_BYTES
+    allowed_top = {
+        app_config.CONFIG_PATH.name,
+        app_config.SESSION_PATH.name,
+        app_config.DOWNLOADS_PATH.name,
+        "history.json",
+        "passwords.aveor",
+        "domain_rules.json",
+    }
+    with zipfile.ZipFile(src_zip, "r") as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            rel = Path(info.filename)
+            if rel.is_absolute() or ".." in rel.parts:
+                continue
+            if rel.parts[0] == "extensions":
+                if not include_extensions or not _is_safe_extension_relpath(rel):
+                    continue
                 target = (data_dir / rel).resolve()
                 if not target.is_relative_to((data_dir / "extensions").resolve()):
                     continue
+                raw = _read_zip_member_bounded(zf, info, remaining)
+                remaining -= len(raw)
             elif len(rel.parts) == 1 and rel.name in allowed_top:
+                if rel.name == "domain_rules.json" and not include_domain_rules:
+                    continue
+                raw = _read_zip_member_bounded(zf, info, remaining)
+                remaining -= len(raw)
                 if rel.name == app_config.CONFIG_PATH.name:
                     target = app_config.CONFIG_PATH
+                    try:
+                        cfg_raw = json.loads(raw.decode("utf-8"))
+                        if isinstance(cfg_raw, dict):
+                            sanitized = app_config.BrowserConfig.sanitize_raw(cfg_raw)
+                            if not include_proxy:
+                                sanitized["proxy_enabled"] = False
+                                sanitized["proxy"] = ""
+                            if not include_allow_permissions:
+                                perms = sanitized.get("permission_defaults") or {}
+                                sanitized["permission_defaults"] = {
+                                    k: ("ask" if v == "allow" else v) for k, v in perms.items()
+                                }
+                            raw = json.dumps(sanitized, ensure_ascii=False, indent=2).encode("utf-8")
+                    except Exception:
+                        continue
                 elif rel.name == app_config.SESSION_PATH.name:
                     target = app_config.SESSION_PATH
                 elif rel.name == app_config.DOWNLOADS_PATH.name:
@@ -390,7 +599,7 @@ def restore_profile_backup_zip(src_zip: Path) -> list[str]:
             else:
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(zf.read(info.filename))
+            target.write_bytes(raw)
             restored.append(info.filename)
     return restored
 
@@ -423,48 +632,127 @@ def export_sync_bundle(dest_file: Path, password: str) -> Path:
     return dest_file
 
 
-def import_sync_bundle(src_file: Path, password: str, merge: bool = True) -> dict[str, int]:
-    """Decrypt and import a .aveor sync bundle into the current profile."""
+def _load_sync_payload(src_file: Path, password: str) -> dict:
     raw = src_file.read_bytes()
     if not raw.startswith(_SYNC_MAGIC):
         raise ValueError("Файл не является пакетом синхронизации Aveor")
     compressed = decrypt_bytes_with_password(raw[len(_SYNC_MAGIC) :], password)
-    payload = json.loads(zlib.decompress(compressed).decode("utf-8"))
+    payload = json.loads(_decompress_zlib_bounded(compressed).decode("utf-8"))
     if not isinstance(payload, dict):
         raise ValueError("Повреждённый пакет синхронизации")
+    return payload
+
+
+def inspect_sync_bundle(src_file: Path, password: str) -> dict[str, object]:
+    """Decrypt and summarize a .aveor sync bundle without modifying local files."""
+    payload = _load_sync_payload(src_file, password)
+    inc_cfg = payload.get("config", {})
+    proxy_enabled = False
+    allow_permissions: list[str] = []
+    if isinstance(inc_cfg, dict):
+        proxy_enabled = bool(inc_cfg.get("proxy_enabled", False))
+        perms = inc_cfg.get("permission_defaults")
+        if isinstance(perms, dict):
+            allow_permissions = [str(k) for k, v in perms.items() if v == "allow"]
+    pw_mgr = PasswordManager()
+    existing_keys = {(pw_mgr._entry_origin_key(e), e.get("username", "")) for e in pw_mgr.entries}
+    pw_new = 0
+    pw_replace = 0
+    for item in payload.get("passwords", []) or []:
+        if isinstance(item, dict) and item.get("domain") and item.get("username") and item.get("password"):
+            clean_dom = _normalize_host(item["domain"])
+            origin = item.get("origin", "")
+            origin_key = normalize_https_origin(origin) if origin else ("https", clean_dom, 443)
+            if origin_key is None:
+                continue
+            key = (origin_key, (item["username"] or "").strip())
+            if key in existing_keys:
+                pw_replace += 1
+            else:
+                pw_new += 1
+    rules_dict = payload.get("domain_rules", {})
+    domain_rules_count = len(rules_dict) if isinstance(rules_dict, dict) else 0
+    ext_files = payload.get("extensions", {})
+    extensions = [
+        name
+        for name in (ext_files.keys() if isinstance(ext_files, dict) else [])
+        if isinstance(name, str)
+        and name.lower().endswith(".js")
+        and "/" not in name
+        and "\\" not in name
+        and name.lower() not in BUILTIN_EXTENSION_FILES
+    ]
+    return {
+        "extensions": extensions,
+        "proxy_enabled": proxy_enabled,
+        "allow_permissions": allow_permissions,
+        "domain_rules_count": domain_rules_count,
+        "passwords_new": pw_new,
+        "passwords_replace": pw_replace,
+    }
+
+
+def import_sync_bundle(
+    src_file: Path,
+    password: str,
+    merge: bool = True,
+    *,
+    include_extensions: bool = False,
+    include_proxy: bool = False,
+    include_allow_permissions: bool = False,
+    include_domain_rules: bool = True,
+    replace_passwords: bool = False,
+) -> dict[str, int]:
+    """Decrypt and import a .aveor sync bundle into the current profile."""
+    payload = _load_sync_payload(src_file, password)
 
     cfg = app_config.BrowserConfig.load()
     inc_cfg = payload.get("config", {})
     if isinstance(inc_cfg, dict):
+        sanitized = app_config.BrowserConfig.sanitize_raw(inc_cfg, base=cfg)
         if merge:
             seen_bm = {(b.get("title"), b.get("url")) for b in cfg.bookmarks}
-            for b in inc_cfg.get("bookmarks", []):
-                if isinstance(b, dict) and (b.get("title"), b.get("url")) not in seen_bm:
+            for b in sanitized.get("bookmarks", []):
+                if (b.get("title"), b.get("url")) not in seen_bm:
                     cfg.bookmarks.append(b)
                     seen_bm.add((b.get("title"), b.get("url")))
-            for ws in inc_cfg.get("workspaces", []):
-                if isinstance(ws, str) and ws not in cfg.workspaces:
+            for ws in sanitized.get("workspaces", []):
+                if ws not in cfg.workspaces:
                     cfg.workspaces.append(ws)
-            for wl in inc_cfg.get("adblock_whitelist", []):
-                if isinstance(wl, str) and wl not in cfg.adblock_whitelist:
+            for wl in sanitized.get("adblock_whitelist", []):
+                if wl not in cfg.adblock_whitelist:
                     cfg.adblock_whitelist.append(wl)
+            if include_proxy and sanitized.get("proxy_enabled"):
+                cfg.proxy_enabled = True
+                cfg.proxy = sanitized["proxy"]
+            if include_allow_permissions:
+                for pk, pv in (sanitized.get("permission_defaults") or {}).items():
+                    if pv == "allow":
+                        cfg.permission_defaults[pk] = "allow"
         else:
-            for k, v in inc_cfg.items():
+            for k, v in sanitized.items():
+                if not include_proxy and k in ("proxy_enabled", "proxy"):
+                    continue
                 if hasattr(cfg, k):
                     setattr(cfg, k, v)
+            if not include_allow_permissions:
+                cfg.permission_defaults = {
+                    k: ("ask" if v == "allow" else v) for k, v in cfg.permission_defaults.items()
+                }
         cfg.save()
 
     pw_mgr = PasswordManager()
     pw_list = payload.get("passwords", [])
     pw_count = 0
     if isinstance(pw_list, list):
-        pw_mgr.import_entries(pw_list, merge=merge)
-        pw_count = len(pw_list)
+        before_count = len(pw_mgr.entries)
+        pw_mgr.import_entries(pw_list, merge=merge, replace_existing=replace_passwords)
+        pw_count = len(pw_mgr.entries) if not merge else max(len(pw_list), len(pw_mgr.entries) - before_count)
 
     rules_mgr = DomainRulesManager()
     rules_dict = payload.get("domain_rules", {})
     rules_count = 0
-    if isinstance(rules_dict, dict):
+    if include_domain_rules and isinstance(rules_dict, dict):
         if not merge:
             rules_mgr.rules = {}
         for dom, r in rules_dict.items():
@@ -474,10 +762,17 @@ def import_sync_bundle(src_file: Path, password: str, merge: bool = True) -> dic
 
     ext_dir = app_config.DATA_DIR / "extensions"
     ext_files = payload.get("extensions", {})
-    if isinstance(ext_files, dict) and ext_files:
+    if include_extensions and isinstance(ext_files, dict) and ext_files:
         ext_dir.mkdir(parents=True, exist_ok=True)
         for name, code in ext_files.items():
-            if isinstance(name, str) and name.endswith(".js") and "/" not in name and "\\" not in name and isinstance(code, str):
+            if (
+                isinstance(name, str)
+                and name.lower().endswith(".js")
+                and "/" not in name
+                and "\\" not in name
+                and name.lower() not in BUILTIN_EXTENSION_FILES
+                and isinstance(code, str)
+            ):
                 (ext_dir / name).write_text(code, encoding="utf-8")
 
     return {"passwords": pw_count, "domain_rules": rules_count}

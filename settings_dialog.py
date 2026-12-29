@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QColorDialog,
     QComboBox,
     QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -65,10 +66,86 @@ from security_data import (
     create_profile_backup_zip,
     export_sync_bundle,
     import_sync_bundle,
+    inspect_profile_backup_zip,
+    inspect_sync_bundle,
     restore_profile_backup_zip,
 )
 from theme import THEME_PRESETS, build_m3_palette, build_stylesheet, load_m3_icon
 from widgets import ToggleSwitch, fade_in_widget, permission_type_label
+
+
+def _confirm_import_dialog(parent, title: str, summary: dict) -> dict[str, bool] | None:
+    """Show what will change on import; dangerous options are unchecked by default."""
+    dlg = QDialog(parent)
+    dlg.setWindowTitle(title)
+    lay = QVBoxLayout(dlg)
+    lay.setSpacing(10)
+
+    lines = ["Будут применены следующие изменения:"]
+    if "passwords_new" in summary or "passwords_replace" in summary:
+        lines.append(
+            f"• Пароли: новых — {summary.get('passwords_new', 0)}, "
+            f"совпадающих (замена) — {summary.get('passwords_replace', 0)}"
+        )
+    elif summary.get("passwords_present"):
+        lines.append("• Файл паролей: passwords.aveor")
+    if summary.get("domain_rules_count"):
+        lines.append(f"• Правила доменов: {summary['domain_rules_count']}")
+    if summary.get("extensions"):
+        lines.append(f"• Расширения (.js): {', '.join(summary['extensions'])}")
+    if summary.get("proxy_enabled"):
+        lines.append("• Настройки прокси (включён)")
+    if summary.get("allow_permissions"):
+        lines.append(f"• Разрешения «allow»: {', '.join(summary['allow_permissions'])}")
+    if len(lines) == 1:
+        lines.append("• Обычные настройки интерфейса и профиля")
+
+    info_lbl = QLabel("\n".join(lines))
+    info_lbl.setWordWrap(True)
+    lay.addWidget(info_lbl)
+
+    chk_ext = QCheckBox("Импортировать пользовательские скрипты (extensions)")
+    chk_ext.setChecked(False)
+    chk_ext.setVisible(bool(summary.get("extensions")))
+    lay.addWidget(chk_ext)
+
+    chk_proxy = QCheckBox("Включить настройки прокси")
+    chk_proxy.setChecked(False)
+    chk_proxy.setVisible(bool(summary.get("proxy_enabled")))
+    lay.addWidget(chk_proxy)
+
+    chk_perms = QCheckBox("Применить разрешения «allow» для всех сайтов")
+    chk_perms.setChecked(False)
+    chk_perms.setVisible(bool(summary.get("allow_permissions")))
+    lay.addWidget(chk_perms)
+
+    chk_rules = QCheckBox("Импортировать правила доменов")
+    chk_rules.setChecked(False)
+    chk_rules.setVisible(bool(summary.get("domain_rules_count")))
+    lay.addWidget(chk_rules)
+
+    chk_pw_rep = QCheckBox("Заменять существующие пароли с тем же логином")
+    chk_pw_rep.setChecked(False)
+    chk_pw_rep.setVisible(bool(summary.get("passwords_replace")))
+    lay.addWidget(chk_pw_rep)
+
+    buttons = QDialogButtonBox(
+        QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+        parent=dlg,
+    )
+    buttons.accepted.connect(dlg.accept)
+    buttons.rejected.connect(dlg.reject)
+    lay.addWidget(buttons)
+
+    if dlg.exec() != QDialog.DialogCode.Accepted:
+        return None
+    return {
+        "include_extensions": chk_ext.isChecked(),
+        "include_proxy": chk_proxy.isChecked(),
+        "include_allow_permissions": chk_perms.isChecked(),
+        "include_domain_rules": chk_rules.isChecked(),
+        "replace_passwords": chk_pw_rep.isChecked(),
+    }
 
 
 def _sync_ws_delete_button(ws_list: QListWidget, btn_del: QPushButton) -> None:
@@ -1765,6 +1842,7 @@ class SettingsPageWidget(QWidget):
         self.btn_download_upd.setVisible(False)
         self.btn_download_upd.clicked.connect(self._start_update_download)
         self._pending_update_url = ""
+        self._pending_update_manifest: dict | None = None
         btn_releases = QPushButton("GitHub Releases", self.upd_card)
         btn_releases.setObjectName("EssentialTile")
         btn_releases.clicked.connect(lambda: os.startfile("https://github.com/n404namefound/Aveor-Browser/releases"))
@@ -1824,20 +1902,24 @@ class SettingsPageWidget(QWidget):
             ver = info.get("latest_version", "")
             dl = str(info.get("download_url") or "")
             self._pending_update_url = dl
+            self._pending_update_manifest = info.get("manifest") if isinstance(info.get("manifest"), dict) else None
             self.lbl_update_status.setText(
                 f"New version available: v{ver}!" if is_en else f"Доступна новая версия: v{ver}!"
             )
-            if dl:
+            if dl and self._pending_update_manifest:
                 self.btn_download_upd.setText(f"Download v{ver}" if is_en else f"Скачать v{ver}")
                 self.btn_download_upd.setVisible(True)
         else:
+            self._pending_update_url = ""
+            self._pending_update_manifest = None
             self.lbl_update_status.setText(
                 f"Aveor v{APP_VERSION} — up to date." if is_en else f"Aveor v{APP_VERSION} — новейшая версия (актуально)."
             )
 
     def _start_update_download(self):
         url = getattr(self, "_pending_update_url", "")
-        if not url:
+        manifest = getattr(self, "_pending_update_manifest", None)
+        if not url or not isinstance(manifest, dict):
             return
         is_en = (self.combo_language.currentData() if hasattr(self, "combo_language") else "ru") == "en"
         self.btn_download_upd.setEnabled(False)
@@ -1845,7 +1927,12 @@ class SettingsPageWidget(QWidget):
 
         def _worker():
             try:
-                path = download_update_asset(url)
+                path = download_update_asset(
+                    url,
+                    expected_sha256=str(manifest.get("sha256") or ""),
+                    expected_size=int(manifest.get("size") or 0),
+                    expected_filename=str(manifest.get("filename") or ""),
+                )
                 self._update_download_done.emit(str(path), "")
             except Exception as exc:
                 self._update_download_done.emit("", str(exc))
@@ -1858,10 +1945,23 @@ class SettingsPageWidget(QWidget):
         if err:
             self.lbl_update_status.setText(f"Download failed: {err}" if is_en else f"Ошибка загрузки: {err}")
             return
+        fname = Path(path_str).name
         self.lbl_update_status.setText(
-            f"Downloaded: {Path(path_str).name}" if is_en else f"Загружено: {Path(path_str).name}"
+            f"Verified and downloaded: {fname}" if is_en else f"Проверено и загружено: {fname}"
         )
-        os.startfile(path_str)
+        ans = QMessageBox.question(
+            self,
+            "Запуск установщика" if not is_en else "Run Installer",
+            (
+                f"Запустить проверенный установщик {fname}?"
+                if not is_en
+                else f"Run verified installer {fname}?"
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            os.startfile(path_str)
 
     def _build_ui_builder_tab(self) -> QWidget:
         page = QWidget()
@@ -2296,7 +2396,22 @@ class SettingsPageWidget(QWidget):
         path, _ = QFileDialog.getOpenFileName(self, "Выбрать резервную копию", "", "ZIP (*.zip)")
         if not path:
             return
-        restored = restore_profile_backup_zip(Path(path))
+        try:
+            summary = inspect_profile_backup_zip(Path(path))
+        except Exception as exc:
+            if hasattr(self, "lbl_sync_status"):
+                self.lbl_sync_status.setText(f"Ошибка чтения архива: {exc}")
+            return
+        opts = _confirm_import_dialog(self, "Подтверждение восстановления из ZIP", summary)
+        if opts is None:
+            return
+        restored = restore_profile_backup_zip(
+            Path(path),
+            include_extensions=opts["include_extensions"],
+            include_proxy=opts["include_proxy"],
+            include_allow_permissions=opts["include_allow_permissions"],
+            include_domain_rules=opts["include_domain_rules"],
+        )
         self._refresh_passwords_list()
         self._refresh_domain_rules_list()
         if hasattr(self, "lbl_sync_status"):
@@ -2322,7 +2437,20 @@ class SettingsPageWidget(QWidget):
         if not path:
             return
         try:
-            res = import_sync_bundle(Path(path), pw, merge=True)
+            summary = inspect_sync_bundle(Path(path), pw)
+            opts = _confirm_import_dialog(self, "Подтверждение импорта синхронизации", summary)
+            if opts is None:
+                return
+            res = import_sync_bundle(
+                Path(path),
+                pw,
+                merge=True,
+                include_extensions=opts["include_extensions"],
+                include_proxy=opts["include_proxy"],
+                include_allow_permissions=opts["include_allow_permissions"],
+                include_domain_rules=opts["include_domain_rules"],
+                replace_passwords=opts["replace_passwords"],
+            )
             self._refresh_passwords_list()
             self._refresh_domain_rules_list()
             self.lbl_sync_status.setText(
@@ -2703,8 +2831,29 @@ class SettingsPageWidget(QWidget):
             return
         if not isinstance(raw, dict):
             return
+        sanitized = BrowserConfig.sanitize_raw(raw, base=self.config)
+        perms = sanitized.get("permission_defaults") or {}
+        allow_perms = [k for k, v in perms.items() if v == "allow"]
+        opts = _confirm_import_dialog(
+            self,
+            "Подтверждение импорта настроек",
+            {
+                "proxy_enabled": bool(sanitized.get("proxy_enabled", False)),
+                "allow_permissions": allow_perms,
+            },
+        )
+        if opts is None:
+            return
+        if not opts["include_proxy"]:
+            for k in ("proxy_enabled", "proxy"):
+                sanitized[k] = getattr(self.config, k)
+        if not opts["include_allow_permissions"]:
+            sanitized["permission_defaults"] = {
+                k: (getattr(self.config, "permission_defaults", {}).get(k, "ask") if v == "allow" else v)
+                for k, v in perms.items()
+            }
         known = {f.name for f in dc_fields(BrowserConfig)}
-        for k, v in raw.items():
+        for k, v in sanitized.items():
             if k in known:
                 setattr(self.config, k, v)
         self.config.save()
