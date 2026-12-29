@@ -735,6 +735,10 @@ class _CefClientHandler:
                 return True
         return False
 
+    def OnLoadStart(self, browser=None, frame=None, **_kwargs) -> None:
+        if frame is not None and frame.IsMain():
+            self._view._on_cef_load_start()
+
     def OnLoadEnd(self, browser=None, frame=None, http_status_code: int = 0, **_kwargs) -> None:
         if browser is None or frame is None or not frame.IsMain():
             return
@@ -923,6 +927,7 @@ class CefWebView(QWidget):
         self._can_go_forward: bool = False
         self._was_loading: bool = False
         self._load_finished_emitted: bool = False
+        self._load_seq: int = 0
         self._is_devtools_host: bool = False
         self._embedded_hwnd: int = 0
         self._closed: bool = False
@@ -1082,6 +1087,26 @@ class CefWebView(QWidget):
         t = self._title
         self._emit_if_alive(lambda s=t: self.titleChanged.emit(s))
 
+    def _on_cef_load_start(self) -> None:
+        self._was_loading = True
+        self._load_finished_emitted = False
+        self._load_seq += 1
+        seq = self._load_seq
+        self._emit_if_alive(lambda: (self.loadStarted.emit(), self.loadProgress.emit(25)))
+
+        def _tick(pct: int, expected_seq: int = seq) -> None:
+            if (
+                self._closed
+                or not shiboken6.isValid(self)
+                or self._load_seq != expected_seq
+                or self._load_finished_emitted
+            ):
+                return
+            self.loadProgress.emit(pct)
+
+        QTimer.singleShot(350, lambda: _tick(45))
+        QTimer.singleShot(950, lambda: _tick(80))
+
     def _on_cef_loading_state(self, is_loading: bool, can_go_back: bool, can_go_forward: bool) -> None:
         self._can_go_back = bool(can_go_back)
         self._can_go_forward = bool(can_go_forward)
@@ -1109,6 +1134,7 @@ class CefWebView(QWidget):
         self._emit_if_alive(lambda i=info: (self.loadFinished.emit(False), self._page.loadingChanged.emit(i)))
 
     def _close_cef_browser(self) -> None:
+        self._load_seq += 1
         self._embedded_hwnd = 0
         if self._cef_browser is not None:
             b = self._cef_browser
