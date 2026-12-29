@@ -1,5 +1,7 @@
+import atexit
 import gc
 import json
+import shutil
 import socket
 import sys
 import tempfile
@@ -26,7 +28,14 @@ import extensions
 import suggestions
 import zenit_search
 from browser import BrowserWindow
-from engine import CefProfileAdapter, CefWebPage, CefWebView
+from engine import (
+    CefProfileAdapter,
+    CefWebPage,
+    CefWebView,
+    init_engine,
+    is_engine_initialized,
+    start_message_loop_pump,
+)
 from config import BrowserConfig, apply_pending_profile_reset
 from history_dialog import HistoryDialog
 from settings_dialog import OnboardingDialog, SettingsDialog
@@ -34,9 +43,20 @@ from suggestions import HistoryManager, fetch_search_suggestions, get_cached_sug
 from theme import build_m3_palette, build_stylesheet, load_m3_icon
 
 APP = QApplication.instance() or QApplication([])
+_CEF_TEST_CACHE_DIR: Path | None = None
 
 
 class BrowserTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        global _CEF_TEST_CACHE_DIR
+        if not is_engine_initialized():
+            _CEF_TEST_CACHE_DIR = Path(tempfile.mkdtemp(prefix="aveor_cef_test_"))
+            cache_dir = _CEF_TEST_CACHE_DIR
+            atexit.register(lambda d=cache_dir: shutil.rmtree(d, ignore_errors=True))
+            init_engine(cache_dir / "cef_cache")
+            start_message_loop_pump()
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         td = Path(self._tmp.name)

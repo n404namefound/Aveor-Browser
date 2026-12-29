@@ -8,8 +8,6 @@ import zipfile
 from pathlib import Path
 
 from PySide6.QtCore import QTimer, QUrl, Qt
-from PySide6.QtWebEngineCore import QWebEnginePage
-from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
@@ -20,6 +18,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from engine import CefWebView
 
 _TEMP_EXTRACT_DIRS: list[Path] = []
 
@@ -134,7 +134,7 @@ class ChromeExtensionsCard(QFrame):
         self.setObjectName("Card")
         self.profile = profile
         self.manager = getattr(profile, "extensionManager", lambda: None)()
-        self._popups: list[QWebEngineView] = []
+        self._popups: list[CefWebView] = []
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 14, 16, 14)
@@ -233,8 +233,9 @@ class ChromeExtensionsCard(QFrame):
             self.rows.addWidget(row)
 
     def _popup(self, url: QUrl):
-        view = QWebEngineView(self.window())
-        view.setPage(QWebEnginePage(self.profile, view))
+        view = CefWebView(self.window())
+        if self.profile is not None:
+            view.page().setProfile(self.profile)
         view.setWindowFlag(Qt.WindowType.Window)
         view.resize(380, 520)
         view.load(url)
