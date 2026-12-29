@@ -1,3 +1,4 @@
+import colorsys
 import ctypes
 import sys
 
@@ -14,6 +15,7 @@ ARROW_CACHE_DIR = (DATA_DIR / "cache") if IS_FROZEN else ICONS_DIR
 _ICON_CACHE: dict[tuple[str, str, int], QIcon] = {}
 _PIXMAP_CACHE: dict[tuple[str, str, int], QPixmap] = {}
 _APP_FONT_FAMILY: str | None = None
+_LOADED_FONT_FAMILIES: list[str] = []
 _STYLESHEET_CACHE: dict[tuple[str, str, str, str, int], str] = {}
 
 THEME_PRESETS = [
@@ -28,19 +30,57 @@ THEME_PRESETS = [
 
 
 def load_app_font() -> str:
-    """Register bundled Google Sans font once without internet access and return family name."""
+    """Register all bundled fonts in fonts/ once without network access and return primary family."""
     global _APP_FONT_FAMILY
     if _APP_FONT_FAMILY is not None:
         return _APP_FONT_FAMILY
-    ttf = FONTS_DIR / "GoogleSans.ttf"
-    if ttf.exists():
-        fid = QFontDatabase.addApplicationFont(str(ttf))
-        if fid != -1:
-            families = QFontDatabase.applicationFontFamilies(fid)
-            _APP_FONT_FAMILY = families[0] if families else "Google Sans"
-            return _APP_FONT_FAMILY
-    _APP_FONT_FAMILY = "Segoe UI"
+    _LOADED_FONT_FAMILIES.clear()
+    if FONTS_DIR.is_dir():
+        font_files = sorted(
+            [p for p in FONTS_DIR.iterdir() if p.is_file() and p.suffix.lower() in (".ttf", ".otf")],
+            key=lambda p: (0 if "googlesans" in p.stem.lower() else 1, p.name.lower()),
+        )
+        for font_path in font_files:
+            fid = QFontDatabase.addApplicationFont(str(font_path))
+            if fid != -1:
+                for fam in QFontDatabase.applicationFontFamilies(fid):
+                    if fam and fam not in _LOADED_FONT_FAMILIES:
+                        _LOADED_FONT_FAMILIES.append(fam)
+    if _LOADED_FONT_FAMILIES:
+        _APP_FONT_FAMILY = _LOADED_FONT_FAMILIES[0]
+        return _APP_FONT_FAMILY
+    _APP_FONT_FAMILY = "Segoe UI Variable"
     return _APP_FONT_FAMILY
+
+
+def get_font_stack() -> str:
+    """Return CSS/QSS font-family stack prioritizing bundled fonts with Segoe UI Variable fallback."""
+    primary = load_app_font()
+    families: list[str] = []
+    for fam in [primary, *_LOADED_FONT_FAMILIES, "Segoe UI Variable", "Segoe UI"]:
+        if fam and fam not in families:
+            families.append(fam)
+    quoted = ", ".join(f'"{f}"' for f in families)
+    return f"{quoted}, sans-serif"
+
+
+def get_typography_tokens(base_size: int = 13) -> dict[str, dict[str, int | str]]:
+    """Return Material 3 Expressive typography scale (Display, Headline, Title, Body, Label)."""
+    scale = max(11, int(base_size)) - 13
+    return {
+        "Display": {"size": max(28, 36 + scale * 2), "weight": 600, "line_height": max(34, 44 + scale * 2)},
+        "Headline": {"size": max(20, 24 + scale), "weight": 600, "line_height": max(26, 32 + scale)},
+        "Title": {"size": max(15, 17 + scale), "weight": 500, "line_height": max(22, 24 + scale)},
+        "Body": {"size": max(12, 13 + scale), "weight": 400, "line_height": max(18, 20 + scale)},
+        "Label": {"size": max(11, 12 + scale), "weight": 500, "line_height": max(15, 16 + scale)},
+    }
+
+
+def get_spacing_tokens(density: str = "comfortable") -> dict[str, int]:
+    """Return 4px/8px grid spacing tokens for layouts and controls."""
+    if density == "compact":
+        return {"xxs": 4, "xs": 4, "sm": 8, "md": 12, "lg": 16, "xl": 24}
+    return {"xxs": 4, "xs": 8, "sm": 12, "md": 16, "lg": 24, "xl": 32}
 
 
 def load_m3_pixmap(name: str, color: str, size: int = 18) -> QPixmap:
@@ -85,16 +125,36 @@ def load_m3_icon(name: str, color: str, size: int = 18) -> QIcon:
     return icon
 
 
-def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
-    h = hex_color.lstrip("#")
+def _normalize_hex(hex_color: str, fallback: str = "#d8c8fa") -> str:
+    h = (hex_color or "").strip().lstrip("#")
     if len(h) == 3:
         h = "".join(c * 2 for c in h)
     if len(h) != 6:
-        return (216, 200, 250)
+        return fallback
     try:
-        return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+        int(h, 16)
+        return f"#{h.lower()}"
     except ValueError:
-        return (216, 200, 250)
+        return fallback
+
+
+def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
+    norm = _normalize_hex(hex_color)
+    return (int(norm[1:3], 16), int(norm[3:5], 16), int(norm[5:7], 16))
+
+
+def _rgb_to_hex(r: int, g: int, b: int) -> str:
+    return f"#{max(0, min(255, r)):02x}{max(0, min(255, g)):02x}{max(0, min(255, b)):02x}"
+
+
+def _hex_to_hls(hex_color: str) -> tuple[float, float, float]:
+    r, g, b = _hex_to_rgb(hex_color)
+    return colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
+
+
+def _hls_to_hex(h: float, lightness: float, s: float) -> str:
+    r, g, b = colorsys.hls_to_rgb(h % 1.0, max(0.0, min(1.0, lightness)), max(0.0, min(1.0, s)))
+    return _rgb_to_hex(int(round(r * 255)), int(round(g * 255)), int(round(b * 255)))
 
 
 def _rgba(hex_color: str, alpha: float) -> str:
@@ -112,12 +172,53 @@ def _mix(hex1: str, hex2: str, t: float) -> str:
 
 
 def _luminance(hex_color: str) -> float:
+    """Compute WCAG 2.1 relative luminance in [0.0, 1.0]."""
+    def _lin(c: int) -> float:
+        s = c / 255.0
+        return s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4
+
     r, g, b = _hex_to_rgb(hex_color)
-    return (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+    return 0.2126 * _lin(r) + 0.7152 * _lin(g) + 0.0722 * _lin(b)
+
+
+def _contrast_ratio(fg_hex: str, bg_hex: str) -> float:
+    l1 = _luminance(fg_hex)
+    l2 = _luminance(bg_hex)
+    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _ensure_contrast(
+    fg_hex: str,
+    bg_hex: str,
+    min_ratio: float = 4.5,
+    prefer_light: bool | None = None,
+) -> str:
+    """Adjust foreground lightness until WCAG contrast ratio against bg reaches min_ratio."""
+    fg = _normalize_hex(fg_hex)
+    bg = _normalize_hex(bg_hex)
+    if _contrast_ratio(fg, bg) >= min_ratio:
+        return fg
+    h, lightness, s = _hex_to_hls(fg)
+    go_light = (_luminance(bg) < 0.35) if prefer_light is None else prefer_light
+    step = 0.03 if go_light else -0.03
+    cur_l = lightness
+    for _ in range(36):
+        cur_l = max(0.0, min(1.0, cur_l + step))
+        cand = _hls_to_hex(h, cur_l, s)
+        if _contrast_ratio(cand, bg) >= min_ratio:
+            return cand
+        if cur_l in (0.0, 1.0):
+            break
+    white_cr = _contrast_ratio("#ffffff", bg)
+    dark_cr = _contrast_ratio("#111113", bg)
+    return "#ffffff" if white_cr >= dark_cr else "#111113"
 
 
 def _contrast_text(bg_hex: str) -> str:
-    return "#29203a" if _luminance(bg_hex) > 0.62 else "#f1f0f3"
+    dark_txt = "#1c1824"
+    light_txt = "#ffffff"
+    return dark_txt if _contrast_ratio(dark_txt, bg_hex) >= _contrast_ratio(light_txt, bg_hex) else light_txt
 
 
 def apply_windows_dwm_style(hwnd: int, dark: bool = True) -> None:
@@ -149,68 +250,190 @@ def apply_windows_dwm_style(hwnd: int, dark: bool = True) -> None:
 
 
 def build_m3_palette(mode: str, accent: str) -> dict[str, str]:
-    """Build cohesive Material 3 + Arc/Glass semantic design tokens."""
+    """Generate full Material 3 Expressive tonal palette from seed color with contrast guarantees."""
+    seed = _normalize_hex(accent)
+    h, _l, s = _hex_to_hls(seed)
+    n_s = min(s * 0.16, 0.08) if s > 0.02 else 0.0
+    sec_h = (h + 0.04) % 1.0
+    ter_h = (h + 0.16) % 1.0
+
     if mode == "light":
+        surface = _hls_to_hex(h, 0.99, min(n_s, 0.04))
+        surf_lowest = "#ffffff"
+        surf_low = _hls_to_hex(h, 0.965, min(n_s * 1.1, 0.06))
+        surf_med = _hls_to_hex(h, 0.94, min(n_s * 1.2, 0.08))
+        surf_high = _hls_to_hex(h, 0.91, min(n_s * 1.3, 0.09))
+        surf_highest = _hls_to_hex(h, 0.875, min(n_s * 1.4, 0.10))
+        on_surface = _ensure_contrast(_hls_to_hex(h, 0.11, min(n_s, 0.06)), surf_highest, 7.0, prefer_light=False)
+        on_surface_variant = _ensure_contrast(_hls_to_hex(h, 0.34, min(n_s * 1.3, 0.08)), surf_med, 4.5, prefer_light=False)
+        outline = _hls_to_hex(h, 0.48, min(n_s * 1.2, 0.07))
+        outline_variant_hex = _hls_to_hex(h, 0.80, min(n_s * 1.2, 0.07))
+        primary = _ensure_contrast(seed, surf_med, 4.5, prefer_light=False)
+        on_primary = _contrast_text(primary)
+        primary_container = _hls_to_hex(h, 0.90, max(0.24, min(s * 0.85, 0.88)))
+        on_primary_container = _ensure_contrast(_hls_to_hex(h, 0.20, min(s, 0.75)), primary_container, 4.5, prefer_light=False)
+        secondary_container = _hls_to_hex(sec_h, 0.89, max(0.16, min(s * 0.45, 0.45)))
+        on_secondary_container = _ensure_contrast(_hls_to_hex(sec_h, 0.21, min(s * 0.6, 0.50)), secondary_container, 4.5, prefer_light=False)
+        tertiary_container = _hls_to_hex(ter_h, 0.90, max(0.22, min(s * 0.65, 0.75)))
+        on_tertiary_container = _ensure_contrast(_hls_to_hex(ter_h, 0.20, 0.65), tertiary_container, 4.5, prefer_light=False)
+        tertiary = _ensure_contrast(_hls_to_hex(ter_h, 0.40, max(0.40, min(s, 0.72))), surface, 4.5, prefer_light=False)
+        error = "#b3261e"
+        on_error = "#ffffff"
+        error_container = "#f9dedc"
+        on_error_container = "#410e0b"
         return {
-            "shell": _mix("#eef1f7", accent, 0.045),
-            "titlebar": _mix("#e5e9f2", accent, 0.055),
-            "surface": "#ffffff",
-            "surface_container_lowest": "#ffffff",
-            "surface_container_low": _mix("#f7f9fc", accent, 0.03),
-            "surface_container": _mix("#ebeef6", accent, 0.05),
-            "surface_container_high": _mix("#dfe4f0", accent, 0.07),
-            "surface_container_highest": _mix("#d3d9e8", accent, 0.09),
-            "on_surface": "#141720",
-            "on_surface_variant": "#52586a",
-            "outline": "#7b8296",
-            "outline_variant": "rgba(20, 23, 32, 0.10)",
-            "outline_strong": "rgba(20, 23, 32, 0.18)",
-            "primary": accent,
-            "primary_container": _rgba(accent, 0.16),
-            "on_primary_container": _mix(accent, "#141720", 0.55),
-            "primary_hover": _rgba(accent, 0.25),
-            "on_primary": _contrast_text(accent),
-            "tertiary": _mix(accent, "#ff6b6b", 0.35),
-            "success": "#10b981",
-            "warning": "#f59e0b",
-            "danger": "#ef4444",
-            "danger_container": "rgba(239, 68, 68, 0.14)",
+            "shell": surf_med,
+            "titlebar": surf_high,
+            "surface": surface,
+            "surface_container_lowest": surf_lowest,
+            "surface_container_low": surf_low,
+            "surface_container": surf_med,
+            "surface_container_high": surf_high,
+            "surface_container_highest": surf_highest,
+            "on_surface": on_surface,
+            "on_surface_variant": on_surface_variant,
+            "outline": outline,
+            "outline_variant": _rgba(on_surface, 0.12),
+            "outline_variant_hex": outline_variant_hex,
+            "outline_strong": _rgba(on_surface, 0.22),
+            "primary": primary,
+            "on_primary": on_primary,
+            "primary_container": primary_container,
+            "on_primary_container": on_primary_container,
+            "secondary_container": secondary_container,
+            "on_secondary_container": on_secondary_container,
+            "tertiary_container": tertiary_container,
+            "on_tertiary_container": on_tertiary_container,
+            "primary_hover": _mix(primary_container, on_primary_container, 0.08),
+            "hover_layer": _rgba(on_surface, 0.08),
+            "pressed_layer": _rgba(on_surface, 0.12),
+            "tertiary": tertiary,
+            "error": error,
+            "on_error": on_error,
+            "error_container": error_container,
+            "on_error_container": on_error_container,
+            "success": "#0d9468",
+            "warning": "#d97706",
+            "danger": error,
+            "danger_container": error_container,
         }
 
-    is_default_lavender = accent.strip().lower() == "#d8c8fa"
+    surf_lowest = _hls_to_hex(h, 0.055, n_s)
+    surface = _hls_to_hex(h, 0.085, n_s)
+    surf_low = _hls_to_hex(h, 0.11, n_s)
+    surf_med = _hls_to_hex(h, 0.135, n_s)
+    surf_high = _hls_to_hex(h, 0.175, n_s)
+    surf_highest = _hls_to_hex(h, 0.22, n_s)
+    on_surface = _ensure_contrast(_hls_to_hex(h, 0.93, min(n_s, 0.05)), surf_highest, 7.0, prefer_light=True)
+    on_surface_variant = _ensure_contrast(_hls_to_hex(h, 0.74, min(n_s * 1.4, 0.08)), surf_med, 4.5, prefer_light=True)
+    outline = _hls_to_hex(h, 0.52, min(n_s * 1.3, 0.07))
+    outline_variant = _hls_to_hex(h, 0.23, min(n_s * 1.2, 0.06))
+    outline_strong = _hls_to_hex(h, 0.34, min(n_s * 1.2, 0.06))
+
+    primary = _ensure_contrast(seed, surf_med, 4.5, prefer_light=True)
+    on_primary = _contrast_text(primary)
+    primary_container = _hls_to_hex(h, 0.24, max(0.18, min(s * 0.55, 0.48)))
+    on_primary_container = _ensure_contrast(_hls_to_hex(h, 0.90, min(s, 0.85)), primary_container, 4.5, prefer_light=True)
+    secondary_container = _hls_to_hex(sec_h, 0.22, max(0.12, min(s * 0.35, 0.30)))
+    on_secondary_container = _ensure_contrast(_hls_to_hex(sec_h, 0.88, min(s * 0.6, 0.55)), secondary_container, 4.5, prefer_light=True)
+    tertiary_container = _hls_to_hex(ter_h, 0.25, max(0.18, min(s * 0.45, 0.42)))
+    on_tertiary_container = _ensure_contrast(_hls_to_hex(ter_h, 0.90, 0.65), tertiary_container, 4.5, prefer_light=True)
+    tertiary = _ensure_contrast(_hls_to_hex(ter_h, 0.76, max(0.45, min(s, 0.78))), surface, 4.5, prefer_light=True)
+    error = "#f2b8b5"
+    on_error = "#601410"
+    error_container = "#8c1d18"
+    on_error_container = "#f9dedc"
     return {
-        "shell": "#111113",
-        "titlebar": "#111113",
-        "surface": "#171719",
-        "surface_container_lowest": "#202023",
-        "surface_container_low": "#202023",
-        "surface_container": "#202023",
-        "surface_container_high": "#2c2c31",
-        "surface_container_highest": "#343439",
-        "on_surface": "#f1f0f3",
-        "on_surface_variant": "#bab9c2",
-        "outline": "#777780",
-        "outline_variant": "#343439",
-        "outline_strong": "#53535b",
-        "primary": accent,
-        "primary_container": "#343043" if is_default_lavender else _mix("#202023", accent, 0.24),
-        "on_primary_container": "#d8c8fa" if is_default_lavender else _mix(accent, "#f1f0f3", 0.65),
-        "primary_hover": "#423c55" if is_default_lavender else _rgba(accent, 0.29),
-        "on_primary": "#29203a" if is_default_lavender else _contrast_text(accent),
-        "tertiary": _mix(accent, "#fb7185", 0.35),
+        "shell": surf_lowest,
+        "titlebar": surf_lowest,
+        "surface": surface,
+        "surface_container_lowest": surf_lowest,
+        "surface_container_low": surf_low,
+        "surface_container": surf_med,
+        "surface_container_high": surf_high,
+        "surface_container_highest": surf_highest,
+        "on_surface": on_surface,
+        "on_surface_variant": on_surface_variant,
+        "outline": outline,
+        "outline_variant": outline_variant,
+        "outline_variant_hex": outline_variant,
+        "outline_strong": outline_strong,
+        "primary": primary,
+        "on_primary": on_primary,
+        "primary_container": primary_container,
+        "on_primary_container": on_primary_container,
+        "secondary_container": secondary_container,
+        "on_secondary_container": on_secondary_container,
+        "tertiary_container": tertiary_container,
+        "on_tertiary_container": on_tertiary_container,
+        "primary_hover": _mix(primary_container, on_primary_container, 0.08),
+        "hover_layer": _rgba(on_surface, 0.08),
+        "pressed_layer": _rgba(on_surface, 0.12),
+        "tertiary": tertiary,
+        "error": error,
+        "on_error": on_error,
+        "error_container": error_container,
+        "on_error_container": on_error_container,
         "success": "#34d399",
         "warning": "#fbbf24",
-        "danger": "#fb7185",
-        "danger_container": "rgba(251, 113, 133, 0.16)",
+        "danger": error,
+        "danger_container": error_container,
     }
 
 
 def get_shape_tokens(shape_style: str) -> dict[str, int]:
+    """Return Material 3 Expressive corner radius tokens (xs, sm, md, lg, xl, full + semantic keys)."""
     if shape_style == "sharp":
-        return {"pill": 10, "card": 16, "tile": 16, "tab": 12, "viewport": 16, "window": 10}
+        return {
+            "xs": 4, "sm": 8, "md": 12, "lg": 14, "xl": 18, "full": 999,
+            "pill": 12, "card": 14, "tile": 12, "tab": 10, "viewport": 14, "window": 10,
+        }
     if shape_style == "balanced":
-        return {"pill": 18, "card": 22, "tile": 16, "tab": 16, "viewport": 26, "window": 14}
-    return {"pill": 20, "card": 24, "tile": 18, "tab": 16, "viewport": 28, "window": 16}
+        return {
+            "xs": 4, "sm": 8, "md": 12, "lg": 16, "xl": 24, "full": 999,
+            "pill": 18, "card": 16, "tile": 14, "tab": 14, "viewport": 16, "window": 14,
+        }
+    return {
+        "xs": 4, "sm": 8, "md": 12, "lg": 16, "xl": 26, "full": 999,
+        "pill": 20, "card": 16, "tile": 16, "tab": 14, "viewport": 16, "window": 16,
+    }
+
+
+def export_css_tokens(mode: str, accent: str, shape_style: str = "expressive") -> dict[str, str]:
+    """Return CSS custom properties (--md-sys-color-*, --md-sys-shape-*) matching build_m3_palette."""
+    p = build_m3_palette(mode, accent)
+    s = get_shape_tokens(shape_style)
+    tokens = {
+        "--md-sys-color-surface": p["surface"],
+        "--md-sys-color-surface-container-lowest": p["surface_container_lowest"],
+        "--md-sys-color-surface-container-low": p["surface_container_low"],
+        "--md-sys-color-surface-container": p["surface_container"],
+        "--md-sys-color-surface-container-high": p["surface_container_high"],
+        "--md-sys-color-surface-container-highest": p["surface_container_highest"],
+        "--md-sys-color-primary": p["primary"],
+        "--md-sys-color-on-primary": p["on_primary"],
+        "--md-sys-color-primary-container": p["primary_container"],
+        "--md-sys-color-on-primary-container": p["on_primary_container"],
+        "--md-sys-color-secondary-container": p["secondary_container"],
+        "--md-sys-color-on-secondary-container": p["on_secondary_container"],
+        "--md-sys-color-tertiary-container": p["tertiary_container"],
+        "--md-sys-color-on-tertiary-container": p["on_tertiary_container"],
+        "--md-sys-color-on-surface": p["on_surface"],
+        "--md-sys-color-on-surface-variant": p["on_surface_variant"],
+        "--md-sys-color-outline": p["outline"],
+        "--md-sys-color-outline-variant": p["outline_variant"],
+        "--md-sys-color-error": p["error"],
+        "--md-sys-color-on-error": p["on_error"],
+        "--md-sys-color-error-container": p["error_container"],
+        "--md-sys-color-on-error-container": p["on_error_container"],
+        "--md-sys-shape-xs": f"{s['xs']}px",
+        "--md-sys-shape-sm": f"{s['sm']}px",
+        "--md-sys-shape-md": f"{s['md']}px",
+        "--md-sys-shape-lg": f"{s['lg']}px",
+        "--md-sys-shape-xl": f"{s['xl']}px",
+        "--md-sys-shape-full": "9999px",
+    }
+    return tokens
 
 
 def build_stylesheet(
@@ -225,14 +448,16 @@ def build_stylesheet(
     if cached is not None:
         return cached
 
-    font_family = load_app_font()
+    font_stack = get_font_stack()
     p = build_m3_palette(mode, accent)
     s = get_shape_tokens(shape_style)
+    sp = get_spacing_tokens(density)
+    typo = get_typography_tokens(font_size)
     is_compact = density == "compact"
-    pad_v = 4 if is_compact else 6
-    omni_h = 36 if is_compact else 40
+    pad_v = sp["xxs"] if is_compact else sp["xs"]
+    omni_h = 38 if is_compact else 42
     icon_btn_sz = 34 if is_compact else 36
-    btn_rad = 8 if shape_style == "sharp" else (12 if shape_style == "balanced" else 16)
+    btn_rad = s["sm"] if shape_style == "sharp" else (s["md"] if shape_style == "balanced" else s["lg"])
 
     ARROW_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     arrow_path = ARROW_CACHE_DIR / f"_arrow_{mode}.svg"
@@ -248,18 +473,18 @@ def build_stylesheet(
 QMainWindow, QWidget#RootShell {{
     background-color: {p["shell"]};
     color: {p["on_surface"]};
-    font-family: "{font_family}", "Segoe UI", sans-serif;
-    font-size: {font_size}px;
+    font-family: {font_stack};
+    font-size: {typo["Body"]["size"]}px;
 }}
 QDialog, QMenu, QToolTip {{
-    font-size: 12px;
-    font-family: "{font_family}", "Segoe UI", sans-serif;
+    font-size: {typo["Label"]["size"]}px;
+    font-family: {font_stack};
 }}
 QLabel, QPushButton, QLineEdit, QComboBox, QSpinBox, QCheckBox, QListWidget, QPlainTextEdit, QTextEdit {{
-    font-family: "{font_family}", "Segoe UI", sans-serif;
+    font-family: {font_stack};
 }}
 QDialog QLabel, QDialog QPushButton, QDialog QCheckBox, QDialog QListWidget, QDialog QComboBox, QDialog QLineEdit {{
-    font-size: 12px;
+    font-size: {typo["Label"]["size"]}px;
 }}
 QLabel {{
     background-color: transparent;
@@ -455,16 +680,16 @@ QPushButton#FilledButton {{
     font-weight: 500;
 }}
 QPushButton#FilledButton:hover {{
-    background-color: {_mix(accent, "#ffffff", 0.12)};
+    background-color: {_mix(p["primary"], p["on_primary"], 0.10)};
 }}
 QPushButton#SidebarNewTabBtn {{
     background-color: {p["primary"]};
     color: {p["on_primary"]};
     border: none;
-    border-radius: 17px;
-    min-height: 38px;
-    max-height: 38px;
-    padding: 0px 16px;
+    border-radius: {s["lg"]}px;
+    min-height: 40px;
+    max-height: 40px;
+    padding: 0px {sp["lg"]}px;
     font-size: {font_size + 1}px;
     font-weight: 500;
     text-align: left;
@@ -474,7 +699,7 @@ QPushButton#SidebarNewTabBtn[compact="true"] {{
     text-align: center;
 }}
 QPushButton#SidebarNewTabBtn:hover {{
-    background-color: {_mix(accent, "#ffffff", 0.12)};
+    background-color: {_mix(p["primary"], p["on_primary"], 0.10)};
 }}
 QLabel#BrandIconTile {{
     background-color: {p["surface_container_high"]};
@@ -508,19 +733,19 @@ QLabel#WorkspaceName {{
     font-weight: 500;
 }}
 QPushButton#DangerButton {{
-    background-color: {p["danger_container"]};
-    color: {p["danger"]};
+    background-color: {p["error_container"]};
+    color: {p["on_error_container"]};
     border: 1px solid transparent;
     border-radius: {btn_rad}px;
     min-height: 34px;
     max-height: 34px;
-    padding: 0px 14px;
+    padding: 0px 16px;
     font-size: {font_size}px;
     font-weight: 500;
 }}
 QPushButton#DangerButton:hover {{
-    background-color: {p["danger"]};
-    color: #ffffff;
+    background-color: {p["error"]};
+    color: {p["on_error"]};
 }}
 QPushButton#EssentialTile {{
     background-color: {p["surface_container"]};
@@ -565,9 +790,9 @@ QPushButton#WorkspacePill:hover {{
     color: {p["on_surface"]};
 }}
 QPushButton#WorkspacePill[active="true"] {{
-    background-color: {p["primary_container"]};
-    color: {p["on_primary_container"]};
-    border: 1px solid {_rgba(accent, 0.35)};
+    background-color: {p["secondary_container"]};
+    color: {p["on_secondary_container"]};
+    border: 1px solid {_rgba(p["primary"], 0.35)};
     font-weight: 500;
 }}
 
@@ -651,7 +876,7 @@ QFrame#HTabPill:hover {{
     border: 1px solid {p["outline"]};
 }}
 QFrame#HTabPill[active="true"] {{
-    background-color: {p["surface_container_high"]};
+    background-color: {p["secondary_container"]};
     border: 1px solid {p["primary_container"]};
 }}
 QLabel#HTabTitle {{
@@ -661,7 +886,7 @@ QLabel#HTabTitle {{
     font-weight: 400;
 }}
 QFrame#HTabPill[active="true"] QLabel#HTabTitle {{
-    color: {p["on_surface"]};
+    color: {p["on_secondary_container"]};
     font-weight: 500;
 }}
 
@@ -736,7 +961,7 @@ QSlider::handle:horizontal {{
     border-radius: 9px;
 }}
 QSlider::handle:horizontal:hover {{
-    background: {_mix(accent, "#ffffff", 0.16)};
+    background: {_mix(p["primary"], p["on_primary"], 0.14)};
 }}
 
 /* Inputs & Controls */
@@ -941,10 +1166,30 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
 }}
 
 /* Typography */
-QLabel#SectionTitle {{
-    font-size: {font_size + 2}px;
-    font-weight: 500;
+QLabel#DisplayText {{
+    font-size: {typo["Display"]["size"]}px;
+    font-weight: {typo["Display"]["weight"]};
     color: {p["on_surface"]};
+}}
+QLabel#HeadlineText {{
+    font-size: {typo["Headline"]["size"]}px;
+    font-weight: {typo["Headline"]["weight"]};
+    color: {p["on_surface"]};
+}}
+QLabel#TitleText, QLabel#SectionTitle {{
+    font-size: {typo["Title"]["size"]}px;
+    font-weight: {typo["Title"]["weight"]};
+    color: {p["on_surface"]};
+}}
+QLabel#BodyText {{
+    font-size: {typo["Body"]["size"]}px;
+    font-weight: {typo["Body"]["weight"]};
+    color: {p["on_surface"]};
+}}
+QLabel#LabelText {{
+    font-size: {typo["Label"]["size"]}px;
+    font-weight: {typo["Label"]["weight"]};
+    color: {p["on_surface_variant"]};
 }}
 QLabel#AccentTitle {{
     font-size: {font_size + 1}px;
@@ -953,11 +1198,11 @@ QLabel#AccentTitle {{
 }}
 QLabel#MutedText {{
     color: {p["on_surface_variant"]};
-    font-size: {max(11, font_size - 1)}px;
+    font-size: {typo["Label"]["size"]}px;
 }}
 QLabel#SidebarHeader {{
-    font-size: 13px;
-    font-weight: 500;
+    font-size: {typo["Label"]["size"]}px;
+    font-weight: 600;
     color: {p["on_surface_variant"]};
 }}
 """

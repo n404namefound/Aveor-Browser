@@ -111,12 +111,55 @@ class BrowserTests(unittest.TestCase):
             self.assertEqual(loaded.side_panel_url, "")
 
     def test_theme_and_icons(self):
+        import theme as app_theme
+
+        required_roles = (
+            "surface",
+            "surface_container_lowest",
+            "surface_container_low",
+            "surface_container",
+            "surface_container_high",
+            "surface_container_highest",
+            "primary",
+            "on_primary",
+            "primary_container",
+            "on_primary_container",
+            "secondary_container",
+            "on_secondary_container",
+            "tertiary_container",
+            "on_surface",
+            "on_surface_variant",
+            "outline",
+            "outline_variant",
+            "error",
+            "on_error",
+        )
         for mode in ("dark", "light"):
-            pal = build_m3_palette(mode, "#cfbcff")
-            self.assertIn("primary_container", pal)
+            for seed in ("#d8c8fa", "#ff2e63", "#1e1b4b", "#fef08a", "#38bdf8"):
+                pal = build_m3_palette(mode, seed)
+                for key in required_roles:
+                    self.assertIn(key, pal)
+                self.assertGreaterEqual(app_theme._contrast_ratio(pal["on_primary"], pal["primary"]), 4.5)
+                self.assertGreaterEqual(app_theme._contrast_ratio(pal["on_primary_container"], pal["primary_container"]), 4.5)
+                self.assertGreaterEqual(app_theme._contrast_ratio(pal["on_secondary_container"], pal["secondary_container"]), 4.5)
+                self.assertGreaterEqual(app_theme._contrast_ratio(pal["on_surface"], pal["surface_container_highest"]), 4.5)
+                self.assertGreaterEqual(app_theme._contrast_ratio(pal["on_error"], pal["error"]), 4.5)
             ss = build_stylesheet(mode, "#cfbcff", "expressive", "comfortable", 13)
             self.assertIn("SuggestList", ss)
             self.assertIn("FloatingCard", ss)
+            self.assertIn("DisplayText", ss)
+
+        shapes = app_theme.get_shape_tokens("expressive")
+        for k in ("xs", "sm", "md", "lg", "xl", "full"):
+            self.assertIn(k, shapes)
+        typo = app_theme.get_typography_tokens(13)
+        for role in ("Display", "Headline", "Title", "Body", "Label"):
+            self.assertIn(role, typo)
+        spacing = app_theme.get_spacing_tokens("comfortable")
+        self.assertEqual(spacing["xs"] % 4, 0)
+        self.assertEqual(spacing["lg"] % 8, 0)
+        css_vars = app_theme.export_css_tokens("dark", "#d8c8fa")
+        self.assertIn("--md-sys-color-primary", css_vars)
         icon = load_m3_icon("settings", "#ffffff")
         self.assertFalse(icon.isNull())
 
