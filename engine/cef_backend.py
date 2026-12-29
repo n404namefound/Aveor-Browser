@@ -143,14 +143,25 @@ class _CefScriptsAdapter:
         pass
 
 
-class CefProfileAdapter:
+class _CefCookieStoreAdapter:
+    """Adapter for QWebEngineCookieStore delegating to CEF CookieManager."""
+
+    def deleteAllCookies(self) -> None:
+        clear_browsing_data()
+
+
+class CefProfileAdapter(QObject):
     """Lightweight profile adapter replacing QWebEngineProfile when running on CEF."""
 
+    clearHttpCacheCompleted = Signal()
+
     def __init__(self, storage_dir: Path, incognito: bool = False):
+        super().__init__()
         self._storage_dir = storage_dir
         self._incognito = incognito
         self._settings = CefWebSettingsAdapter()
         self._scripts = _CefScriptsAdapter()
+        self._cookie_store = _CefCookieStoreAdapter()
         self._interceptor = None
 
     def settings(self) -> CefWebSettingsAdapter:
@@ -163,10 +174,10 @@ class CefProfileAdapter:
         self._interceptor = interceptor
 
     def clearHttpCache(self) -> None:
-        pass
+        QTimer.singleShot(0, self.clearHttpCacheCompleted.emit)
 
-    def cookieStore(self):
-        return None
+    def cookieStore(self) -> _CefCookieStoreAdapter:
+        return self._cookie_store
 
     def setHttpCacheMaximumSize(self, _size: int) -> None:
         pass
