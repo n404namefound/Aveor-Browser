@@ -82,6 +82,8 @@ class BrowserTabsMixin:
     def _create_web_view(self):
         view = CefWebView(self)
         page = view.page()
+        if getattr(self, "profile", None) is not None:
+            page.setProfile(self.profile)
 
         page.fullScreenRequested.connect(self._on_fullscreen_requested)
         page.permissionRequested.connect(lambda perm, p=page: self._on_permission_requested(p, perm))

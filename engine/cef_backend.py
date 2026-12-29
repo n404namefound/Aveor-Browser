@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+from enum import Enum
 import math
 from pathlib import Path
 import sys
-from urllib.parse import quote
+import threading
+from urllib.parse import quote, unquote, urlparse
+import urllib.request
 
 from cefpython3 import cefpython as cef
 from PySide6.QtCore import QObject, QTimer, QUrl, Qt, Signal
@@ -143,6 +146,96 @@ class _CefScriptsAdapter:
         pass
 
 
+class DownloadState(Enum):
+    """Download lifecycle states matching QWebEngineDownloadRequest.DownloadState."""
+
+    DownloadRequested = 0
+    DownloadInProgress = 1
+    DownloadCompleted = 2
+    DownloadCancelled = 3
+    DownloadInterrupted = 4
+
+
+class CefDownloadRequest(QObject):
+    """Download request adapter with progress and state signals for DownloadsDialog."""
+
+    receivedBytesChanged = Signal()
+    stateChanged = Signal(object)
+    _worker_progress = Signal()
+    _worker_state = Signal(object)
+
+    def __init__(self, url: str, suggested_name: str = "download"):
+        super().__init__()
+        self._url = url
+        self._suggested_name = suggested_name or "download"
+        self._directory = ""
+        self._file_name = self._suggested_name
+        self._total_bytes = 0
+        self._received_bytes = 0
+        self._state = DownloadState.DownloadRequested
+        self._cancelled = False
+        self._worker_progress.connect(self.receivedBytesChanged, Qt.ConnectionType.QueuedConnection)
+        self._worker_state.connect(self._on_worker_state, Qt.ConnectionType.QueuedConnection)
+
+    def _on_worker_state(self, state: DownloadState) -> None:
+        self._state = state
+        self.stateChanged.emit(state)
+
+    def suggestedFileName(self) -> str:
+        return self._suggested_name
+
+    def setDownloadDirectory(self, directory: str) -> None:
+        self._directory = directory
+
+    def setDownloadFileName(self, name: str) -> None:
+        if name:
+            self._file_name = name
+
+    def totalBytes(self) -> int:
+        return self._total_bytes
+
+    def receivedBytes(self) -> int:
+        return self._received_bytes
+
+    def accept(self) -> None:
+        if not self._directory:
+            return
+        self._state = DownloadState.DownloadInProgress
+        target = Path(self._directory) / self._file_name
+        threading.Thread(target=self._worker, args=(target,), daemon=True).start()
+
+    def cancel(self) -> None:
+        self._cancelled = True
+        self._state = DownloadState.DownloadCancelled
+        QTimer.singleShot(0, lambda: self.stateChanged.emit(DownloadState.DownloadCancelled))
+
+    def _worker(self, target: Path) -> None:
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            req = urllib.request.Request(self._url)
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                cl = resp.headers.get("Content-Length")
+                self._total_bytes = int(cl) if cl and cl.isdigit() else 0
+                with target.open("wb") as fh:
+                    while not self._cancelled:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        self._received_bytes += len(chunk)
+                        self._worker_progress.emit()
+            if self._cancelled:
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return
+            self._worker_state.emit(DownloadState.DownloadCompleted)
+        except Exception:
+            if not self._cancelled:
+                self._worker_state.emit(DownloadState.DownloadInterrupted)
+
+
 class _CefCookieStoreAdapter:
     """Adapter for QWebEngineCookieStore delegating to CEF CookieManager."""
 
@@ -154,6 +247,7 @@ class CefProfileAdapter(QObject):
     """Lightweight profile adapter replacing QWebEngineProfile when running on CEF."""
 
     clearHttpCacheCompleted = Signal()
+    downloadRequested = Signal(object)
 
     def __init__(self, storage_dir: Path, incognito: bool = False):
         super().__init__()
@@ -248,11 +342,18 @@ class CefWebPage(QObject):
     linkHovered = Signal(str)
     recentlyAudibleChanged = Signal(bool)
 
-    def __init__(self, view: "CefWebView"):
+    def __init__(self, view: "CefWebView", profile: CefProfileAdapter | None = None):
         super().__init__(view)
         self._view = view
+        self._profile = profile
         self._settings = CefWebSettingsAdapter()
         self._muted = False
+
+    def setProfile(self, profile: CefProfileAdapter | None) -> None:
+        self._profile = profile
+
+    def profile(self) -> CefProfileAdapter | None:
+        return self._profile
 
     def url(self) -> QUrl:
         return self._view.url()
@@ -296,6 +397,16 @@ class CefWebPage(QObject):
 
     def triggerAction(self, _action, _checked: bool = False) -> None:
         pass
+
+    def download(self, url: QUrl | str, filename: str = "") -> None:
+        url_str = url.toString() if isinstance(url, QUrl) else str(url)
+        suggested = filename.strip()
+        if not suggested:
+            path_part = unquote(urlparse(url_str).path or "").rstrip("/")
+            suggested = Path(path_part).name if path_part else "download"
+        req = CefDownloadRequest(url_str, suggested_name=suggested or "download")
+        if self._profile is not None:
+            self._profile.downloadRequested.emit(req)
 
 
 class _CefClientHandler:
@@ -412,6 +523,11 @@ class CefWebView(QWidget):
 
     def page(self) -> CefWebPage:
         return self._page
+
+    def setPage(self, page: CefWebPage) -> None:
+        self._page = page
+        if hasattr(page, "_view"):
+            page._view = self
 
     def history(self) -> CefHistoryAdapter:
         return self._history

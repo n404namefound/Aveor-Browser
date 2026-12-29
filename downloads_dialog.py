@@ -4,7 +4,6 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt
-from PySide6.QtWebEngineCore import QWebEngineDownloadRequest
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
@@ -19,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 import config as app_config
+from engine import DownloadState
 
 
 def _fmt_size(num_bytes: int) -> str:
@@ -37,7 +37,7 @@ class DownloadRow(QWidget):
     def __init__(
         self,
         file_path: Path,
-        download: QWebEngineDownloadRequest | None = None,
+        download: Any = None,
         saved_meta: dict[str, Any] | None = None,
         on_state_change=None,
     ):
@@ -112,16 +112,16 @@ class DownloadRow(QWidget):
             self.lbl_status.setText(f"Скачано {_fmt_size(recv)}")
 
     def _update_state(self, state):
-        if state == QWebEngineDownloadRequest.DownloadState.DownloadCompleted:
+        if state == DownloadState.DownloadCompleted:
             total = self.download.totalBytes() if self.download else 0
             self.bar.setValue(100)
             self.bar.setVisible(False)
             self.lbl_status.setText(f"Готово  •  {_fmt_size(total)}")
             self.btn_open.setVisible(True)
-        elif state == QWebEngineDownloadRequest.DownloadState.DownloadCancelled:
+        elif state == DownloadState.DownloadCancelled:
             self.bar.setVisible(False)
             self.lbl_status.setText("Отменено")
-        elif state == QWebEngineDownloadRequest.DownloadState.DownloadInterrupted:
+        elif state == DownloadState.DownloadInterrupted:
             self.bar.setVisible(False)
             self.lbl_status.setText("Ошибка загрузки")
         if self._on_state_change is not None:
@@ -205,7 +205,7 @@ class DownloadsPageWidget(QWidget):
         self._records.insert(0, {"path": str(file_path), "status": status})
         self._save_records()
 
-    def add_download(self, download: QWebEngineDownloadRequest, file_path: Path):
+    def add_download(self, download: Any, file_path: Path):
         self.empty_lbl.hide()
         item = QListWidgetItem()
         row = DownloadRow(file_path, download=download, on_state_change=self._on_row_finished)
@@ -246,7 +246,7 @@ class DownloadsDialog(QDialog):
     def _save_records(self):
         self.page_widget._save_records()
 
-    def add_download(self, download: QWebEngineDownloadRequest, file_path: Path):
+    def add_download(self, download: Any, file_path: Path):
         self.page_widget.add_download(download, file_path)
 
     def clear_history(self):

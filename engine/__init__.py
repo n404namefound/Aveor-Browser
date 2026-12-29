@@ -1,11 +1,13 @@
 """Browser engine abstraction layer (CEF backend)."""
 from engine.cef_backend import (
+    CefDownloadRequest,
     CefHistoryAdapter,
     CefLoadingInfo,
     CefProfileAdapter,
     CefWebPage,
     CefWebSettingsAdapter,
     CefWebView,
+    DownloadState,
     clear_browsing_data,
     init_engine,
     is_engine_initialized,
@@ -16,12 +18,14 @@ from engine.cef_backend import (
 )
 
 __all__ = [
+    "CefDownloadRequest",
     "CefHistoryAdapter",
     "CefLoadingInfo",
     "CefProfileAdapter",
     "CefWebPage",
     "CefWebSettingsAdapter",
     "CefWebView",
+    "DownloadState",
     "clear_browsing_data",
     "init_engine",
     "is_engine_initialized",
