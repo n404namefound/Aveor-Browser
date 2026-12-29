@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QCoreApplication, QThread, QTimer, Signal
 
 import config as app_config
 
@@ -84,6 +84,8 @@ class HistoryManager:
         self.path = path if path is not None else HISTORY_PATH
         self.limit = limit
         self.items: list[dict[str, Any]] = self._load()
+        self._dirty: bool = False
+        self._save_timer: QTimer | None = None
 
     def _load(self) -> list[dict[str, Any]]:
         if not self.path.exists():
@@ -95,6 +97,9 @@ class HistoryManager:
             return []
 
     def _save(self) -> None:
+        self._dirty = False
+        if self._save_timer is not None and self._save_timer.isActive():
+            self._save_timer.stop()
         try:
             app_config.atomic_write_text(
                 self.path,
@@ -103,6 +108,21 @@ class HistoryManager:
             )
         except OSError:
             pass
+
+    def schedule_save(self, delay_ms: int = 3000) -> None:
+        self._dirty = True
+        if QCoreApplication.instance() is None:
+            self._save()
+            return
+        if self._save_timer is None:
+            self._save_timer = QTimer()
+            self._save_timer.setSingleShot(True)
+            self._save_timer.timeout.connect(self._save)
+        self._save_timer.start(delay_ms)
+
+    def flush(self) -> None:
+        if self._dirty:
+            self._save()
 
     def add(self, title: str, url: str) -> None:
         if not url or url.startswith(("file://", "about:", "data:", "devtools://")):
@@ -124,7 +144,7 @@ class HistoryManager:
             },
         )
         self.items = filtered[: self.limit]
-        self._save()
+        self.schedule_save()
 
     def remove(self, url: str) -> None:
         self.items = [x for x in self.items if x.get("url") != url]

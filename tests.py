@@ -1618,6 +1618,32 @@ class BrowserTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 security_data.protect_local_vault(b"test")
 
+    def test_stage5_performance_and_deferred_writes(self):
+        import power_tools
+
+        td = Path(self._tmp.name)
+
+        # Balanced mode no longer caps renderer-process-limit or raster-threads
+        cfg = BrowserConfig(performance_mode="balanced")
+        flags = browser._build_chromium_flags(cfg, safe_mode=False)
+        self.assertNotIn("--renderer-process-limit=4", flags)
+        self.assertNotIn("--num-raster-threads=2", flags)
+
+        # HistoryManager & StatsManager defer disk writes until flush()
+        hm_path = td / "deferred_history.json"
+        hm = HistoryManager(hm_path)
+        hm.add("Example", "https://example.com")
+        self.assertFalse(hm_path.exists())
+        hm.flush()
+        self.assertTrue(hm_path.exists())
+
+        sm_path = td / "deferred_stats.json"
+        sm = power_tools.StatsManager(sm_path)
+        sm.record_page("example.com")
+        self.assertFalse(sm_path.exists())
+        sm.flush()
+        self.assertTrue(sm_path.exists())
+
     def test_block3_block4_power_tools_ui_builder_and_i18n(self):
         from datetime import datetime
         import i18n

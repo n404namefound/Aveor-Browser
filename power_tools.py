@@ -16,6 +16,7 @@ import uuid
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from PySide6 import __version__ as PYSIDE_VERSION
+from PySide6.QtCore import QCoreApplication, QTimer
 from PySide6.QtWebEngineCore import qWebEngineChromiumVersion
 
 import config as app_config
@@ -248,6 +249,8 @@ class StatsManager:
             "ads_blocked": 0,
             "domains": {},
         }
+        self._dirty: bool = False
+        self._save_timer: QTimer | None = None
         self.load()
 
     @property
@@ -269,14 +272,32 @@ class StatsManager:
             pass
 
     def save(self):
+        self._dirty = False
+        if self._save_timer is not None and self._save_timer.isActive():
+            self._save_timer.stop()
         try:
             app_config.atomic_write_text(self.path, json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
         except OSError:
             pass
 
+    def schedule_save(self, delay_ms: int = 3000) -> None:
+        self._dirty = True
+        if QCoreApplication.instance() is None:
+            self.save()
+            return
+        if self._save_timer is None:
+            self._save_timer = QTimer()
+            self._save_timer.setSingleShot(True)
+            self._save_timer.timeout.connect(self.save)
+        self._save_timer.start(delay_ms)
+
+    def flush(self) -> None:
+        if self._dirty:
+            self.save()
+
     def record_launch(self):
         self.data["launches"] = int(self.data.get("launches", 0)) + 1
-        self.save()
+        self.schedule_save()
 
     def record_page(self, host: str):
         clean = (host or "").strip().lower().removeprefix("www.")
@@ -284,7 +305,7 @@ class StatsManager:
         if clean:
             doms = self.data.setdefault("domains", {})
             doms[clean] = int(doms.get(clean, 0)) + 1
-        self.save()
+        self.schedule_save()
 
     def record_blocked(self, count: int = 1):
         self.data["ads_blocked"] = int(self.data.get("ads_blocked", 0)) + count

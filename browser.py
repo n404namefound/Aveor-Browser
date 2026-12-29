@@ -577,6 +577,10 @@ class BrowserWindow(QMainWindow):
         for view in list(self._pending_cert_errors):
             self._reject_pending_cert(view)
         if not self._reset_in_progress:
+            if hasattr(self, "history_mgr"):
+                self.history_mgr.flush()
+            if hasattr(self, "stats_mgr"):
+                self.stats_mgr.flush()
             if self._notes_timer.isActive():
                 self._notes_timer.stop()
                 self.config.save()
@@ -4642,8 +4646,6 @@ def _build_chromium_flags(cfg: BrowserConfig, safe_mode: bool = False, no_sandbo
         flags.extend(["--disable-gpu", "--disable-gpu-compositing", "--num-raster-threads=1"])
     elif cfg.performance_mode == "eco":
         flags.extend(["--renderer-process-limit=2", "--num-raster-threads=1"])
-    elif cfg.performance_mode == "balanced":
-        flags.extend(["--renderer-process-limit=4", "--num-raster-threads=2"])
     if no_sandbox:
         flags.append("--no-sandbox")
     if cfg.proxy_enabled and cfg.proxy.strip():
@@ -4695,6 +4697,8 @@ def main():
     if pending_marker.exists() and not safe_mode:
         safe_mode = True
         _append_startup_log("Detected previous unclean startup; switching to software safe mode.")
+
+    _append_startup_log(f"Startup mode: {'safe mode' if safe_mode else 'normal'}")
 
     is_first = BrowserConfig.is_first_run()
     cfg = BrowserConfig.load()
