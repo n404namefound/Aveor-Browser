@@ -17,10 +17,18 @@ import uuid
 import zipfile
 import zlib
 
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
 import config as app_config
 
 _SYNC_MAGIC = b"AVEOR_SYNC_V1\n"
+_SYNC_V2_MAGIC = b"AVEOR_SYNC_V2\n"
 _ENC_MAGIC = b"AVEOR_ENC_V1"
+_ENC_V2_MAGIC = b"AVEOR_ENC_V2"
+_ENC_V2_HEADER_FMT = ">12sI16s12s"
+_ENC_V2_HEADER_LEN = struct.calcsize(_ENC_V2_HEADER_FMT)
+_PBKDF2_V2_ITERATIONS = 600_000
 _DPAPI_MAGIC = b"AVEOR_DPAPI1"
 _LOCAL_FALLBACK_MAGIC = b"AVEOR_LOCL1"
 
@@ -83,21 +91,23 @@ def _keystream(enc_key: bytes, length: int) -> bytes:
     return bytes(out[:length])
 
 
-def encrypt_bytes_with_password(raw: bytes, password: str) -> bytes:
-    """Encrypt bytes using PBKDF2-HMAC-SHA256 + SHA256-CTR + HMAC-SHA256."""
+def _derive_v2_key(password: str, salt: bytes, iterations: int = _PBKDF2_V2_ITERATIONS) -> bytes:
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations, dklen=32)
+
+
+def encrypt_bytes_with_password(raw: bytes, password: str, iterations: int = _PBKDF2_V2_ITERATIONS) -> bytes:
+    """Encrypt bytes using PBKDF2-HMAC-SHA256 (600k) + AES-256-GCM with header as AAD."""
     if not password:
         raise ValueError("Пароль шифрования не может быть пустым")
     salt = os.urandom(16)
-    enc_key, mac_key = _derive_keys(password, salt)
-    stream = _keystream(enc_key, len(raw))
-    ct = bytes(a ^ b for a, b in zip(raw, stream))
-    body = _ENC_MAGIC + salt + ct
-    tag = hmac.new(mac_key, body, hashlib.sha256).digest()
-    return body + tag
+    nonce = os.urandom(12)
+    header = struct.pack(_ENC_V2_HEADER_FMT, _ENC_V2_MAGIC, iterations, salt, nonce)
+    key = _derive_v2_key(password, salt, iterations)
+    ct = AESGCM(key).encrypt(nonce, raw, header)
+    return header + ct
 
 
-def decrypt_bytes_with_password(blob: bytes, password: str) -> bytes:
-    """Verify HMAC and decrypt payload encrypted with encrypt_bytes_with_password."""
+def _decrypt_v1(blob: bytes, password: str) -> bytes:
     min_len = len(_ENC_MAGIC) + 16 + 32
     if len(blob) < min_len or not blob.startswith(_ENC_MAGIC):
         raise ValueError("Неверный формат зашифрованных данных")
@@ -111,6 +121,26 @@ def decrypt_bytes_with_password(blob: bytes, password: str) -> bytes:
         raise ValueError("Неверный пароль или повреждённый файл")
     stream = _keystream(enc_key, len(ct))
     return bytes(a ^ b for a, b in zip(ct, stream))
+
+
+def decrypt_bytes_with_password(blob: bytes, password: str) -> bytes:
+    """Decrypt AVEOR_ENC_V2 (AES-256-GCM + AAD) or legacy AVEOR_ENC_V1 payload."""
+    if blob.startswith(_ENC_V2_MAGIC):
+        if len(blob) < _ENC_V2_HEADER_LEN + 16:
+            raise ValueError("Повреждённый заголовок зашифрованных данных")
+        header = blob[:_ENC_V2_HEADER_LEN]
+        ct = blob[_ENC_V2_HEADER_LEN:]
+        _magic, iterations, salt, nonce = struct.unpack(_ENC_V2_HEADER_FMT, header)
+        if iterations < 100_000:
+            raise ValueError("Недопустимое число итераций PBKDF2")
+        key = _derive_v2_key(password, salt, iterations)
+        try:
+            return AESGCM(key).decrypt(nonce, ct, header)
+        except InvalidTag as exc:
+            raise ValueError("Неверный пароль или повреждённый файл") from exc
+    if blob.startswith(_ENC_MAGIC):
+        return _decrypt_v1(blob, password)
+    raise ValueError("Неверный формат зашифрованных данных")
 
 
 class _DATA_BLOB(ctypes.Structure):
@@ -167,9 +197,9 @@ def _local_machine_secret() -> str:
 
 def protect_local_vault(raw: bytes) -> bytes:
     dp = _dpapi_protect(raw)
-    if dp is not None:
-        return _DPAPI_MAGIC + dp
-    return _LOCAL_FALLBACK_MAGIC + encrypt_bytes_with_password(raw, _local_machine_secret())
+    if dp is None:
+        raise RuntimeError("DPAPI недоступен — сохранение локального хранилища паролей невозможно")
+    return _DPAPI_MAGIC + dp
 
 
 def unprotect_local_vault(blob: bytes) -> bytes:
@@ -234,11 +264,20 @@ class PasswordManager:
         if not self.path.exists():
             return
         try:
-            raw = unprotect_local_vault(self.path.read_bytes())
+            blob = self.path.read_bytes()
+            raw = unprotect_local_vault(blob)
             data = json.loads(raw.decode("utf-8"))
             if not isinstance(data, list):
                 raise ValueError("Формат списка паролей повреждён")
             self.entries = [e for e in data if isinstance(e, dict) and e.get("domain") and e.get("username")]
+            if blob.startswith(_LOCAL_FALLBACK_MAGIC):
+                bak = self.path.with_name(f"{self.path.name}.v1.bak")
+                if not bak.exists():
+                    app_config.atomic_write_bytes(bak, blob)
+                try:
+                    self.save()
+                except Exception:
+                    pass
         except Exception as exc:
             bak = app_config.backup_corrupt_file(self.path)
             self.entries = []
@@ -684,24 +723,36 @@ def export_sync_bundle(dest_file: Path, password: str) -> Path:
     }
     compressed = zlib.compress(json.dumps(payload, ensure_ascii=False).encode("utf-8"), level=6)
     encrypted = encrypt_bytes_with_password(compressed, password)
-    app_config.atomic_write_bytes(dest_file, _SYNC_MAGIC + encrypted)
+    app_config.atomic_write_bytes(dest_file, _SYNC_V2_MAGIC + encrypted)
     return dest_file
 
 
-def _load_sync_payload(src_file: Path, password: str) -> dict:
+def _load_sync_payload(src_file: Path, password: str, migrate_v1: bool = False) -> dict:
     raw = src_file.read_bytes()
-    if not raw.startswith(_SYNC_MAGIC):
+    if raw.startswith(_SYNC_V2_MAGIC):
+        enc_part = raw[len(_SYNC_V2_MAGIC) :]
+        is_v1 = enc_part.startswith(_ENC_MAGIC)
+    elif raw.startswith(_SYNC_MAGIC):
+        enc_part = raw[len(_SYNC_MAGIC) :]
+        is_v1 = True
+    else:
         raise ValueError("Файл не является пакетом синхронизации Aveor")
-    compressed = decrypt_bytes_with_password(raw[len(_SYNC_MAGIC) :], password)
+    compressed = decrypt_bytes_with_password(enc_part, password)
     payload = json.loads(_decompress_zlib_bounded(compressed).decode("utf-8"))
     if not isinstance(payload, dict):
         raise ValueError("Повреждённый пакет синхронизации")
+    if migrate_v1 and is_v1:
+        bak = src_file.with_name(f"{src_file.name}.v1.bak")
+        if not bak.exists():
+            app_config.atomic_write_bytes(bak, raw)
+        reencrypted = encrypt_bytes_with_password(compressed, password)
+        app_config.atomic_write_bytes(src_file, _SYNC_V2_MAGIC + reencrypted)
     return payload
 
 
 def inspect_sync_bundle(src_file: Path, password: str) -> dict[str, object]:
     """Decrypt and summarize a .aveor sync bundle without modifying local files."""
-    payload = _load_sync_payload(src_file, password)
+    payload = _load_sync_payload(src_file, password, migrate_v1=True)
     app_config.backup_profile_files()
     inc_cfg = payload.get("config", {})
     proxy_enabled = False
@@ -761,7 +812,7 @@ def import_sync_bundle(
     replace_passwords: bool = False,
 ) -> dict[str, int]:
     """Decrypt and import a .aveor sync bundle into the current profile."""
-    payload = _load_sync_payload(src_file, password)
+    payload = _load_sync_payload(src_file, password, migrate_v1=True)
     app_config.backup_profile_files()
 
     cfg = app_config.BrowserConfig.load()

@@ -1553,6 +1553,63 @@ class BrowserTests(unittest.TestCase):
         pm_restored = security_data.PasswordManager(pw_path)
         self.assertEqual(len(pm_restored.match_origin("https://portable.example")), 1)
 
+    def test_stage3_encryption_and_migration(self):
+        import hashlib
+        import hmac
+        import struct
+        import zlib
+        import security_data
+
+        td = Path(self._tmp.name)
+
+        # 1) V2 AES-256-GCM + 600k PBKDF2 + AAD tamper check
+        blob = security_data.encrypt_bytes_with_password(b"secret-payload", "pw-strong")
+        self.assertTrue(blob.startswith(b"AVEOR_ENC_V2"))
+        _magic, iters, _salt, _nonce = struct.unpack(">12sI16s12s", blob[:44])
+        self.assertEqual(iters, 600_000)
+        self.assertEqual(security_data.decrypt_bytes_with_password(blob, "pw-strong"), b"secret-payload")
+        with self.assertRaises(ValueError):
+            security_data.decrypt_bytes_with_password(blob, "wrong-pw")
+        for idx in (0, 14, 25, len(blob) - 1):
+            tampered = bytearray(blob)
+            tampered[idx] ^= 0x01
+            with self.assertRaises(ValueError):
+                security_data.decrypt_bytes_with_password(bytes(tampered), "pw-strong")
+
+        # 2) Legacy AVEOR_ENC_V1 & AVEOR_SYNC_V1 migration
+        salt = b"\x11" * 16
+        enc_key, mac_key = security_data._derive_keys("legacy-pw", salt)
+        plain_sync = json.dumps({"version": 1, "config": {}, "passwords": [], "domain_rules": {}}).encode("utf-8")
+        comp = zlib.compress(plain_sync)
+        stream = security_data._keystream(enc_key, len(comp))
+        ct = bytes(a ^ b for a, b in zip(comp, stream))
+        body = b"AVEOR_ENC_V1" + salt + ct
+        tag = hmac.new(mac_key, body, hashlib.sha256).digest()
+        v1_sync_file = td / "legacy.aveor"
+        v1_sync_file.write_bytes(b"AVEOR_SYNC_V1\n" + body + tag)
+        res = security_data.import_sync_bundle(v1_sync_file, "legacy-pw", merge=True)
+        self.assertEqual(res["domain_rules"], 0)
+        self.assertTrue((td / "legacy.aveor.v1.bak").exists())
+        self.assertTrue(v1_sync_file.read_bytes().startswith(b"AVEOR_SYNC_V2\n"))
+
+        # 3) Legacy AVEOR_LOCL1 migration to DPAPI & no fallback write when DPAPI unavailable
+        locl_salt = b"\x22" * 16
+        lk_enc, lk_mac = security_data._derive_keys(security_data._local_machine_secret(), locl_salt)
+        locl_plain = json.dumps([{"domain": "old.example", "username": "u", "password": "p"}]).encode("utf-8")
+        locl_ct = bytes(a ^ b for a, b in zip(locl_plain, security_data._keystream(lk_enc, len(locl_plain))))
+        locl_body = b"AVEOR_ENC_V1" + locl_salt + locl_ct
+        locl_tag = hmac.new(lk_mac, locl_body, hashlib.sha256).digest()
+        locl_path = td / "locl_pw.aveor"
+        locl_path.write_bytes(b"AVEOR_LOCL1" + locl_body + locl_tag)
+        pm_mig = security_data.PasswordManager(locl_path)
+        self.assertEqual(len(pm_mig.match_origin("https://old.example")), 1)
+        self.assertTrue((td / "locl_pw.aveor.v1.bak").exists())
+        self.assertTrue(locl_path.read_bytes().startswith(b"AVEOR_DPAPI1"))
+
+        with patch.object(security_data, "_dpapi_protect", return_value=None):
+            with self.assertRaises(RuntimeError):
+                security_data.protect_local_vault(b"test")
+
     def test_block3_block4_power_tools_ui_builder_and_i18n(self):
         from datetime import datetime
         import i18n
