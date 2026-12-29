@@ -1699,6 +1699,92 @@ class BrowserTests(unittest.TestCase):
         with patch.object(APP, "quit"):
             self.assertTrue(w._handle_search_command("Shut fuck up"))
 
+    def test_cef_devtools_and_lifecycle(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class _PageHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"<html><body><h1 id='h'>DevTools Test</h1></body></html>")
+
+            def log_message(self, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), _PageHandler)
+        port = srv.server_port
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        def wait_until(cond, timeout_ms: int = 4000) -> bool:
+            if cond():
+                return True
+            loop = QEventLoop()
+            ok = [False]
+            t = QTimer()
+            t.setInterval(25)
+
+            def check():
+                if cond():
+                    ok[0] = True
+                    loop.quit()
+
+            t.timeout.connect(check)
+            t.start()
+            QTimer.singleShot(timeout_ms, loop.quit)
+            loop.exec()
+            t.stop()
+            return ok[0]
+
+        try:
+            w = BrowserWindow("about:blank")
+            w.show()
+            v = w.current_view()
+            v.setUrl(QUrl(f"http://127.0.0.1:{port}/"))
+            self.assertTrue(wait_until(lambda: v._cef_browser is not None and f":{port}/" in v.url().toString()))
+            b = v._cef_browser
+
+            # Lifecycle compatibility for Addons.freeze_background()
+            w.add_new_tab(QUrl("about:blank"), switch=False)
+            w.addons.freeze_background()
+
+            # 1) Open DevTools panel via open_devtools()
+            w.open_devtools()
+            self.assertFalse(w.devtools_panel.isHidden())
+            self.assertTrue(
+                wait_until(lambda: b.HasDevTools() and w.devtools_panel.dev_view._embedded_hwnd != 0)
+            )
+
+            # 2) Close DevTools
+            w.open_devtools()
+            self.assertTrue(w.devtools_panel.isHidden())
+            self.assertTrue(wait_until(lambda: not b.HasDevTools()))
+            self.assertEqual(w.devtools_panel.dev_view._embedded_hwnd, 0)
+
+            # 3) Reopen DevTools
+            w.open_devtools()
+            self.assertFalse(w.devtools_panel.isHidden())
+            self.assertTrue(
+                wait_until(lambda: b.HasDevTools() and w.devtools_panel.dev_view._embedded_hwnd != 0)
+            )
+
+            # 4) Popout into AveorDevToolsWindow & dock back
+            w._popout_devtools()
+            self.assertEqual(len(w._devtools_windows), 1)
+            dt_win = w._devtools_windows[0]
+            self.assertTrue(wait_until(lambda: b.HasDevTools() and dt_win.dev_view._embedded_hwnd != 0))
+            w._dock_devtools_window(dt_win)
+            self.assertFalse(w.devtools_panel.isHidden())
+            self.assertTrue(
+                wait_until(lambda: b.HasDevTools() and w.devtools_panel.dev_view._embedded_hwnd != 0)
+            )
+            w.open_devtools()
+            w.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

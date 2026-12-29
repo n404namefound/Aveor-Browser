@@ -3,19 +3,22 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+from ctypes import wintypes
 from enum import Enum
 import json
 import math
+import os
 from pathlib import Path
 import sys
 import threading
+import time
 from urllib.parse import quote, unquote, urlparse
 import urllib.request
 
 from cefpython3 import cefpython as cef
 from PySide6.QtCore import QObject, QTimer, QUrl, Qt, Signal
 from PySide6.QtGui import QIcon
-from PySide6.QtWebEngineCore import QWebEngineLoadingInfo, QWebEngineSettings
+from PySide6.QtWebEngineCore import QWebEngineLoadingInfo, QWebEnginePage, QWebEngineSettings
 from PySide6.QtWidgets import QWidget
 
 _ENGINE_INITIALIZED = False
@@ -391,6 +394,10 @@ class CefWebPage(QObject):
         self._settings = CefWebSettingsAdapter()
         self._muted = False
         self._recently_audible = False
+        self._lifecycle_state = QWebEnginePage.LifecycleState.Active
+        self._devtools_target_page = None
+        self._devtools_attach_token = 0
+        self._last_devtools_closed = 0.0
         self._js_seq = 0
         self._js_callbacks: dict[str, object] = {}
         self._pw_raw_submitted.connect(self.passwordSubmitted, Qt.ConnectionType.QueuedConnection)
@@ -441,26 +448,95 @@ class CefWebPage(QObject):
     def setInspectedPage(self, _other) -> None:
         pass
 
-    def setDevToolsPage(self, dev_page) -> None:
+    def lifecycleState(self):
+        return self._lifecycle_state
+
+    def recommendedState(self):
+        return QWebEnginePage.LifecycleState.Active
+
+    def setLifecycleState(self, state) -> None:
+        self._lifecycle_state = state
+
+    def setDevToolsPage(self, dev_page, _retry: int = 0) -> None:
+        if _retry == 0:
+            self._devtools_attach_token += 1
+        token = self._devtools_attach_token
         browser = self._view._cef_browser
-        if browser is None:
-            return
         if dev_page is None:
-            try:
-                browser.CloseDevTools()
-            except Exception:
-                pass
+            prev_page = self._devtools_target_page
+            self._devtools_target_page = None
+            prev_view = getattr(prev_page, "_view", None)
+            if prev_view is not None:
+                prev_view._embedded_hwnd = 0
+            if browser is not None:
+                try:
+                    if browser.HasDevTools():
+                        browser.CloseDevTools()
+                        self._last_devtools_closed = time.monotonic()
+                except Exception:
+                    pass
             return
+
         dev_view = getattr(dev_page, "_view", None)
-        if dev_view is not None:
-            try:
-                hwnd = int(dev_view.winId())
-                if hwnd:
-                    wi = cef.WindowInfo()
-                    wi.SetAsChild(hwnd, [0, 0, max(1, dev_view.width()), max(1, dev_view.height())])
-                    browser.ShowDevTools(window_info=wi)
-            except Exception:
-                pass
+        if dev_view is None:
+            return
+        dev_view._is_devtools_host = True
+        if dev_view._cef_browser is not None:
+            dev_view._close_cef_browser()
+        self._devtools_target_page = dev_page
+
+        if browser is None:
+            if _retry < 25:
+                QTimer.singleShot(
+                    40,
+                    lambda t=token, dp=dev_page, r=_retry + 1: (
+                        self.setDevToolsPage(dp, _retry=r) if self._devtools_attach_token == t else None
+                    ),
+                )
+            return
+
+        try:
+            if browser.HasDevTools():
+                browser.CloseDevTools()
+                self._last_devtools_closed = time.monotonic()
+        except Exception:
+            pass
+        elapsed = time.monotonic() - self._last_devtools_closed
+        if elapsed < 0.12 and _retry < 5:
+            wait_ms = max(30, int((0.12 - elapsed) * 1000))
+            QTimer.singleShot(
+                wait_ms,
+                lambda t=token, dp=dev_page, r=_retry + 1: (
+                    self.setDevToolsPage(dp, _retry=r) if self._devtools_attach_token == t else None
+                ),
+            )
+            return
+        before_hwnds = _find_devtools_hwnds()
+        try:
+            browser.ShowDevTools()
+        except Exception:
+            return
+        self._poll_and_embed_devtools(token, browser, dev_view, before_hwnds, attempt=0)
+
+    def _poll_and_embed_devtools(self, token: int, browser, dev_view: "CefWebView", before_hwnds: set[int], attempt: int) -> None:
+        if token != self._devtools_attach_token or self._view._cef_browser is not browser:
+            return
+        new_hwnds = _find_devtools_hwnds() - before_hwnds
+        if new_hwnds:
+            dt_hwnd = next(iter(new_hwnds))
+            parent_hwnd = int(dev_view.winId())
+            if parent_hwnd:
+                _embed_hwnd(dt_hwnd, parent_hwnd, dev_view.width(), dev_view.height())
+                dev_view._embedded_hwnd = dt_hwnd
+                QTimer.singleShot(50, dev_view._sync_bounds)
+                dev_view.loadProgress.emit(100)
+                dev_view.loadFinished.emit(True)
+            return
+        if attempt < 60:
+            QTimer.singleShot(
+                25,
+                lambda: self._poll_and_embed_devtools(token, browser, dev_view, before_hwnds, attempt + 1),
+            )
 
     def runJavaScript(self, js: str, *args) -> None:
         cb = None
@@ -623,6 +699,66 @@ def _resize_hwnd(hwnd: int, w: int, h: int) -> None:
             pass
 
 
+def _find_devtools_hwnds() -> set[int]:
+    """Return top-level DevTools window HWNDs owned by the current process."""
+    if sys.platform != "win32":
+        return set()
+    found: set[int] = set()
+    pid = os.getpid()
+    user32 = ctypes.windll.user32
+    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+    def _cb(hwnd, _lparam):
+        proc_id = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(proc_id))
+        if proc_id.value == pid:
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length > 0:
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                if buf.value == "DevTools" or buf.value.startswith("DevTools - "):
+                    found.add(int(hwnd))
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    return found
+
+
+def _embed_hwnd(child_hwnd: int, parent_hwnd: int, width: int, height: int) -> None:
+    """Reparent a top-level Win32 window as a borderless WS_CHILD inside parent_hwnd."""
+    if sys.platform != "win32" or not child_hwnd or not parent_hwnd:
+        return
+    user32 = ctypes.windll.user32
+    GWL_STYLE = -16
+    WS_CHILD = 0x40000000
+    WS_VISIBLE = 0x10000000
+    WS_POPUP = 0x80000000
+    WS_CAPTION = 0x00C00000
+    WS_THICKFRAME = 0x00040000
+    WS_MINIMIZEBOX = 0x00020000
+    WS_MAXIMIZEBOX = 0x00010000
+    WS_SYSMENU = 0x00080000
+    SWP_NOZORDER = 0x0004
+    SWP_NOACTIVATE = 0x0010
+    SWP_FRAMECHANGED = 0x0020
+    SWP_SHOWWINDOW = 0x0040
+
+    style = user32.GetWindowLongW(child_hwnd, GWL_STYLE)
+    style = (style & ~(WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)) | WS_CHILD | WS_VISIBLE
+    user32.SetWindowLongW(child_hwnd, GWL_STYLE, style)
+    user32.SetParent(child_hwnd, parent_hwnd)
+    user32.SetWindowPos(
+        child_hwnd,
+        0,
+        0,
+        0,
+        max(1, width),
+        max(1, height),
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+    )
+    user32.MoveWindow(child_hwnd, 0, 0, max(1, width), max(1, height), True)
+
+
 class CefWebView(QWidget):
     """QWidget hosting an embedded CEF browser child HWND."""
 
@@ -649,10 +785,12 @@ class CefWebView(QWidget):
         self._can_go_forward: bool = False
         self._was_loading: bool = False
         self._load_finished_emitted: bool = False
+        self._is_devtools_host: bool = False
+        self._embedded_hwnd: int = 0
         _ACTIVE_VIEWS.add(self)
 
     def _ensure_browser(self) -> None:
-        if self._cef_browser is not None or not is_engine_initialized():
+        if self._is_devtools_host or self._cef_browser is not None or not is_engine_initialized():
             return
         hwnd = int(self.winId())
         if not hwnd:
@@ -676,6 +814,9 @@ class CefWebView(QWidget):
             self._sync_bounds()
 
     def _sync_bounds(self) -> None:
+        if self._embedded_hwnd:
+            _resize_hwnd(self._embedded_hwnd, self.width(), self.height())
+            return
         if self._cef_browser is None:
             return
         try:
@@ -810,8 +951,14 @@ class CefWebView(QWidget):
         QTimer.singleShot(0, lambda i=info: (self.loadFinished.emit(False), self._page.loadingChanged.emit(i)))
 
     def _close_cef_browser(self) -> None:
+        self._embedded_hwnd = 0
         if self._cef_browser is not None:
             b = self._cef_browser
+            try:
+                if b.HasDevTools():
+                    b.CloseDevTools()
+            except Exception:
+                pass
             try:
                 b.ParentWindowWillClose()
             except Exception:
