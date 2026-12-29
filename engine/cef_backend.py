@@ -291,6 +291,18 @@ class CefProfileAdapter(QObject):
     def cachePath(self) -> str:
         return str(self._storage_dir / "cache")
 
+    def listAllPermissions(self) -> list:
+        return []
+
+    def listPermissionsForOrigin(self, _origin) -> list:
+        return []
+
+    def httpUserAgent(self) -> str:
+        return (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
+        )
+
 
 class CefLoadingInfo:
     """Minimal loading error info compatible with BrowserNavigationMixin._on_loading_changed."""
