@@ -437,6 +437,18 @@ class CefWebPage(QObject):
     def url(self) -> QUrl:
         return self._view.url()
 
+    def setUrl(self, url: QUrl) -> None:
+        self._view.setUrl(url)
+
+    def load(self, url: QUrl) -> None:
+        self._view.load(url)
+
+    def setHtml(self, html_text: str, baseUrl: QUrl | None = None) -> None:
+        self._view.setHtml(html_text, baseUrl=baseUrl)
+
+    def title(self) -> str:
+        return self._view.title()
+
     def settings(self) -> CefWebSettingsAdapter:
         return self._settings
 
