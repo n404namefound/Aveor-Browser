@@ -29,67 +29,17 @@ CHANGELOG: list[dict[str, object]] = [
         "version": "1.1.1",
         "date": "2026-12-29",
         "items": [
-            "Безопасность паролей: изоляция в UserWorld + QWebChannel, автозаполнение только по клику и только для HTTPS",
-            "Подтверждение импорта (JSON/ZIP/.aveor) и разрешений Chrome-расширений перед установкой",
-            "Проверка обновлений по Ed25519-подписи и SHA-256, защита аргументов --untrusted-args",
-            "Надёжность данных: атомарная запись, .bak для битых файлов, шифрование AES-256-GCM (PBKDF2 600k) и только DPAPI",
-            "Возвращена песочница Chromium, сборка onedir и установщик Inno Setup без прав администратора",
-            "Удалён Яндекс из поиска и подсказок, отключены подсказки в инкогнито и утечки фавиконок, XML через defusedxml",
-        ],
-        "items_en": [
-            "Password security: UserWorld + QWebChannel isolation, click-only HTTPS autofill",
-            "Confirmation dialogs for imports (JSON/ZIP/.aveor) and Chrome extension permissions",
-            "Signed updates via Ed25519 + SHA-256 and --untrusted-args isolation",
-            "Data safety: atomic writes, .bak backups for corrupt files, AES-256-GCM (600k PBKDF2), DPAPI-only local vault",
-            "Chromium sandbox restored, onedir build, and per-user Inno Setup installer",
-            "Removed Yandex from search/suggestions, disabled incognito suggestions & favicon leaks, defusedxml XML parsing",
-        ],
-    },
-    {
-        "version": "1.1.0",
-        "date": "2026-12-28",
-        "items": [
-            "Клонирование вкладок (Ctrl+Shift+D), история закрытых окон (Ctrl+Alt+N) и восстановление после сбоя",
-            "Плавающий режим окна (Ctrl+Alt+F) и drag-and-drop вкладок, ссылок и файлов",
-            "Менеджер паролей (DPAPI/PBKDF2), правила для доменов и политики разрешений по умолчанию",
-            "Резервное копирование профиля (.zip) и зашифрованная синхронизация (.aveor)",
-            "Автоматизация действий, планировщик сайтов, статистика и диагностика системы",
-            "Конструктор интерфейса, локализация RU/EN и пасхалки/команды поиска",
-            "Исправление Google 429 (/sorry/index) и совместимости запуска на других ПК",
-        ],
-    },
-    {
-        "version": "1.0.0",
-        "date": "2026-12-27",
-        "items": [
-            "Первый стабильный релиз Aveor Browser с поисковиком Zenit",
-            "Оверлеи Настроек, Истории и Загрузок поверх активной вкладки",
-            "Встроенный DevTools в стиле Aveor, AdBlock и расширения",
+            "Обновление безопасности, стабильности и производительности",
         ],
     },
 ]
 
 CHANGELOG_EN: list[dict[str, object]] = [
     {
-        "version": "1.1.0",
-        "date": "2026-12-28",
+        "version": "1.1.1",
+        "date": "2026-12-29",
         "items": [
-            "Tab cloning (Ctrl+Shift+D), closed windows history (Ctrl+Alt+N) and crash recovery",
-            "Floating window mode (Ctrl+Alt+F) and drag-and-drop for tabs, links and files",
-            "Password manager (DPAPI/PBKDF2), domain rules and default permission policies",
-            "Profile backup (.zip) and encrypted sync bundle (.aveor)",
-            "Action automation macros, site scheduler, statistics and diagnostics",
-            "UI Builder with live preview, RU/EN localization and search commands",
-            "Fix Google 429 (/sorry/index) fallback and cross-PC startup compatibility",
-        ],
-    },
-    {
-        "version": "1.0.0",
-        "date": "2026-12-27",
-        "items": [
-            "First stable Aveor Browser release with built-in Zenit search",
-            "In-tab overlays for Settings, History and Downloads",
-            "Aveor-themed DevTools, AdBlock and userscript extensions",
+            "Security, stability, and performance update",
         ],
     },
 ]
