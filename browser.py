@@ -1,7 +1,6 @@
 import json
 import os
 import re
-import shutil
 import sys
 import traceback
 from datetime import datetime
@@ -20,7 +19,6 @@ from PySide6.QtCore import (
     QThread,
     QTimer,
     QUrl,
-    QUrlQuery,
     Signal,
     Slot,
 )
@@ -42,12 +40,10 @@ from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QInputDialog,
     QLabel,
     QLineEdit,
-    QListWidget,
     QListWidgetItem,
     QMainWindow,
     QMenu,
@@ -62,7 +58,6 @@ from PySide6.QtWidgets import (
 
 from addons import Addons
 from chrome_extensions import enable_extensions
-from config import PROFILE_RESET_MARKER_NAME
 from config import (
     NEWTAB_WALLPAPERS,
     SEARCH_ENGINES,
@@ -75,11 +70,11 @@ from config import (
 import config as app_config
 from downloads_dialog import DownloadsDialog
 from extensions import ExtensionManager
-from history_dialog import HistoryDialog, HistoryPageWidget
+from history_dialog import HistoryPageWidget
 from i18n import tr, translate_ui_text
 from power_tools import APP_VERSION, AutomationManager, SiteScheduler, StatsManager
 from security_data import DomainRulesManager, PasswordManager, format_https_origin, normalize_https_origin
-from settings_dialog import OnboardingDialog, OnboardingPageWidget, SettingsDialog, SettingsPageWidget
+from settings_dialog import OnboardingPageWidget, SettingsPageWidget
 from suggestions import HistoryManager, SuggestWorker, get_cached_suggestions
 from zenit_search import (
     build_local_payload,
@@ -3252,16 +3247,12 @@ class BrowserWindow(QMainWindow):
         if self.config.search_engine in SEARCH_ENGINES and self.config.search_engine != "Zenit":
             return QUrl(SEARCH_ENGINES[self.config.search_engine].format(query=quote_plus(query)))
         backend = getattr(self.config, "zenit_backend", "auto")
-        if backend == "yandex" and not self.config.yandex_to_google:
-            return QUrl(zenit_backend_url(query, "yandex"))
         if backend == "duckduckgo":
             return QUrl(zenit_backend_url(query, "duckduckgo"))
         return QUrl(zenit_backend_url(query, "google"))
 
     def _search_url(self, query: str, page: QWebEnginePage | None = None) -> QUrl:
         backend = getattr(self.config, "zenit_backend", "auto")
-        if backend == "auto" and self.config.yandex_to_google:
-            backend = "google"
         if page is not None:
             self._zenit_queries[page] = query
         ext = zenit_backend_url(query, backend)
@@ -3313,7 +3304,7 @@ class BrowserWindow(QMainWindow):
         host = url.host().lower()
         return any(
             host == d or host.endswith("." + d)
-            for d in ("ya.ru", "yandex.ru", "yandex.com", "google.com", "google.ru", "duckduckgo.com")
+            for d in ("google.com", "google.ru", "duckduckgo.com")
         )
 
     def _is_zenit_google_active(self, page: QWebEnginePage, url: QUrl) -> bool:
@@ -3438,6 +3429,10 @@ class BrowserWindow(QMainWindow):
         if not q:
             self._update_local_suggestions("")
             return
+        if self.incognito:
+            self._suggest_timer.stop()
+            self._update_local_suggestions(q)
+            return
         cached = get_cached_suggestions(q, self.config.search_engine)
         if cached is not None:
             self._update_local_suggestions(q, cached)
@@ -3519,6 +3514,8 @@ class BrowserWindow(QMainWindow):
             self.suggest_popup.hide()
 
     def _spawn_suggest_worker(self, query: str, engine: str, callback):
+        if self.incognito:
+            return
         worker = SuggestWorker(query, engine, self)
         self._active_workers.append(worker)
         worker.results_ready.connect(callback)
@@ -3531,6 +3528,8 @@ class BrowserWindow(QMainWindow):
         worker.start()
 
     def _fetch_suggestions(self):
+        if self.incognito:
+            return
         q = self.url_bar.text().strip()
         if not q:
             return

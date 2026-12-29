@@ -89,28 +89,6 @@ class Addons(QObject):
         if text:
             view.load(QUrl("https://www.google.com/search?q=" + quote_plus(text)))
 
-    def redirect_yandex(self):
-        view = self.window.current_view()
-        if view is None or not self.window.config.yandex_to_google:
-            return
-        url = view.url()
-        page = view.page()
-        if (
-            page in getattr(self.window, "_zenit_queries", {})
-            and getattr(self.window.config, "zenit_backend", "auto") == "auto"
-        ):
-            return
-        if url.host().endswith(("yandex.ru", "ya.ru", "yandex.com")) and url.path().startswith("/search"):
-            url_str = url.toString()
-            now = time.monotonic()
-            prev = self._redirected_urls.get(page)
-            if prev and prev[0] == url_str and now - prev[1] < 5.0:
-                return
-            text = QUrlQuery(url).queryItemValue("text")
-            if text:
-                self._redirected_urls[page] = (url_str, now)
-                view.load(QUrl("https://www.google.com/search?q=" + quote_plus(text)))
-
     def _reposition_store_button(self):
         self.button.adjustSize()
         self.button.move(
@@ -120,7 +98,6 @@ class Addons(QObject):
         self.button.raise_()
 
     def tick(self):
-        self.redirect_yandex()
         self.freeze_background()
         view = self.window.current_view()
         match = STORE.match(view.url().toString()) if view and self.manager else None

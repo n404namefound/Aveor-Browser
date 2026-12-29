@@ -50,7 +50,6 @@ from extensions import ExtensionManager
 from i18n import tr, translate_ui_text
 from power_tools import (
     APP_VERSION,
-    CHANGELOG,
     AutomationManager,
     SiteScheduler,
     StatsManager,
@@ -1276,10 +1275,6 @@ class SettingsPageWidget(QWidget):
         self.combo_zenit_backend.setCurrentIndex(max(0, idx_zb))
         r_zb.addWidget(self.combo_zenit_backend, 1)
         c_lay.addLayout(r_zb)
-
-        self.chk_yandex_redirect = QCheckBox("Перенаправлять поиск с Яндекса в активный поиск / Google (Ctrl+Shift+G для активной)")
-        self.chk_yandex_redirect.setChecked(self.config.yandex_to_google)
-        c_lay.addWidget(self.chk_yandex_redirect)
         lay.addWidget(card)
         lay.addStretch(1)
         return page
@@ -2943,7 +2938,6 @@ class SettingsPageWidget(QWidget):
         self.config.home_url = self.edit_home.text().strip()
         self.config.search_engine = self.combo_search.currentText()
         self.config.zenit_backend = self.combo_zenit_backend.currentData() or "auto"
-        self.config.yandex_to_google = self.chk_yandex_redirect.isChecked()
         self.config.performance_mode = self.combo_perf.currentData()
         self.config.tab_sleep_seconds = int(self.combo_sleep.currentData() or 0)
         self.config.hardware_acceleration = self.chk_hw_accel.isChecked()
@@ -3426,7 +3420,7 @@ class OnboardingPageWidget(QWidget):
         self._search_btns: dict[str, HoverOptionButton] = {}
         sg = QGridLayout()
         sg.setSpacing(8)
-        engines = ("Zenit", "Google", "Yandex", "DuckDuckGo")
+        engines = ("Zenit", "Google", "DuckDuckGo", "Bing")
         for idx, eng in enumerate(engines):
             title = "Zenit (встроенный)" if eng == "Zenit" else eng
             b = self._make_hover_btn(
@@ -3468,10 +3462,6 @@ class OnboardingPageWidget(QWidget):
         custom_wp_row.addWidget(btn_clear_wp)
         custom_wp_row.addStretch(1)
         lay.addLayout(custom_wp_row)
-
-        self.chk_yandex_to_google = QCheckBox("Перенаправлять поиск Яндекса в Google / активный поиск", card)
-        self.chk_yandex_to_google.setChecked(self.config.yandex_to_google)
-        lay.addWidget(self.chk_yandex_to_google)
         lay.addStretch(1)
         self._sync_step3_checks()
         return card
@@ -3743,7 +3733,6 @@ class OnboardingPageWidget(QWidget):
                 self.config.search_engine = self.combo_search.currentText()
                 self.config.newtab_wallpaper = self._sel_wallpaper
                 self.config.newtab_bg_image = self._sel_bg_image
-                self.config.yandex_to_google = self.chk_yandex_to_google.isChecked()
             if 4 not in self._skipped_steps:
                 ws = [
                     self.ws_list.item(i).text().strip()

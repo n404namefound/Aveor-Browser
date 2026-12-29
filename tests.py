@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs
 
-from PySide6.QtCore import QEventLoop, QMimeData, QObject, QPoint, Qt, QTimer, QUrl, QUrlQuery
+from PySide6.QtCore import QEventLoop, QMimeData, QObject, QPoint, Qt, QTimer, QUrl
 from PySide6.QtTest import QTest
 from PySide6.QtWebEngineCore import (
     QWebEngineCertificateError,
@@ -614,13 +614,13 @@ class BrowserTests(unittest.TestCase):
         wiz._skip_step()  # skip language step
         wiz._skip_step()  # skip theme step
         wiz._next_or_finish()  # accept default layout
-        wiz.combo_search.setCurrentText("Yandex")
+        wiz.combo_search.setCurrentText("DuckDuckGo")
         wiz._next_or_finish()  # accept search
         wiz.edit_ws.setText("Проекты")
         wiz._add_ws()
         wiz._next_or_finish()  # finish
         self.assertTrue(w.config.setup_completed)
-        self.assertEqual(w.config.search_engine, "Yandex")
+        self.assertEqual(w.config.search_engine, "DuckDuckGo")
         self.assertIn("Проекты", w.config.workspaces)
         w.close()
         APP.processEvents()
@@ -1156,7 +1156,6 @@ class BrowserTests(unittest.TestCase):
             ):
                 # Default fallback when online Zenit sources fail opens Google SERP
                 w.config.zenit_backend = "local"
-                w.config.yandex_to_google = False
                 load_ok_history.clear()
                 w.url_bar.setText("новости науки")
                 w._on_url_entered()
@@ -1167,25 +1166,13 @@ class BrowserTests(unittest.TestCase):
                     "новости науки",
                 )
 
-                # Explicit Yandex search_engine fallback opens yandex.ru cleanly
+                # Explicit DuckDuckGo search_engine fallback opens duckduckgo.com cleanly
                 captured_external.clear()
-                w.config.search_engine = "Yandex"
+                w.config.search_engine = "DuckDuckGo"
                 w.navigate_to("aveor://search?q=%D0%BF%D0%BE%D0%B3%D0%BE%D0%B4%D0%B0")
                 self.assertTrue(wait_until(lambda: len(captured_external) >= 1))
-                self.assertEqual(captured_external[-1].host(), "yandex.ru")
+                self.assertEqual(captured_external[-1].host(), "duckduckgo.com")
                 w.config.search_engine = "Zenit"
-
-                # With yandex_to_google=True, fallback opens Google SERP cleanly
-                captured_external.clear()
-                w.config.yandex_to_google = True
-                w.url_bar.setText("python asyncio")
-                w._on_url_entered()
-                self.assertTrue(wait_until(lambda: len(captured_external) >= 1))
-                self.assertEqual(captured_external[-1].host(), "www.google.com")
-                self.assertEqual(
-                    parse_qs(captured_external[-1].query(QUrl.ComponentFormattingOption.FullyEncoded)).get("q", [""])[0],
-                    "python asyncio",
-                )
 
                 # Pure math expression stays on search.html even if Wiki/DDG fail
                 captured_external.clear()
@@ -1590,7 +1577,7 @@ class BrowserTests(unittest.TestCase):
         plain_sync = json.dumps({"version": 1, "config": {}, "passwords": [], "domain_rules": {}}).encode("utf-8")
         comp = zlib.compress(plain_sync)
         stream = security_data._keystream(enc_key, len(comp))
-        ct = bytes(a ^ b for a, b in zip(comp, stream))
+        ct = bytes(a ^ b for a, b in zip(comp, stream, strict=True))
         body = b"AVEOR_ENC_V1" + salt + ct
         tag = hmac.new(mac_key, body, hashlib.sha256).digest()
         v1_sync_file = td / "legacy.aveor"
@@ -1604,7 +1591,7 @@ class BrowserTests(unittest.TestCase):
         locl_salt = b"\x22" * 16
         lk_enc, lk_mac = security_data._derive_keys(security_data._local_machine_secret(), locl_salt)
         locl_plain = json.dumps([{"domain": "old.example", "username": "u", "password": "p"}]).encode("utf-8")
-        locl_ct = bytes(a ^ b for a, b in zip(locl_plain, security_data._keystream(lk_enc, len(locl_plain))))
+        locl_ct = bytes(a ^ b for a, b in zip(locl_plain, security_data._keystream(lk_enc, len(locl_plain)), strict=True))
         locl_body = b"AVEOR_ENC_V1" + locl_salt + locl_ct
         locl_tag = hmac.new(lk_mac, locl_body, hashlib.sha256).digest()
         locl_path = td / "locl_pw.aveor"
@@ -1643,6 +1630,45 @@ class BrowserTests(unittest.TestCase):
         self.assertFalse(sm_path.exists())
         sm.flush()
         self.assertTrue(sm_path.exists())
+
+    def test_stage6_yandex_removed_and_privacy(self):
+        import extensions
+        import suggestions
+
+        td = Path(self._tmp.name)
+
+        # 1) Legacy Yandex config resets to Zenit on load
+        legacy_cfg = td / "legacy_yandex_cfg.json"
+        legacy_cfg.write_text(json.dumps({"search_engine": "Yandex", "zenit_backend": "yandex"}), encoding="utf-8")
+        loaded = BrowserConfig.load(legacy_cfg)
+        self.assertEqual(loaded.search_engine, "Zenit")
+        self.assertEqual(loaded.zenit_backend, "auto")
+        self.assertNotIn("Yandex", config.SEARCH_ENGINES)
+        self.assertNotIn("yandex", config.ZENIT_BACKENDS)
+
+        # 2) AdBlock still blocks Yandex trackers
+        self.assertIn("an.yandex.ru", extensions.AD_HOSTS_SET)
+        self.assertIn("mc.yandex.ru", extensions.AD_HOSTS_SET)
+        self.assertIn("adfox.ru", extensions.AD_HOSTS_SET)
+
+        # 3) suggestions.py never calls Yandex even when Google fails
+        called_urls: list[str] = []
+        with patch.object(suggestions, "_fetch_opensearch_list", side_effect=lambda u: called_urls.append(u) or []):
+            suggestions.fetch_search_suggestions("aveor test", engine="Google")
+        self.assertTrue(all("yandex" not in u for u in called_urls))
+
+        # 4) Incognito never spawns web suggest workers
+        w_inc = BrowserWindow("about:blank", incognito=True)
+        with patch.object(w_inc, "_spawn_suggest_worker") as spy_spawn:
+            w_inc._on_url_edited("secret query")
+            w_inc._fetch_suggestions()
+            spy_spawn.assert_not_called()
+        w_inc.close()
+
+        # 5) newtab.html has no google.com/s2/favicons or Yandex
+        nt_html = (Path(__file__).resolve().parent / "newtab.html").read_text(encoding="utf-8")
+        self.assertNotIn("google.com/s2/favicons", nt_html)
+        self.assertNotIn("Yandex", nt_html)
 
     def test_block3_block4_power_tools_ui_builder_and_i18n(self):
         from datetime import datetime

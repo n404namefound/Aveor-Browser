@@ -46,12 +46,11 @@ def fetch_search_suggestions(query: str, engine: str = "Google", limit: int = 7)
     encoded = quote_plus(q)
     endpoints = {
         "Google": f"https://suggestqueries.google.com/complete/search?client=firefox&hl=ru&q={encoded}",
-        "Yandex": f"https://suggest.yandex.ru/suggest-ff.cgi?part={encoded}",
         "DuckDuckGo": f"https://duckduckgo.com/ac/?q={encoded}&type=list",
     }
 
     order = []
-    for candidate in (engine, "Google", "Yandex", "DuckDuckGo"):
+    for candidate in (engine, "Google", "DuckDuckGo"):
         if candidate in endpoints and candidate not in order:
             order.append(candidate)
 

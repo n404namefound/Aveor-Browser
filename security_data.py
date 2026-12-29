@@ -1,7 +1,6 @@
 """Менеджер паролей, правила доменов, резервное копирование профиля и зашифрованная синхронизация Aveor."""
 from __future__ import annotations
 
-import base64
 import ctypes
 from ctypes import wintypes
 from datetime import datetime
@@ -120,7 +119,7 @@ def _decrypt_v1(blob: bytes, password: str) -> bytes:
     if not hmac.compare_digest(tag, expected):
         raise ValueError("Неверный пароль или повреждённый файл")
     stream = _keystream(enc_key, len(ct))
-    return bytes(a ^ b for a, b in zip(ct, stream))
+    return bytes(a ^ b for a, b in zip(ct, stream, strict=True))
 
 
 def decrypt_bytes_with_password(blob: bytes, password: str) -> bytes:

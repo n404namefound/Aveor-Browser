@@ -6,7 +6,7 @@ import math
 import operator
 import re
 import urllib.request
-import xml.etree.ElementTree as ET
+import defusedxml.ElementTree as ET
 from typing import Any
 from urllib.parse import quote_plus
 
@@ -102,8 +102,6 @@ def zenit_backend_url(query: str, backend: str) -> str | None:
     enc = quote_plus(query.strip())
     if backend in ("auto", "google"):
         return f"https://www.google.com/search?q={enc}"
-    if backend == "yandex":
-        return f"https://ya.ru/search/?text={enc}"
     if backend == "duckduckgo":
         return f"https://duckduckgo.com/?q={enc}"
     return None
@@ -233,7 +231,6 @@ def build_local_payload(
         "color": try_parse_color(q),
         "local": local_matches,
         "engines": [
-            {"name": "Яндекс", "url": f"https://ya.ru/search/?text={enc}"},
             {"name": "Google", "url": f"https://www.google.com/search?q={enc}"},
             {"name": "DuckDuckGo", "url": f"https://duckduckgo.com/?q={enc}"},
             {"name": "GitHub", "url": f"https://github.com/search?q={enc}"},

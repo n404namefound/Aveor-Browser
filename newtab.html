@@ -562,7 +562,6 @@
       "Zenit": "aveor://search?q=",
       "Google": "https://www.google.com/search?q=",
       "DuckDuckGo": "https://duckduckgo.com/?q=",
-      "Yandex": "https://yandex.ru/search/?text=",
       "Bing": "https://www.bing.com/search?q=",
       "Brave": "https://search.brave.com/search?q="
     };
@@ -739,9 +738,6 @@
         a.innerHTML = `
           <div class="link-tile">
             <span></span>
-            <img style="display:none"
-                 src="https://www.google.com/s2/favicons?domain=${encodeURIComponent(host)}&sz=64"
-                 onload="if(this.naturalWidth>1){this.style.display='block';this.previousElementSibling.style.display='none';}" />
           </div>
           <button type="button" class="link-del" title="Удалить">×</button>
           <span class="link-label"></span>

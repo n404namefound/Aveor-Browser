@@ -1,6 +1,5 @@
 import ctypes
 import sys
-from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QSize, Qt
 from PySide6.QtGui import QFontDatabase, QIcon, QPainter, QPixmap

@@ -163,7 +163,7 @@ class ChromeExtensionsCard(QFrame):
         lay.addWidget(self.status)
 
         if self.manager is None:
-            self.status.setText("Нужен PySide6 6.10 или новее: запусти update.bat")
+            self.status.setText("Нужен PySide6 6.10 или новее (pip install --upgrade PySide6)")
             return
         self.manager.installFinished.connect(self._installed)
         self.manager.uninstallFinished.connect(lambda _info: self._refresh())
@@ -187,7 +187,8 @@ class ChromeExtensionsCard(QFrame):
     def _installed(self, info):
         if info is not None and info.isInstalled():
             self.status.setText(f"Установлено: {info.name()}")
-            QTimer.singleShot(500, lambda ext_id=info.id(): self._enable(ext_id))
+            ext_id = info.id()
+            QTimer.singleShot(500, lambda eid=ext_id: self._enable(eid))
         else:
             err = info.error() if info is not None else "ошибка установки"
             self.status.setText(f"Не получилось: {err}")
@@ -209,8 +210,8 @@ class ChromeExtensionsCard(QFrame):
         installed = [info for info in infos if info.isInstalled()]
         if broken_bindings and not installed:
             self.status.setText(
-                "В текущей версии PySide6 (6.10.2) список Chrome-расширений недоступен из-за ошибки биндингов. "
-                "Используйте встроенные JS-расширения выше или обновите PySide6 через update.bat."
+                "В текущей версии PySide6 список Chrome-расширений недоступен из-за ошибки биндингов. "
+                "Используйте встроенные JS-расширения выше или обновите PySide6."
             )
             return
         for info in installed:
@@ -222,7 +223,8 @@ class ChromeExtensionsCard(QFrame):
             if not url.isEmpty():
                 open_btn = QPushButton("Открыть")
                 open_btn.setObjectName("EssentialTile")
-                open_btn.clicked.connect(lambda _=False, u=QUrl(url): self._popup(u))
+                target_url = QUrl(url)
+                open_btn.clicked.connect(lambda _=False, u=target_url: self._popup(u))
                 line.addWidget(open_btn)
             remove = QPushButton("Удалить")
             remove.setObjectName("DangerButton")
@@ -244,9 +246,9 @@ class ChromeExtensionsCard(QFrame):
         txt = self.status.text()
         if "PySide6" in txt:
             self.status.setText(
-                "In this PySide6 (6.10.2) build, Chrome extension listing is unavailable due to binding issues. "
-                "Use the built-in JS extensions above or update PySide6 via update.bat."
+                "In this PySide6 build, Chrome extension listing is unavailable due to binding issues. "
+                "Use the built-in JS extensions above or upgrade PySide6."
                 if is_en
-                else "В текущей версии PySide6 (6.10.2) список Chrome-расширений недоступен из-за ошибки биндингов. "
-                "Используйте встроенные JS-расширения выше или обновите PySide6 через update.bat."
+                else "В текущей версии PySide6 список Chrome-расширений недоступен из-за ошибки биндингов. "
+                "Используйте встроенные JS-расширения выше или обновите PySide6."
             )

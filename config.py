@@ -99,7 +99,6 @@ SEARCH_ENGINES = {
     "Zenit": "aveor://search?q={query}",
     "Google": "https://www.google.com/search?q={query}",
     "DuckDuckGo": "https://duckduckgo.com/?q={query}",
-    "Yandex": "https://yandex.ru/search/?text={query}",
     "Bing": "https://www.bing.com/search?q={query}",
     "Brave": "https://search.brave.com/search?q={query}",
 }
@@ -132,7 +131,6 @@ PERFORMANCE_MODES = {
 ZENIT_BACKENDS = {
     "auto": "Zenit поверх Google (живые ответы Google с резервом)",
     "google": "Zenit поверх Google (всегда через Google)",
-    "yandex": "Яндекс + панель Zenit",
     "duckduckgo": "На базе DuckDuckGo",
     "local": "Локальная справка Zenit (Википедия + калькулятор)",
 }
@@ -171,7 +169,6 @@ class BrowserConfig:
         ]
     )
     ui_version: int = 3
-    yandex_to_google: bool = False
     newtab_wallpaper: str = "aurora"
     newtab_bg_color: str = ""
     newtab_bg_image: str = ""
