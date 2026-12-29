@@ -23,6 +23,9 @@ datas = [
 
 hiddenimports = [
     "addons",
+    "browser_navigation",
+    "browser_sessions",
+    "browser_tabs",
     "chrome_extensions",
     "config",
     "downloads_dialog",
