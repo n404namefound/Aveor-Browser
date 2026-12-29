@@ -1,14 +1,13 @@
 from dataclasses import dataclass
 from pathlib import Path
 import threading
-from typing import Callable
+from typing import Any, Callable
+from urllib.parse import urlparse
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWebEngineCore import (
     QWebEngineProfile,
     QWebEngineScript,
-    QWebEngineUrlRequestInfo,
-    QWebEngineUrlRequestInterceptor,
 )
 
 import config as app_config
@@ -181,7 +180,7 @@ BUILTIN_EXTENSIONS = {
 }
 
 
-class AdBlockInterceptor(QWebEngineUrlRequestInterceptor):
+class AdBlockInterceptor(QObject):
     """Network-level ad/tracker blocker with per-site whitelist and thread-safe GUI signal."""
 
     request_blocked = Signal(str, str)
@@ -218,16 +217,15 @@ class AdBlockInterceptor(QWebEngineUrlRequestInterceptor):
             idx = host.find(".", idx + 1)
         return False
 
-    def interceptRequest(self, info: QWebEngineUrlRequestInfo):
+    def should_block_url(self, request_url: str, first_party_url: str = "") -> bool:
         if not self.enabled:
-            return
-        req_host = info.requestUrl().host().lower()
+            return False
+        req_host = (urlparse(request_url).hostname or "").lower()
         if not req_host or not self._host_matches_ad(req_host):
-            return
-        first_party = info.firstPartyUrl().host().lower()
+            return False
+        first_party = (urlparse(first_party_url).hostname or "").lower()
         if first_party and self._is_whitelisted(first_party):
-            return
-        info.block(True)
+            return False
         site_key = first_party or req_host
         with self._lock:
             self.total_blocked += 1
@@ -236,6 +234,13 @@ class AdBlockInterceptor(QWebEngineUrlRequestInterceptor):
             self.request_blocked.emit(site_key, req_host)
         except RuntimeError:
             pass
+        return True
+
+    def interceptRequest(self, info: Any):
+        req_url = info.requestUrl().toString() if hasattr(info, "requestUrl") else ""
+        first_party = info.firstPartyUrl().toString() if hasattr(info, "firstPartyUrl") else ""
+        if self.should_block_url(req_url, first_party):
+            info.block(True)
 
 
 class ExtensionManager:

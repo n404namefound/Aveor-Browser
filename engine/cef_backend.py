@@ -450,6 +450,25 @@ class _CefClientHandler:
     def OnBeforeClose(self, browser=None, **_kwargs) -> None:
         self._view._cef_browser = None
 
+    def OnBeforeResourceLoad(self, browser=None, frame=None, request=None, **_kwargs) -> bool:
+        profile = self._view._page.profile()
+        interceptor = getattr(profile, "_interceptor", None) if profile is not None else None
+        if interceptor is not None and request is not None and hasattr(interceptor, "should_block_url"):
+            req_url = request.GetUrl() or ""
+            first_party = ""
+            try:
+                first_party = request.GetFirstPartyForCookies() or ""
+            except Exception:
+                first_party = ""
+            if not first_party and browser is not None:
+                try:
+                    first_party = browser.GetUrl() or ""
+                except Exception:
+                    first_party = ""
+            if interceptor.should_block_url(req_url, first_party):
+                return True
+        return False
+
 
 def _resize_hwnd(hwnd: int, w: int, h: int) -> None:
     if sys.platform == "win32" and hwnd:
