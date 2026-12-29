@@ -1,0 +1,527 @@
+"""CEF (cefpython3 147+) backend wrapped behind Qt widgets and signals for Aveor UI."""
+from __future__ import annotations
+
+import atexit
+import ctypes
+import math
+from pathlib import Path
+import sys
+from urllib.parse import quote
+
+from cefpython3 import cefpython as cef
+from PySide6.QtCore import QObject, QTimer, QUrl, Qt, Signal
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import QWidget
+
+_ENGINE_INITIALIZED = False
+_ENGINE_SHUTDOWN = False
+_PUMP_TIMER: QTimer | None = None
+_ACTIVE_VIEWS: set["CefWebView"] = set()
+
+
+def is_engine_initialized() -> bool:
+    return _ENGINE_INITIALIZED and not _ENGINE_SHUTDOWN
+
+
+def init_engine(
+    cache_dir: Path,
+    *,
+    safe_mode: bool = False,
+    no_sandbox: bool = False,
+    proxy: str = "",
+    hardware_acceleration: bool = True,
+) -> None:
+    """Initialize CEF once for the process; keeps Chromium sandbox enabled unless no_sandbox=True."""
+    global _ENGINE_INITIALIZED, _ENGINE_SHUTDOWN
+    if _ENGINE_INITIALIZED:
+        return
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    settings: dict[str, object] = {
+        "root_cache_path": str(cache_dir),
+        "persist_session_cookies": True,
+    }
+    switches: dict[str, str] = {
+        "autoplay-policy": "no-user-gesture-required",
+    }
+    if safe_mode or not hardware_acceleration:
+        switches["disable-gpu"] = ""
+        switches["disable-gpu-compositing"] = ""
+    if safe_mode:
+        switches["disable-d3d11"] = ""
+    if no_sandbox:
+        switches["no-sandbox"] = ""
+    if proxy and proxy.strip():
+        switches["proxy-server"] = proxy.strip()
+
+    sys.excepthook = cef.ExceptHook
+    cef.Initialize(settings=settings, switches=switches)
+    _ENGINE_INITIALIZED = True
+    _ENGINE_SHUTDOWN = False
+    atexit.register(shutdown_engine)
+
+
+def process_engine_events() -> None:
+    if _ENGINE_INITIALIZED and not _ENGINE_SHUTDOWN:
+        cef.MessageLoopWork()
+
+
+def start_message_loop_pump(interval_ms: int = 10) -> None:
+    global _PUMP_TIMER
+    if _PUMP_TIMER is None:
+        _PUMP_TIMER = QTimer()
+        _PUMP_TIMER.timeout.connect(process_engine_events)
+    if not _PUMP_TIMER.isActive():
+        _PUMP_TIMER.start(interval_ms)
+
+
+def stop_message_loop_pump() -> None:
+    if _PUMP_TIMER is not None and _PUMP_TIMER.isActive():
+        _PUMP_TIMER.stop()
+
+
+def shutdown_engine() -> None:
+    global _ENGINE_SHUTDOWN
+    if not _ENGINE_INITIALIZED or _ENGINE_SHUTDOWN:
+        return
+    _ENGINE_SHUTDOWN = True
+    stop_message_loop_pump()
+    for view in list(_ACTIVE_VIEWS):
+        try:
+            view._close_cef_browser()
+        except Exception:
+            pass
+    _ACTIVE_VIEWS.clear()
+    try:
+        cef.Shutdown()
+    except Exception:
+        pass
+
+
+def clear_browsing_data() -> None:
+    """Clear global CEF cookies if engine is initialized."""
+    if not is_engine_initialized():
+        return
+    try:
+        mgr = cef.CookieManager.GetGlobalManager()
+        if mgr is not None:
+            mgr.DeleteCookies("", "")
+    except Exception:
+        pass
+
+
+class CefHistoryAdapter:
+    """Minimal history adapter matching canGoBack/canGoForward."""
+
+    def __init__(self, view: "CefWebView"):
+        self._view = view
+
+    def canGoBack(self) -> bool:
+        return self._view._can_go_back
+
+    def canGoForward(self) -> bool:
+        return self._view._can_go_forward
+
+
+class CefWebSettingsAdapter:
+    """Stores per-view WebAttribute flags for UI compatibility."""
+
+    def __init__(self):
+        self._attrs: dict[object, bool] = {}
+
+    def setAttribute(self, attr: object, on: bool) -> None:
+        self._attrs[attr] = bool(on)
+
+    def testAttribute(self, attr: object) -> bool:
+        return self._attrs.get(attr, True)
+
+
+class _CefScriptsAdapter:
+    def clear(self) -> None:
+        pass
+
+    def insert(self, _script) -> None:
+        pass
+
+
+class CefProfileAdapter:
+    """Lightweight profile adapter replacing QWebEngineProfile when running on CEF."""
+
+    def __init__(self, storage_dir: Path, incognito: bool = False):
+        self._storage_dir = storage_dir
+        self._incognito = incognito
+        self._settings = CefWebSettingsAdapter()
+        self._scripts = _CefScriptsAdapter()
+        self._interceptor = None
+
+    def settings(self) -> CefWebSettingsAdapter:
+        return self._settings
+
+    def scripts(self) -> _CefScriptsAdapter:
+        return self._scripts
+
+    def setUrlRequestInterceptor(self, interceptor) -> None:
+        self._interceptor = interceptor
+
+    def clearHttpCache(self) -> None:
+        pass
+
+    def cookieStore(self):
+        return None
+
+    def setHttpCacheMaximumSize(self, _size: int) -> None:
+        pass
+
+    def isOffTheRecord(self) -> bool:
+        return self._incognito
+
+    def persistentStoragePath(self) -> str:
+        return str(self._storage_dir / "storage")
+
+    def cachePath(self) -> str:
+        return str(self._storage_dir / "cache")
+
+
+class CefLoadingInfo:
+    """Minimal loading error info compatible with BrowserNavigationMixin._on_loading_changed."""
+
+    class Status:
+        LoadStartedStatus = 0
+        LoadSucceededStatus = 2
+        LoadFailedStatus = 3
+
+    def __init__(self, status: int, url: QUrl, error_code: int = 0, error_str: str = ""):
+        self._status = status
+        self._url = url
+        self._error_code = error_code
+        self._error_str = error_str
+
+    def status(self) -> int:
+        return self._status
+
+    def url(self) -> QUrl:
+        return self._url
+
+    def isDownload(self) -> bool:
+        return False
+
+    def errorCode(self) -> int:
+        return self._error_code
+
+    def errorString(self) -> str:
+        return self._error_str
+
+    def errorDomain(self) -> int:
+        return 0
+
+
+class _FullscreenRequest:
+    def __init__(self, toggle_on: bool):
+        self._on = toggle_on
+
+    def toggleOn(self) -> bool:
+        return self._on
+
+    def accept(self) -> None:
+        pass
+
+
+class CefWebPage(QObject):
+    """Page abstraction over a CEF browser instance."""
+
+    fullScreenRequested = Signal(object)
+    permissionRequested = Signal(object)
+    newWindowRequested = Signal(object)
+    certificateError = Signal(object)
+    loadingChanged = Signal(object)
+    renderProcessTerminated = Signal(int, int)
+    linkHovered = Signal(str)
+    recentlyAudibleChanged = Signal(bool)
+
+    def __init__(self, view: "CefWebView"):
+        super().__init__(view)
+        self._view = view
+        self._settings = CefWebSettingsAdapter()
+        self._muted = False
+
+    def url(self) -> QUrl:
+        return self._view.url()
+
+    def settings(self) -> CefWebSettingsAdapter:
+        return self._settings
+
+    def isAudioMuted(self) -> bool:
+        return self._muted
+
+    def setAudioMuted(self, muted: bool) -> None:
+        self._muted = bool(muted)
+        js = f"document.querySelectorAll('video,audio').forEach(el => {{ el.muted = {'true' if muted else 'false'}; }});"
+        self.runJavaScript(js)
+
+    def isVisible(self) -> bool:
+        return self._view.isVisible()
+
+    def setWebChannel(self, _channel, _world_id=None) -> None:
+        pass
+
+    def setBackgroundColor(self, _color) -> None:
+        pass
+
+    def setInspectedPage(self, _other) -> None:
+        pass
+
+    def runJavaScript(self, js: str, *args) -> None:
+        cb = None
+        for a in args:
+            if callable(a):
+                cb = a
+        browser = self._view._cef_browser
+        if browser is not None:
+            try:
+                browser.ExecuteJavascript(js)
+            except Exception:
+                pass
+        if cb is not None:
+            QTimer.singleShot(0, lambda: cb(None))
+
+    def triggerAction(self, _action, _checked: bool = False) -> None:
+        pass
+
+
+class _CefClientHandler:
+    """Routes CEF callbacks to CefWebView Qt signals."""
+
+    def __init__(self, view: "CefWebView"):
+        self._view = view
+
+    def OnAddressChange(self, browser=None, frame=None, url: str = "", **_kwargs) -> None:
+        if frame is not None and frame.IsMain():
+            self._view._on_cef_address_change(url)
+
+    def OnTitleChange(self, browser=None, title: str = "", **_kwargs) -> None:
+        self._view._on_cef_title_change(title)
+
+    def OnLoadingStateChange(
+        self,
+        browser=None,
+        is_loading: bool = False,
+        can_go_back: bool = False,
+        can_go_forward: bool = False,
+        **_kwargs,
+    ) -> None:
+        self._view._on_cef_loading_state(is_loading, can_go_back, can_go_forward)
+
+    def OnLoadError(
+        self,
+        browser=None,
+        frame=None,
+        error_code: int = 0,
+        error_text: str = "",
+        failed_url: str = "",
+        **_kwargs,
+    ) -> None:
+        if frame is not None and frame.IsMain():
+            self._view._on_cef_load_error(error_code, error_text, failed_url)
+
+    def OnStatusMessage(self, browser=None, value: str = "", **_kwargs) -> None:
+        self._view._page.linkHovered.emit(value or "")
+
+    def OnBeforeClose(self, browser=None, **_kwargs) -> None:
+        self._view._cef_browser = None
+
+
+def _resize_hwnd(hwnd: int, w: int, h: int) -> None:
+    if sys.platform == "win32" and hwnd:
+        try:
+            ctypes.windll.user32.MoveWindow(hwnd, 0, 0, max(1, w), max(1, h), True)
+        except Exception:
+            pass
+
+
+class CefWebView(QWidget):
+    """QWidget hosting an embedded CEF browser child HWND."""
+
+    urlChanged = Signal(QUrl)
+    titleChanged = Signal(str)
+    iconChanged = Signal(QIcon)
+    loadStarted = Signal()
+    loadProgress = Signal(int)
+    loadFinished = Signal(bool)
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
+        self._page = CefWebPage(self)
+        self._history = CefHistoryAdapter(self)
+        self._cef_browser = None
+        self._handler = _CefClientHandler(self)
+        self._pending_url: str = "about:blank"
+        self._current_url: QUrl = QUrl("about:blank")
+        self._title: str = "Новая вкладка"
+        self._icon: QIcon = QIcon()
+        self._zoom_factor: float = 1.0
+        self._can_go_back: bool = False
+        self._can_go_forward: bool = False
+        self._was_loading: bool = False
+        _ACTIVE_VIEWS.add(self)
+
+    def _ensure_browser(self) -> None:
+        if self._cef_browser is not None or not is_engine_initialized():
+            return
+        hwnd = int(self.winId())
+        if not hwnd:
+            return
+        wi = cef.WindowInfo()
+        wi.SetAsChild(hwnd, [0, 0, max(1, self.width()), max(1, self.height())])
+        browser = cef.CreateBrowserSync(window_info=wi, url=self._pending_url)
+        if browser is not None:
+            browser.SetClientHandler(self._handler)
+            self._cef_browser = browser
+            self._sync_bounds()
+
+    def _sync_bounds(self) -> None:
+        if self._cef_browser is None:
+            return
+        try:
+            hwnd = self._cef_browser.GetWindowHandle()
+            _resize_hwnd(hwnd, self.width(), self.height())
+            self._cef_browser.NotifyMoveOrResizeStarted()
+        except Exception:
+            pass
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._cef_browser is None:
+            QTimer.singleShot(0, self._ensure_browser)
+        else:
+            self._sync_bounds()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._sync_bounds()
+
+    def page(self) -> CefWebPage:
+        return self._page
+
+    def history(self) -> CefHistoryAdapter:
+        return self._history
+
+    def url(self) -> QUrl:
+        return self._current_url
+
+    def title(self) -> str:
+        return self._title
+
+    def icon(self) -> QIcon:
+        return self._icon
+
+    def setUrl(self, url: QUrl) -> None:
+        self.load(url)
+
+    def load(self, url: QUrl) -> None:
+        url_str = url.toString() if isinstance(url, QUrl) else str(url)
+        self._pending_url = url_str
+        self._current_url = QUrl(url_str)
+        if self._cef_browser is not None:
+            self._cef_browser.LoadUrl(url_str)
+        elif self.isVisible():
+            self._ensure_browser()
+
+    def setHtml(self, html_text: str, baseUrl: QUrl | None = None) -> None:
+        data_url = "data:text/html;charset=utf-8," + quote(html_text, safe="")
+        self.load(QUrl(data_url))
+
+    def back(self) -> None:
+        if self._cef_browser is not None and self._can_go_back:
+            self._cef_browser.GoBack()
+
+    def forward(self) -> None:
+        if self._cef_browser is not None and self._can_go_forward:
+            self._cef_browser.GoForward()
+
+    def reload(self) -> None:
+        if self._cef_browser is not None:
+            self._cef_browser.Reload()
+
+    def stop(self) -> None:
+        if self._cef_browser is not None:
+            self._cef_browser.StopLoad()
+
+    def zoomFactor(self) -> float:
+        return self._zoom_factor
+
+    def setZoomFactor(self, factor: float) -> None:
+        clamped = max(0.25, min(5.0, float(factor)))
+        self._zoom_factor = clamped
+        if self._cef_browser is not None:
+            cef_level = math.log(clamped, 1.2)
+            self._cef_browser.SetZoomLevel(cef_level)
+
+    def findText(self, sub_string: str, _flags=0, callback=None) -> None:
+        if self._cef_browser is None:
+            if callable(callback):
+                callback(False)
+            return
+        if not sub_string:
+            self._cef_browser.StopFinding(True)
+            if callable(callback):
+                callback(True)
+            return
+        self._cef_browser.Find(1, sub_string, True, False, False)
+        if callable(callback):
+            callback(True)
+
+    def _on_cef_address_change(self, url_str: str) -> None:
+        qurl = QUrl(url_str)
+        self._current_url = qurl
+        QTimer.singleShot(0, lambda u=qurl: self.urlChanged.emit(u))
+
+    def _on_cef_title_change(self, title: str) -> None:
+        self._title = title or ""
+        t = self._title
+        QTimer.singleShot(0, lambda s=t: self.titleChanged.emit(s))
+
+    def _on_cef_loading_state(self, is_loading: bool, can_go_back: bool, can_go_forward: bool) -> None:
+        self._can_go_back = bool(can_go_back)
+        self._can_go_forward = bool(can_go_forward)
+        if is_loading and not self._was_loading:
+            self._was_loading = True
+            QTimer.singleShot(0, lambda: (self.loadStarted.emit(), self.loadProgress.emit(25)))
+        elif not is_loading and self._was_loading:
+            self._was_loading = False
+            QTimer.singleShot(0, lambda: (self.loadProgress.emit(100), self.loadFinished.emit(True)))
+
+    def _on_cef_load_error(self, error_code: int, error_text: str, failed_url: str) -> None:
+        if error_code == -3:  # ERR_ABORTED
+            return
+        self._was_loading = False
+        info = CefLoadingInfo(CefLoadingInfo.Status.LoadFailedStatus, QUrl(failed_url), error_code, error_text)
+        QTimer.singleShot(0, lambda i=info: (self.loadFinished.emit(False), self._page.loadingChanged.emit(i)))
+
+    def _close_cef_browser(self) -> None:
+        if self._cef_browser is not None:
+            b = self._cef_browser
+            try:
+                b.ParentWindowWillClose()
+            except Exception:
+                pass
+            try:
+                b.CloseBrowser(True)
+            except Exception:
+                pass
+            for _ in range(50):
+                if self._cef_browser is None:
+                    break
+                process_engine_events()
+                import time
+                time.sleep(0.01)
+            self._cef_browser = None
+
+    def closeEvent(self, event) -> None:
+        _ACTIVE_VIEWS.discard(self)
+        self._close_cef_browser()
+        super().closeEvent(event)
+
+    def deleteLater(self) -> None:
+        _ACTIVE_VIEWS.discard(self)
+        self._close_cef_browser()
+        super().deleteLater()

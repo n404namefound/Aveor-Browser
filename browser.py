@@ -57,7 +57,7 @@ from addons import Addons
 from browser_navigation import BrowserNavigationMixin, is_local_newtab_url, is_local_search_url
 from browser_sessions import BrowserSessionsMixin
 from browser_tabs import BrowserTabsMixin
-from chrome_extensions import enable_extensions
+from engine import CefProfileAdapter, init_engine, is_engine_initialized, shutdown_engine, start_message_loop_pump
 from config import (
     BrowserConfig,
     apply_pending_profile_reset,
@@ -332,6 +332,15 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
             or "--no-sandbox" in os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
         )
         self.config = BrowserConfig.load()
+        if not is_engine_initialized():
+            init_engine(
+                PROFILE_DIR,
+                safe_mode=("--safe-mode" in sys.argv),
+                no_sandbox=self.no_sandbox,
+                proxy=self.config.proxy if self.config.proxy_enabled else "",
+                hardware_acceleration=self.config.hardware_acceleration,
+            )
+            start_message_loop_pump()
         self.history_mgr = HistoryManager()
         self.password_mgr = PasswordManager()
         self.domain_rules = DomainRulesManager()
@@ -568,6 +577,12 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
                     _session_dirty_path().unlink(missing_ok=True)
                 except OSError:
                     pass
+        if hasattr(self, "stack"):
+            for i in range(self.stack.count()):
+                pane = self.stack.widget(i)
+                for v in (getattr(pane, "primary_view", None), getattr(pane, "secondary_view", None)):
+                    if v is not None and hasattr(v, "_close_cef_browser"):
+                        v._close_cef_browser()
         super().closeEvent(event)
 
     def resizeEvent(self, event):
@@ -584,31 +599,10 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
             self.suggest_popup.hide()
 
     def _setup_profile(self):
-        if self.incognito:
-            self.profile = QWebEngineProfile(self)
-            self.profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.MemoryHttpCache)
-            self.profile.setPersistentCookiesPolicy(
-                QWebEngineProfile.PersistentCookiesPolicy.NoPersistentCookies
-            )
-            self.profile.setPersistentPermissionsPolicy(
-                QWebEngineProfile.PersistentPermissionsPolicy.StoreInMemory
-            )
-        else:
+        if not self.incognito:
             apply_pending_profile_reset(PROFILE_DIR, ALLOWED_PROFILE_ROOT)
             PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-            self.profile = QWebEngineProfile("AveorProfile", self)
-            self.profile.setPersistentStoragePath(str(PROFILE_DIR / "storage"))
-            self.profile.setCachePath(str(PROFILE_DIR / "cache"))
-            self.profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.DiskHttpCache)
-            self.profile.setHttpCacheMaximumSize(128 * 1024 * 1024)
-            self.profile.setPersistentCookiesPolicy(
-                QWebEngineProfile.PersistentCookiesPolicy.ForcePersistentCookies
-            )
-            self.profile.setPersistentPermissionsPolicy(
-                QWebEngineProfile.PersistentPermissionsPolicy.StoreOnDisk
-            )
-            QTimer.singleShot(800, self.profile, lambda p=self.profile: enable_extensions(p))
-        self.profile.downloadRequested.connect(self._handle_download)
+        self.profile = CefProfileAdapter(PROFILE_DIR, incognito=self.incognito)
         self._apply_web_settings()
 
     def _apply_web_settings(self):
@@ -3279,6 +3273,15 @@ def main():
     if send_to_running(cli_args[0] if cli_args else ""):
         return
 
+    init_engine(
+        PROFILE_DIR,
+        safe_mode=safe_mode,
+        no_sandbox=force_no_sandbox,
+        proxy=cfg.proxy if cfg.proxy_enabled else "",
+        hardware_acceleration=cfg.hardware_acceleration,
+    )
+    start_message_loop_pump()
+
     def _on_unhandled_exc(exc_type, exc_val, exc_tb):
         err_text = "".join(traceback.format_exception(exc_type, exc_val, exc_tb))
         _append_startup_log(err_text)
@@ -3316,6 +3319,7 @@ def main():
     listen_for_links(window)
     rc = app.exec()
     pending_marker.unlink(missing_ok=True)
+    shutdown_engine()
     sys.exit(rc)
 
 

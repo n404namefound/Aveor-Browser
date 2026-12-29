@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QPoint, QSize, QUrl
-from PySide6.QtGui import QAction, QColor
+from PySide6.QtGui import QAction
 from PySide6.QtWebEngineCore import QWebEngineNewWindowRequest, QWebEnginePage, QWebEnginePermission
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QListWidgetItem, QMenu
 
+from engine import CefWebView
 from i18n import tr
 from theme import build_m3_palette, load_m3_icon
 from widgets import TabPaneContainer, ZenTabRow, permission_request_phrase
@@ -78,14 +79,9 @@ class BrowserTabsMixin:
             return pane.active_view()
         return None  # type: ignore
 
-    def _create_web_view(self) -> QWebEngineView:
-        view = QWebEngineView(self)
-        from browser import BrowserWebPage
-
-        page = BrowserWebPage(self.profile, self)
-        p = build_m3_palette(self.config.theme_mode, self.config.accent_color)
-        page.setBackgroundColor(QColor(p["surface"]))
-        view.setPage(page)
+    def _create_web_view(self):
+        view = CefWebView(self)
+        page = view.page()
 
         page.fullScreenRequested.connect(self._on_fullscreen_requested)
         page.permissionRequested.connect(lambda perm, p=page: self._on_permission_requested(p, perm))

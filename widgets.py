@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from typing import Callable
 
 from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPropertyAnimation, QRectF, QSize, Qt, QTimer, QUrl, Signal
@@ -13,7 +15,6 @@ from PySide6.QtGui import (
     QShortcut,
 )
 from PySide6.QtWebEngineCore import QWebEnginePermission
-from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -36,6 +37,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from engine import CefWebView
 from theme import (
     apply_windows_dwm_style,
     build_m3_palette,
@@ -883,19 +885,19 @@ class ErrorOverlayWidget(QFrame):
 class TabPaneContainer(QWidget):
     """Tab body supporting single pane or side-by-side Split View."""
 
-    active_view_changed = Signal(QWebEngineView)
-    crash_reload_requested = Signal(QWebEngineView)
-    crash_home_requested = Signal(QWebEngineView)
-    error_retry_requested = Signal(QWebEngineView, str)
-    error_back_requested = Signal(QWebEngineView)
-    error_home_requested = Signal(QWebEngineView)
-    error_proceed_unsafe_requested = Signal(QWebEngineView)
-    split_closing = Signal(QWebEngineView)
+    active_view_changed = Signal(object)
+    crash_reload_requested = Signal(object)
+    crash_home_requested = Signal(object)
+    error_retry_requested = Signal(object, str)
+    error_back_requested = Signal(object)
+    error_home_requested = Signal(object)
+    error_proceed_unsafe_requested = Signal(object)
+    split_closing = Signal(object)
 
-    def __init__(self, primary_view: QWebEngineView, parent=None):
+    def __init__(self, primary_view: QWidget, parent=None):
         super().__init__(parent)
         self.primary_view = primary_view
-        self.secondary_view: QWebEngineView | None = None
+        self.secondary_view: QWidget | None = None
         self.internal_widget: QWidget | None = None
         self.internal_kind: str = ""
         self.internal_url: str = ""
@@ -1031,12 +1033,12 @@ class TabPaneContainer(QWidget):
     def is_split(self) -> bool:
         return self.secondary_view is not None and not self.secondary_host.isHidden()
 
-    def active_view(self) -> QWebEngineView:
+    def active_view(self) -> QWidget:
         if self._active_is_secondary and self.secondary_view is not None:
             return self.secondary_view
         return self.primary_view
 
-    def enable_split(self, sec_view: QWebEngineView):
+    def enable_split(self, sec_view: QWidget):
         if self.secondary_view is not None:
             self.sec_stack.removeWidget(self.secondary_view)
             self.secondary_view.deleteLater()
@@ -1074,7 +1076,7 @@ class TabPaneContainer(QWidget):
             self.secondary_view = None
         self.active_view_changed.emit(self.primary_view)
 
-    def show_crash(self, view: QWebEngineView, reason: str, exit_code: int, mode: str, accent: str):
+    def show_crash(self, view: QWidget, reason: str, exit_code: int, mode: str, accent: str):
         url_str = view.url().toString()
         if view is self.primary_view:
             self.pri_crash.set_crash_info(reason, exit_code, url_str, mode, accent)
@@ -1083,7 +1085,7 @@ class TabPaneContainer(QWidget):
             self.sec_crash.set_crash_info(reason, exit_code, url_str, mode, accent)
             self.sec_stack.setCurrentWidget(self.sec_crash)
 
-    def hide_crash(self, view: QWebEngineView):
+    def hide_crash(self, view: QWidget):
         if view is self.primary_view and self.pri_stack.currentWidget() is self.pri_crash:
             self.pri_stack.setCurrentWidget(self.primary_view)
         elif view is self.secondary_view and self.sec_stack.currentWidget() is self.sec_crash:
@@ -1091,7 +1093,7 @@ class TabPaneContainer(QWidget):
 
     def show_error(
         self,
-        view: QWebEngineView,
+        view: QWidget,
         title: str,
         description: str,
         tech_details: str,
@@ -1113,27 +1115,27 @@ class TabPaneContainer(QWidget):
             )
             self.sec_stack.setCurrentWidget(self.sec_error)
 
-    def hide_error(self, view: QWebEngineView):
+    def hide_error(self, view: QWidget):
         if view is self.primary_view and self.pri_stack.currentWidget() is self.pri_error:
             self.pri_stack.setCurrentWidget(self.primary_view)
         elif view is self.secondary_view and self.sec_stack.currentWidget() is self.sec_error:
             self.sec_stack.setCurrentWidget(self.secondary_view)
 
-    def is_error_shown(self, view: QWebEngineView) -> bool:
+    def is_error_shown(self, view: QWidget) -> bool:
         if view is self.primary_view:
             return self.pri_stack.currentWidget() is self.pri_error
         if view is self.secondary_view:
             return self.sec_stack.currentWidget() is self.sec_error
         return False
 
-    def error_url_for(self, view: QWebEngineView) -> str:
+    def error_url_for(self, view: QWidget) -> str:
         if view is self.primary_view and self.pri_stack.currentWidget() is self.pri_error:
             return self.pri_error._failed_url
         if view is self.secondary_view and self.sec_stack.currentWidget() is self.sec_error:
             return self.sec_error._failed_url
         return ""
 
-    def is_crashed(self, view: QWebEngineView) -> bool:
+    def is_crashed(self, view: QWidget) -> bool:
         if view is self.primary_view:
             return self.pri_stack.currentWidget() is self.pri_crash
         if view is self.secondary_view:
@@ -1940,10 +1942,7 @@ class SideDrawer(QFrame):
         bar.addWidget(self.btn_popout)
         w_lay.addLayout(bar)
 
-        from PySide6.QtWebEngineCore import QWebEnginePage
-
-        self.panel_web = QWebEngineView(web_page)
-        self.panel_web.setPage(QWebEnginePage(self.profile, self.panel_web))
+        self.panel_web = CefWebView(web_page)
         self.panel_web.urlChanged.connect(lambda u: self.panel_url.setText(u.toString()))
         w_lay.addWidget(self.panel_web, 1)
         self.stack.addWidget(web_page)
@@ -2150,7 +2149,7 @@ class AveorDevToolsPanel(QFrame):
         head.addWidget(self.btn_close)
         lay.addLayout(head)
 
-        self.dev_view = QWebEngineView(self)
+        self.dev_view = CefWebView(self)
         self.dev_view.loadFinished.connect(lambda _ok: self._inject_devtools_theme())
         lay.addWidget(self.dev_view, 1)
 
@@ -2266,7 +2265,7 @@ class AveorDevToolsWindow(QMainWindow):
         h_lay.addWidget(self.btn_close)
         root.addWidget(self.header)
 
-        self.dev_view = QWebEngineView(self.window_frame)
+        self.dev_view = CefWebView(self.window_frame)
         self.dev_view.loadFinished.connect(lambda _ok: self._inject_devtools_theme())
         root.addWidget(self.dev_view, 1)
 
