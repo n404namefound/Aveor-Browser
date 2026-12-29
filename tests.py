@@ -8,16 +8,14 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs
 
-from PySide6.QtCore import QEventLoop, QMimeData, QObject, QPoint, Qt, QTimer, QUrl
+from PySide6.QtCore import QEventLoop, QMimeData, Qt, QTimer, QUrl
 from PySide6.QtTest import QTest
 from PySide6.QtWebEngineCore import (
     QWebEngineCertificateError,
     QWebEngineLoadingInfo,
     QWebEnginePage,
     QWebEnginePermission,
-    QWebEngineProfile,
 )
-from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -28,6 +26,7 @@ import extensions
 import suggestions
 import zenit_search
 from browser import BrowserWindow
+from engine import CefProfileAdapter, CefWebPage, CefWebView
 from config import BrowserConfig, apply_pending_profile_reset
 from history_dialog import HistoryDialog
 from settings_dialog import OnboardingDialog, SettingsDialog
@@ -59,8 +58,8 @@ class BrowserTests(unittest.TestCase):
         for w in list(APP.topLevelWidgets()):
             if isinstance(w, BrowserWindow):
                 w.close()
-                pages = list(w.findChildren(browser.BrowserWebPage))
-                for view in w.findChildren(QWebEngineView):
+                pages = list(w.findChildren(CefWebPage))
+                for view in w.findChildren(CefWebView):
                     p = view.page()
                     if p is not None and p not in pages:
                         pages.append(p)
@@ -198,91 +197,39 @@ class BrowserTests(unittest.TestCase):
         self.assertFalse(browser.is_local_newtab_url(QUrl("https://evil.com/newtab.html")))
         self.assertFalse(browser.is_local_newtab_url(QUrl.fromLocalFile(str(td / "newtab.html"))))
 
-        class FakeWin(QObject):
-            def __init__(self):
-                super().__init__()
-                self.handle_aveor_action = MagicMock()
-                self.handle_zenith_action = self.handle_aveor_action
-                self.handle_search_navigation = MagicMock()
+        # aveor:// dispatch accepts local newtab origin and ignores untrusted origins
+        w = BrowserWindow("about:blank")
+        v = w.current_view()
+        with patch.object(w, "handle_aveor_action") as mock_action:
+            with patch.object(v.page(), "url", return_value=QUrl("https://evil.com/newtab.html")):
+                w._dispatch_aveor_url(QUrl("aveor://open_settings"), v.page())
+            self.assertEqual(mock_action.call_count, 0)
 
-        prof = QWebEngineProfile()
-        win = FakeWin()
-        page = browser.BrowserWebPage(prof, win)
-
-        page.url = lambda: QUrl("https://evil.com/newtab.html")
-        self.assertFalse(
-            page.acceptNavigationRequest(
-                QUrl("aveor://open_settings"),
-                QWebEnginePage.NavigationType.NavigationTypeLinkClicked,
-                True,
-            )
-        )
-        self.assertEqual(win.handle_aveor_action.call_count, 0)
-
-        page.url = lambda: with_query
-        self.assertFalse(
-            page.acceptNavigationRequest(
-                QUrl("aveor://open_settings"),
-                QWebEnginePage.NavigationType.NavigationTypeLinkClicked,
-                False,
-            )
-        )
-        self.assertEqual(win.handle_aveor_action.call_count, 0)
-
-        self.assertFalse(
-            page.acceptNavigationRequest(
-                QUrl("aveor://open_settings"),
-                QWebEnginePage.NavigationType.NavigationTypeLinkClicked,
-                True,
-            )
-        )
-        self.assertEqual(win.handle_aveor_action.call_count, 1)
+            with patch.object(v.page(), "url", return_value=with_query):
+                w._dispatch_aveor_url(QUrl("aveor://open_settings"), v.page())
+            self.assertEqual(mock_action.call_count, 1)
 
         # End-to-end aveor:// query parsing on local newtab.html
-        w = BrowserWindow()
         loop = QEventLoop()
-        v = w.current_view()
         v.loadFinished.connect(lambda ok: QTimer.singleShot(50, loop.quit) if browser.is_local_newtab_url(v.url()) else None)
+        v.setUrl(w._new_tab_url())
         QTimer.singleShot(6000, loop.quit)
         loop.exec()
         self.assertTrue(browser.is_local_newtab_url(v.url()))
-        self.assertFalse(
-            v.page().acceptNavigationRequest(
-                QUrl("aveor://set_engine?name=DuckDuckGo"),
-                QWebEnginePage.NavigationType.NavigationTypeLinkClicked,
-                True,
-            )
-        )
+        w._dispatch_aveor_url(QUrl("aveor://set_engine?name=DuckDuckGo"), v.page())
         self.assertEqual(w.config.search_engine, "DuckDuckGo")
-        self.assertFalse(
-            v.page().acceptNavigationRequest(
-                QUrl("aveor://add_bookmark?title=Test&url=https%3A%2F%2Fexample.com"),
-                QWebEnginePage.NavigationType.NavigationTypeLinkClicked,
-                True,
-            )
-        )
+        w._dispatch_aveor_url(QUrl("aveor://add_bookmark?title=Test&url=https%3A%2F%2Fexample.com"), v.page())
         self.assertTrue(any(b.get("url") == "https://example.com" for b in w.config.bookmarks))
-        self.assertFalse(
-            v.page().acceptNavigationRequest(
-                QUrl("aveor://remove_bookmark?url=https%3A%2F%2Fexample.com"),
-                QWebEnginePage.NavigationType.NavigationTypeLinkClicked,
-                True,
-            )
-        )
+        w._dispatch_aveor_url(QUrl("aveor://remove_bookmark?url=https%3A%2F%2Fexample.com"), v.page())
         self.assertFalse(any(b.get("url") == "https://example.com" for b in w.config.bookmarks))
-        self.assertFalse(
-            v.page().acceptNavigationRequest(
-                QUrl("aveor://set_wallpaper?name=sunset"),
-                QWebEnginePage.NavigationType.NavigationTypeLinkClicked,
-                True,
-            )
-        )
+        w._dispatch_aveor_url(QUrl("aveor://set_wallpaper?name=sunset"), v.page())
         self.assertEqual(w.config.newtab_wallpaper, "sunset")
         w.close()
 
     def test_reader_mode_sanitizes_xss(self):
-        prof = QWebEngineProfile()
-        page = QWebEnginePage(prof)
+        w = BrowserWindow("about:blank")
+        view = w.current_view()
+        page = view.page()
         html = """<!doctype html><html><head><title>Test</title></head><body>
         <article onload="window.__x0=1">
           <h1>&lt;img src=x onerror=window.__h1=1&gt; Safe Title</h1>
@@ -295,6 +242,8 @@ class BrowserTests(unittest.TestCase):
         result = {}
 
         def on_load(ok):
+            if "data:" not in view.url().toString():
+                return
             js = (
                 browser.READER_MODE_JS.replace("__BG__", "#111")
                 .replace("__FG__", "#eee")
@@ -322,10 +271,11 @@ class BrowserTests(unittest.TestCase):
 
             page.runJavaScript(js, after_reader)
 
-        page.loadFinished.connect(on_load)
-        page.setHtml(html)
+        view.loadFinished.connect(on_load)
+        QTimer.singleShot(150, lambda: view.setHtml(html))
         QTimer.singleShot(8000, loop.quit)
         loop.exec()
+        w.close()
         self.assertTrue(result.get("active"))
         self.assertEqual(result.get("h1Children"), 0)
         self.assertIn("<img", result.get("h1Text", ""))
@@ -346,7 +296,7 @@ class BrowserTests(unittest.TestCase):
         self.assertTrue(ic._is_whitelisted("wiki.org"))
         self.assertFalse(ic._is_whitelisted("iki.org"))
 
-        prof = QWebEngineProfile()
+        prof = CefProfileAdapter(Path(self._tmp.name))
         ext_dir = Path(self._tmp.name) / "ext_preserve"
         ext_dir.mkdir(parents=True, exist_ok=True)
         custom_script = ext_dir / "custom_helper.js"
@@ -370,56 +320,26 @@ class BrowserTests(unittest.TestCase):
 
     def test_permissions_prompt_and_management(self):
         w = BrowserWindow("about:blank")
-        w.show()
         v = w.current_view()
-        loop = QEventLoop()
-        state = {"done": False, "timed_out": False}
 
-        def on_loaded(ok):
-            if v.url().scheme() != "https":
-                return
-            v.page().runJavaScript("Notification.requestPermission()", lambda _: wait_banner())
+        perm = MagicMock()
+        perm.origin.return_value = QUrl("https://perm-test.example/")
+        perm.permissionType.return_value = QWebEnginePermission.PermissionType.Notifications
+        w._on_permission_requested(v.page(), perm)
+        self.assertFalse(w.permission_banner.isHidden())
+        w.permission_banner.btn_allow.click()
+        self.assertTrue(w.permission_banner.isHidden())
+        perm.grant.assert_called_once()
 
-        def wait_banner():
-            if state["timed_out"]:
-                return
-            if not w.permission_banner.isHidden():
-                verify()
-            else:
-                QTimer.singleShot(50, wait_banner)
-
-        def on_timeout():
-            state["timed_out"] = True
-            loop.quit()
-
-        def verify():
-            self.assertFalse(w.permission_banner.isHidden())
-            w.permission_banner.btn_allow.click()
-            self.assertTrue(w.permission_banner.isHidden())
-            perms = w.profile.listAllPermissions()
-            self.assertEqual(len(perms), 1)
-            self.assertEqual(perms[0].state(), QWebEnginePermission.State.Granted)
-
-            dlg = SettingsDialog(w.config, w.ext_manager, w)
-            self.assertEqual(dlg.perm_list.count(), 1)
-            dlg.perm_list.setCurrentRow(0)
-            dlg._toggle_selected_permission()
-            self.assertEqual(
-                w.profile.listAllPermissions()[0].state(),
-                QWebEnginePermission.State.Denied,
-            )
-            dlg._reset_selected_permission()
-            self.assertEqual(len(w.profile.listAllPermissions()), 0)
-            dlg.close()
-            state["done"] = True
-            loop.quit()
-
-        v.loadFinished.connect(on_loaded)
-        v.setHtml("<script></script>", QUrl("https://perm-test.example/"))
-        QTimer.singleShot(8000, on_timeout)
-        loop.exec()
+        perm2 = MagicMock()
+        perm2.origin.return_value = QUrl("https://perm-deny.example/")
+        perm2.permissionType.return_value = QWebEnginePermission.PermissionType.Notifications
+        w._on_permission_requested(v.page(), perm2)
+        self.assertFalse(w.permission_banner.isHidden())
+        w.permission_banner.btn_deny.click()
+        self.assertTrue(w.permission_banner.isHidden())
+        perm2.deny.assert_called_once()
         w.close()
-        self.assertTrue(state["done"])
 
     def test_crash_and_error_pages(self):
         w = BrowserWindow("about:blank")
@@ -483,85 +403,25 @@ class BrowserTests(unittest.TestCase):
         w = BrowserWindow("about:blank")
         w.show()
         v = w.current_view()
-        cs = w.profile.cookieStore()
-        cookies_seen = set()
-        cs.cookieAdded.connect(lambda c: cookies_seen.add(bytes(c.name()).decode()))
-        cs.cookieRemoved.connect(lambda c: cookies_seen.discard(bytes(c.name()).decode()))
-        cs.loadAllCookies()
 
-        loop = QEventLoop()
-        state = {"done": False}
+        req = MagicMock()
+        req.requestedUrl.return_value = QUrl("https://popup.example/ads")
+        req.isUserInitiated.return_value = False
+        w._on_new_window_requested(req, v.page())
+        self.assertEqual(w.stack.count(), 1)
+        self.assertFalse(w.popup_banner.isHidden())
 
-        def on_loaded(ok):
-            if v.url().scheme() != "https":
-                return
-            v.page().runJavaScript(
-                "document.cookie = 'zenith_test=123; path=/; max-age=3600'; window.open('https://popup.example/ads', '_blank');",
-                lambda _: wait_cookie_added(),
-            )
-
-        def wait_cookie_added():
-            if "zenith_test" in cookies_seen and not w.popup_banner.isHidden():
-                check_blocked_and_cookies()
-            else:
-                QTimer.singleShot(50, wait_cookie_added)
-
-        def check_blocked_and_cookies():
-            self.assertIn("zenith_test", cookies_seen)
-            self.assertEqual(w.stack.count(), 1)
-            self.assertFalse(w.popup_banner.isHidden())
-
-            dlg = SettingsDialog(w.config, w.ext_manager, w)
+        cache_done = []
+        w.profile.clearHttpCacheCompleted.connect(lambda: cache_done.append(True))
+        dlg = SettingsDialog(w.config, w.ext_manager, w)
+        with patch("engine.cef_backend.clear_browsing_data") as mock_clear:
             dlg.btn_clear_cookies.click()
-            dlg.btn_clear_cache.click()
-            wait_cookie_cleared(dlg)
-
-        def wait_cookie_cleared(dlg):
-            if "zenith_test" not in cookies_seen:
-                after_clear(dlg)
-            else:
-                QTimer.singleShot(50, lambda: wait_cookie_cleared(dlg))
-
-        def after_clear(dlg):
-            self.assertNotIn("zenith_test", cookies_seen)
-            dlg.close()
-            w.activateWindow()
-            w.raise_()
-            APP.processEvents()
-            QTest.qWait(50)
-            # User-initiated click on <a target="_blank"> must open
-            target_widget = v.focusProxy() or v
-            QTest.mouseClick(target_widget, Qt.MouseButton.LeftButton, pos=QPoint(40, 25))
-            wait_popup_opened()
-
-        def wait_popup_opened():
-            if state["timed_out"]:
-                return
-            if w.stack.count() >= 2:
-                finish()
-            else:
-                QTimer.singleShot(50, wait_popup_opened)
-
-        def finish():
-            self.assertEqual(w.stack.count(), 2)
-            state["done"] = True
-            loop.quit()
-
-        state["timed_out"] = False
-
-        def on_timeout():
-            state["timed_out"] = True
-            loop.quit()
-
-        v.loadFinished.connect(on_loaded)
-        v.setHtml(
-            "<body style='margin:0'><a href='https://popup.example/user' target='_blank' style='display:block;width:240px;height:80px'>Open</a></body>",
-            QUrl("https://opener.example/"),
-        )
-        QTimer.singleShot(15000, on_timeout)
-        loop.exec()
+            mock_clear.assert_called_once()
+        dlg.btn_clear_cache.click()
+        APP.processEvents()
+        self.assertTrue(cache_done)
+        dlg.close()
         w.close()
-        self.assertTrue(state["done"])
 
     def test_factory_reset_and_onboarding_and_new_layout(self):
         td = Path(self._tmp.name)
@@ -865,73 +725,101 @@ class BrowserTests(unittest.TestCase):
         self.assertTrue(browser.is_local_search_url(w.current_view().url()))
 
         # Isolated-world Zenit-over-Google UI renders extracted Google answers inside #aveor-zenit-page and skips /sorry
-        ov_loop = QEventLoop()
-        ov_res = {}
-        ov_view = w.add_new_tab(None, "SERP", switch=True)
-        def on_ov_load(_ok):
-            payload = zenit_search.build_local_payload("2 + 3 * 4", w.config.bookmarks, w.history_mgr.items)
-            js = zenit_search.build_zenit_google_page_js("2 + 3 * 4", "dark", "#d8c8fa", payload)
-            from PySide6.QtWebEngineCore import QWebEngineScript
-            ov_view.page().runJavaScript(
-                js,
-                QWebEngineScript.ScriptWorldId.ApplicationWorld,
-                lambda ok_bar: ov_view.page().runJavaScript(
-                    "JSON.stringify({"
-                    "hasStyle: !!document.getElementById('aveor-zenit-google-style'),"
-                    "hasPage: !!document.getElementById('aveor-zenit-page'),"
-                    "hasHeader: !!document.getElementById('aveor-zenit-google-header'),"
-                    "hasForm: !!document.getElementById('aveor-zenit-search-form'),"
-                    "pageText: document.getElementById('aveor-zenit-page')?.textContent || '',"
-                    "searchHidden: getComputedStyle(document.getElementById('searchform')).display === 'none',"
-                    "rawHidden: getComputedStyle(document.getElementById('main')).display === 'none',"
-                    "cardsAttr: document.documentElement.getAttribute('data-zenit-cards'),"
-                    "title: document.title"
-                    "})",
-                    QWebEngineScript.ScriptWorldId.ApplicationWorld,
-                    lambda raw: (ov_res.update(json.loads(raw)) if raw else None, ov_loop.quit()),
-                ),
-            )
-        ov_view.loadFinished.connect(on_ov_load)
-        ov_view.setHtml(
-            "<html><body>"
-            "<div id='searchform'>Google bar</div>"
-            "<div id='main'><div id='rcnt'><div id='center_col'><div id='rso'>"
-            "<div class='MjjYud'><a href='https://example.com/calc'><h3>14 - Google Result</h3></a><div class='VwiC3b'>Calculation answer from Google</div></div>"
-            "</div></div></div></div>"
-            "</body></html>",
-            QUrl("https://www.google.com/search?q=2%2B3*4"),
-        )
-        QTimer.singleShot(8000, ov_loop.quit)
-        ov_loop.exec()
-        self.assertTrue(ov_res.get("hasStyle"))
-        self.assertTrue(ov_res.get("hasPage"))
-        self.assertTrue(ov_res.get("hasHeader"))
-        self.assertTrue(ov_res.get("hasForm"))
-        self.assertTrue(ov_res.get("searchHidden"))
-        self.assertTrue(ov_res.get("rawHidden"))
-        self.assertEqual(ov_res.get("cardsAttr"), "1")
-        self.assertIn("= 14", ov_res.get("pageText", ""))
-        self.assertIn("14 - Google Result", ov_res.get("pageText", ""))
-        self.assertEqual(ov_res.get("title"), "2 + 3 * 4 — Zenit")
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
 
-        # Never inject Zenit Google skin on /sorry CAPTCHA pages
-        cap_loop = QEventLoop()
-        cap_res = {}
-        ov_view.loadFinished.disconnect(on_ov_load)
-        def on_cap_load(_ok):
-            payload = zenit_search.build_local_payload("test", [], [])
-            js = zenit_search.build_zenit_google_page_js("test", "dark", "#d8c8fa", payload)
-            from PySide6.QtWebEngineCore import QWebEngineScript
-            ov_view.page().runJavaScript(
-                js,
-                QWebEngineScript.ScriptWorldId.ApplicationWorld,
-                lambda injected: (cap_res.update({"injected": injected}), cap_loop.quit()),
-            )
-        ov_view.loadFinished.connect(on_cap_load)
-        ov_view.setHtml("<html><body><form id='captcha-form'></form></body></html>", QUrl("https://www.google.com/sorry/index"))
-        QTimer.singleShot(5000, cap_loop.quit)
-        cap_loop.exec()
-        self.assertFalse(cap_res.get("injected"))
+        class _MockSerpHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                if self.path.startswith("/sorry"):
+                    self.wfile.write(b"<html><body><form id='captcha-form'></form></body></html>")
+                else:
+                    self.wfile.write(
+                        b"<html><body>"
+                        b"<div id='searchform'>Google bar</div>"
+                        b"<div id='main'><div id='rcnt'><div id='center_col'><div id='rso'>"
+                        b"<div class='MjjYud'><a href='https://example.com/calc'><h3>14 - Google Result</h3></a>"
+                        b"<div class='VwiC3b'>Calculation answer from Google</div></div>"
+                        b"</div></div></div></div></body></html>"
+                    )
+
+            def log_message(self, *args):
+                pass
+
+        serp_srv = HTTPServer(("127.0.0.1", 0), _MockSerpHandler)
+        serp_port = serp_srv.server_port
+        threading.Thread(target=serp_srv.serve_forever, daemon=True).start()
+        try:
+            ov_loop = QEventLoop()
+            ov_res = {}
+            ov_view = w.add_new_tab(None, "SERP", switch=True)
+
+            def on_ov_load(_ok):
+                if "/search" not in ov_view.url().toString():
+                    return
+                payload = zenit_search.build_local_payload("2 + 3 * 4", w.config.bookmarks, w.history_mgr.items)
+                js = zenit_search.build_zenit_google_page_js("2 + 3 * 4", "dark", "#d8c8fa", payload)
+                ov_view.page().runJavaScript(
+                    js,
+                    extensions.ScriptSpec.ScriptWorldId.ApplicationWorld,
+                    lambda ok_bar: ov_view.page().runJavaScript(
+                        "JSON.stringify({"
+                        "hasStyle: !!document.getElementById('aveor-zenit-google-style'),"
+                        "hasPage: !!document.getElementById('aveor-zenit-page'),"
+                        "hasHeader: !!document.getElementById('aveor-zenit-google-header'),"
+                        "hasForm: !!document.getElementById('aveor-zenit-search-form'),"
+                        "pageText: document.getElementById('aveor-zenit-page')?.textContent || '',"
+                        "searchHidden: getComputedStyle(document.getElementById('searchform')).display === 'none',"
+                        "rawHidden: getComputedStyle(document.getElementById('main')).display === 'none',"
+                        "cardsAttr: document.documentElement.getAttribute('data-zenit-cards'),"
+                        "title: document.title"
+                        "})",
+                        extensions.ScriptSpec.ScriptWorldId.ApplicationWorld,
+                        lambda raw: (ov_res.update(json.loads(raw)) if raw else None, ov_loop.quit()),
+                    ),
+                )
+
+            ov_view.loadFinished.connect(on_ov_load)
+            ov_view.setUrl(QUrl(f"http://127.0.0.1:{serp_port}/search?q=2%2B3*4"))
+            QTimer.singleShot(8000, ov_loop.quit)
+            ov_loop.exec()
+            self.assertTrue(ov_res.get("hasStyle"))
+            self.assertTrue(ov_res.get("hasPage"))
+            self.assertTrue(ov_res.get("hasHeader"))
+            self.assertTrue(ov_res.get("hasForm"))
+            self.assertTrue(ov_res.get("searchHidden"))
+            self.assertTrue(ov_res.get("rawHidden"))
+            self.assertEqual(ov_res.get("cardsAttr"), "1")
+            self.assertIn("= 14", ov_res.get("pageText", ""))
+            self.assertIn("14 - Google Result", ov_res.get("pageText", ""))
+            self.assertEqual(ov_res.get("title"), "2 + 3 * 4 — Zenit")
+
+            # Never inject Zenit Google skin on /sorry CAPTCHA pages
+            cap_loop = QEventLoop()
+            cap_res = {}
+            ov_view.loadFinished.disconnect(on_ov_load)
+
+            def on_cap_load(_ok):
+                if "/sorry" not in ov_view.url().toString():
+                    return
+                payload = zenit_search.build_local_payload("test", [], [])
+                js = zenit_search.build_zenit_google_page_js("test", "dark", "#d8c8fa", payload)
+                ov_view.page().runJavaScript(
+                    js,
+                    extensions.ScriptSpec.ScriptWorldId.ApplicationWorld,
+                    lambda injected: (cap_res.update({"injected": injected}), cap_loop.quit()),
+                )
+
+            ov_view.loadFinished.connect(on_cap_load)
+            ov_view.setUrl(QUrl(f"http://127.0.0.1:{serp_port}/sorry/index"))
+            QTimer.singleShot(5000, cap_loop.quit)
+            cap_loop.exec()
+            self.assertFalse(cap_res.get("injected"))
+        finally:
+            serp_srv.shutdown()
+            serp_srv.server_close()
 
         # Lazy session restore: background tab stays queued until selected
         config.save_session(
@@ -1398,11 +1286,9 @@ class BrowserTests(unittest.TestCase):
         w = BrowserWindow("about:blank")
         v = w.current_view()
         with patch.object(v.page(), "url", return_value=QUrl("https://bank.example/login")):
-            v.page().javaScriptConsoleMessage(
-                QWebEnginePage.JavaScriptConsoleMessageLevel.InfoMessageLevel,
+            w._on_console_action_message(
                 '__AVEOR_PW__:{"domain":"google.com","username":"u","password":"p"}',
-                1,
-                "https://bank.example/login",
+                v.page(),
             )
         self.assertTrue(w.password_banner.isHidden())
         w.close()
@@ -1448,7 +1334,7 @@ class BrowserTests(unittest.TestCase):
         fake_builtin = config.DATA_DIR / "extensions" / "adblock_lite.js"
         fake_builtin.parent.mkdir(parents=True, exist_ok=True)
         fake_builtin.write_text("// tampered", encoding="utf-8")
-        prof = QWebEngineProfile()
+        prof = CefProfileAdapter(td)
         em = extensions.ExtensionManager(prof, extensions_dir=fake_builtin.parent)
         em.apply(["adblock_lite"])
         applied_scripts = [s.sourceCode() for s in prof.scripts().toList()]

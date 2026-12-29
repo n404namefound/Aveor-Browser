@@ -4,6 +4,7 @@ from __future__ import annotations
 import atexit
 import ctypes
 from enum import Enum
+import json
 import math
 from pathlib import Path
 import sys
@@ -14,6 +15,7 @@ import urllib.request
 from cefpython3 import cefpython as cef
 from PySide6.QtCore import QObject, QTimer, QUrl, Qt, Signal
 from PySide6.QtGui import QIcon
+from PySide6.QtWebEngineCore import QWebEngineLoadingInfo, QWebEngineSettings
 from PySide6.QtWidgets import QWidget
 
 _ENGINE_INITIALIZED = False
@@ -127,6 +129,8 @@ class CefHistoryAdapter:
 
 class CefWebSettingsAdapter:
     """Stores per-view WebAttribute flags for UI compatibility."""
+
+    WebAttribute = QWebEngineSettings.WebAttribute
 
     def __init__(self):
         self._attrs: dict[object, bool] = {}
@@ -307,18 +311,15 @@ class CefProfileAdapter(QObject):
 class CefLoadingInfo:
     """Minimal loading error info compatible with BrowserNavigationMixin._on_loading_changed."""
 
-    class Status:
-        LoadStartedStatus = 0
-        LoadSucceededStatus = 2
-        LoadFailedStatus = 3
+    Status = QWebEngineLoadingInfo.LoadStatus
 
-    def __init__(self, status: int, url: QUrl, error_code: int = 0, error_str: str = ""):
+    def __init__(self, status, url: QUrl, error_code: int = 0, error_str: str = ""):
         self._status = status
         self._url = url
         self._error_code = error_code
         self._error_str = error_str
 
-    def status(self) -> int:
+    def status(self):
         return self._status
 
     def url(self) -> QUrl:
@@ -333,8 +334,26 @@ class CefLoadingInfo:
     def errorString(self) -> str:
         return self._error_str
 
-    def errorDomain(self) -> int:
-        return 0
+    def errorDomain(self):
+        return QWebEngineLoadingInfo.ErrorDomain.ConnectionErrorDomain
+
+
+class _NewWindowRequest:
+    """Minimal new-window request adapter for BrowserTabsMixin._on_new_window_requested."""
+
+    def __init__(self, url: QUrl, view: "CefWebView"):
+        self._url = url
+        self._view = view
+
+    def requestedUrl(self) -> QUrl:
+        return self._url
+
+    def isUserInitiated(self) -> bool:
+        return False
+
+    def openIn(self, page: "CefWebPage") -> None:
+        if page is not None and hasattr(page, "setUrl"):
+            page.setUrl(self._url)
 
 
 class _FullscreenRequest:
@@ -363,6 +382,7 @@ class CefWebPage(QObject):
     consoleActionMessage = Signal(str)
     passwordSubmitted = Signal(str, str)
     _pw_raw_submitted = Signal(str, str)
+    _js_raw_result = Signal(str, str)
 
     def __init__(self, view: "CefWebView", profile: CefProfileAdapter | None = None):
         super().__init__(view)
@@ -370,7 +390,21 @@ class CefWebPage(QObject):
         self._profile = profile
         self._settings = CefWebSettingsAdapter()
         self._muted = False
+        self._recently_audible = False
+        self._js_seq = 0
+        self._js_callbacks: dict[str, object] = {}
         self._pw_raw_submitted.connect(self.passwordSubmitted, Qt.ConnectionType.QueuedConnection)
+        self._js_raw_result.connect(self._deliver_js_result, Qt.ConnectionType.QueuedConnection)
+
+    def _deliver_js_result(self, req_id: str, raw_json: str) -> None:
+        cb = self._js_callbacks.pop(req_id, None)
+        if cb is None or not callable(cb):
+            return
+        try:
+            val = json.loads(raw_json)
+        except Exception:
+            val = None
+        cb(val)
 
     def setProfile(self, profile: CefProfileAdapter | None) -> None:
         self._profile = profile
@@ -386,6 +420,9 @@ class CefWebPage(QObject):
 
     def isAudioMuted(self) -> bool:
         return self._muted
+
+    def recentlyAudible(self) -> bool:
+        return self._recently_audible
 
     def setAudioMuted(self, muted: bool) -> None:
         self._muted = bool(muted)
@@ -404,18 +441,59 @@ class CefWebPage(QObject):
     def setInspectedPage(self, _other) -> None:
         pass
 
+    def setDevToolsPage(self, dev_page) -> None:
+        browser = self._view._cef_browser
+        if browser is None:
+            return
+        if dev_page is None:
+            try:
+                browser.CloseDevTools()
+            except Exception:
+                pass
+            return
+        dev_view = getattr(dev_page, "_view", None)
+        if dev_view is not None:
+            try:
+                hwnd = int(dev_view.winId())
+                if hwnd:
+                    wi = cef.WindowInfo()
+                    wi.SetAsChild(hwnd, [0, 0, max(1, dev_view.width()), max(1, dev_view.height())])
+                    browser.ShowDevTools(window_info=wi)
+            except Exception:
+                pass
+
     def runJavaScript(self, js: str, *args) -> None:
         cb = None
         for a in args:
             if callable(a):
                 cb = a
         browser = self._view._cef_browser
-        if browser is not None:
+        if browser is None:
+            if cb is not None:
+                QTimer.singleShot(0, lambda: cb(None))
+            return
+        if cb is None:
             try:
                 browser.ExecuteJavascript(js)
             except Exception:
                 pass
-        if cb is not None:
+            return
+        self._js_seq += 1
+        req_id = str(self._js_seq)
+        self._js_callbacks[req_id] = cb
+        wrapped = (
+            "(function(){try{"
+            f"var __r=eval({json.dumps(js)});"
+            f"if(window.__aveor_js_res)window.__aveor_js_res({json.dumps(req_id)},"
+            "JSON.stringify(__r===undefined?null:__r));"
+            "}catch(e){"
+            f"if(window.__aveor_js_res)window.__aveor_js_res({json.dumps(req_id)},'null');"
+            "}})();"
+        )
+        try:
+            browser.ExecuteJavascript(wrapped)
+        except Exception:
+            self._js_callbacks.pop(req_id, None)
             QTimer.singleShot(0, lambda: cb(None))
 
     def triggerAction(self, _action, _checked: bool = False) -> None:
@@ -518,6 +596,7 @@ class _CefClientHandler:
                     browser.ExecuteJavascript(code)
                 except Exception:
                     pass
+        self._view._on_cef_load_end()
 
     def OnConsoleMessage(self, browser=None, message: str = "", **_kwargs) -> None:
         if message and message.startswith(
@@ -527,6 +606,13 @@ class _CefClientHandler:
                 0,
                 lambda msg=message: self._view._page.consoleActionMessage.emit(msg),
             )
+
+    def OnBeforePopup(self, browser=None, frame=None, target_url: str = "", **_kwargs) -> bool:
+        if target_url:
+            req = _NewWindowRequest(QUrl(target_url), self._view)
+            QTimer.singleShot(0, lambda r=req: self._view._page.newWindowRequested.emit(r))
+            return True
+        return False
 
 
 def _resize_hwnd(hwnd: int, w: int, h: int) -> None:
@@ -562,6 +648,7 @@ class CefWebView(QWidget):
         self._can_go_back: bool = False
         self._can_go_forward: bool = False
         self._was_loading: bool = False
+        self._load_finished_emitted: bool = False
         _ACTIVE_VIEWS.add(self)
 
     def _ensure_browser(self) -> None:
@@ -579,6 +666,10 @@ class CefWebView(QWidget):
             bindings.SetFunction(
                 "__aveor_pw_submit",
                 lambda u, p: self._page._pw_raw_submitted.emit(str(u or ""), str(p or "")),
+            )
+            bindings.SetFunction(
+                "__aveor_js_res",
+                lambda rid, raw: self._page._js_raw_result.emit(str(rid), str(raw or "null")),
             )
             browser.SetJavascriptBindings(bindings)
             self._cef_browser = browser
@@ -632,10 +723,11 @@ class CefWebView(QWidget):
         url_str = url.toString() if isinstance(url, QUrl) else str(url)
         self._pending_url = url_str
         self._current_url = QUrl(url_str)
+        self._load_finished_emitted = False
         if self._cef_browser is not None:
             self._cef_browser.LoadUrl(url_str)
-        elif self.isVisible():
-            self._ensure_browser()
+        elif self.isVisible() or url_str != "about:blank":
+            QTimer.singleShot(0, self._ensure_browser)
 
     def setHtml(self, html_text: str, baseUrl: QUrl | None = None) -> None:
         data_url = "data:text/html;charset=utf-8," + quote(html_text, safe="")
@@ -696,9 +788,18 @@ class CefWebView(QWidget):
         self._can_go_forward = bool(can_go_forward)
         if is_loading and not self._was_loading:
             self._was_loading = True
+            self._load_finished_emitted = False
             QTimer.singleShot(0, lambda: (self.loadStarted.emit(), self.loadProgress.emit(25)))
         elif not is_loading and self._was_loading:
             self._was_loading = False
+            if not self._load_finished_emitted:
+                self._load_finished_emitted = True
+                QTimer.singleShot(0, lambda: (self.loadProgress.emit(100), self.loadFinished.emit(True)))
+
+    def _on_cef_load_end(self) -> None:
+        if not self._load_finished_emitted:
+            self._was_loading = False
+            self._load_finished_emitted = True
             QTimer.singleShot(0, lambda: (self.loadProgress.emit(100), self.loadFinished.emit(True)))
 
     def _on_cef_load_error(self, error_code: int, error_text: str, failed_url: str) -> None:
