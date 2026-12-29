@@ -10,6 +10,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import secrets
 import sys
 import threading
 import time
@@ -58,6 +59,20 @@ def init_engine(
         "root_cache_path": str(cache_dir),
         "persist_session_cookies": True,
     }
+    if getattr(sys, "frozen", False):
+        candidate_dirs = []
+        if hasattr(sys, "_MEIPASS"):
+            candidate_dirs.append(Path(sys._MEIPASS).resolve())
+        candidate_dirs.append(Path(sys.executable).resolve().parent)
+        for base_dir in candidate_dirs:
+            sub_exe = base_dir / "subprocess.exe"
+            if sub_exe.is_file() and "browser_subprocess_path" not in settings:
+                settings["browser_subprocess_path"] = str(sub_exe)
+            if (base_dir / "resources.pak").is_file() and "resources_dir_path" not in settings:
+                settings["resources_dir_path"] = str(base_dir)
+            locales_dir = base_dir / "locales"
+            if locales_dir.is_dir() and "locales_dir_path" not in settings:
+                settings["locales_dir_path"] = str(locales_dir)
     switches: dict[str, str] = {
         "autoplay-policy": "no-user-gesture-required",
     }
@@ -414,6 +429,7 @@ class CefWebPage(QObject):
         self._devtools_attach_token = 0
         self._last_devtools_closed = 0.0
         self._js_seq = 0
+        self._js_token = secrets.token_hex(8)
         self._js_callbacks: dict[str, object] = {}
         self._pw_raw_submitted.connect(self.passwordSubmitted, Qt.ConnectionType.QueuedConnection)
         self._js_raw_result.connect(self._deliver_js_result, Qt.ConnectionType.QueuedConnection)
@@ -631,17 +647,28 @@ class CefWebPage(QObject):
             except Exception:
                 pass
             return
+        expr = (js or "").strip().rstrip(";").strip()
+        if not expr:
+            QTimer.singleShot(0, lambda: cb(None))
+            return
         self._js_seq += 1
         req_id = str(self._js_seq)
         self._js_callbacks[req_id] = cb
+        console_prefix = json.dumps(f"__AVEOR_JS_RES__:{self._js_token}:{req_id}:")
+        req_id_js = json.dumps(req_id)
         wrapped = (
-            "(function(){try{"
-            f"var __r=eval({json.dumps(js)});"
-            f"if(window.__aveor_js_res)window.__aveor_js_res({json.dumps(req_id)},"
-            "JSON.stringify(__r===undefined?null:__r));"
+            "(function(){"
+            "var __send=function(p){"
+            f"if(typeof window.__aveor_js_res==='function'){{window.__aveor_js_res({req_id_js},p);}}"
+            f"else{{console.info({console_prefix}+p);}}"
+            "};"
+            "try{"
+            f"var __r=(\n{expr}\n);"
+            "__send(JSON.stringify(__r===undefined?null:__r));"
             "}catch(e){"
-            f"if(window.__aveor_js_res)window.__aveor_js_res({json.dumps(req_id)},'null');"
-            "}})();"
+            "__send('null');"
+            "}"
+            "})();"
         )
         try:
             browser.ExecuteJavascript(wrapped)
@@ -756,7 +783,16 @@ class _CefClientHandler:
         self._view._on_cef_load_end()
 
     def OnConsoleMessage(self, browser=None, message: str = "", **_kwargs) -> None:
-        if message and message.startswith(
+        if not message:
+            return
+        if message.startswith("__AVEOR_JS_RES__:"):
+            parts = message.split(":", 3)
+            if len(parts) == 4 and parts[1] == self._view._page._js_token:
+                req_id, payload = parts[2], parts[3]
+                if not self._view._closed and shiboken6.isValid(self._view) and shiboken6.isValid(self._view._page):
+                    self._view._page._js_raw_result.emit(req_id, payload)
+            return
+        if message.startswith(
             ("__AVEOR_SUGGEST__:", "__ZENITH_SUGGEST__:", "__AVEOR_NAV__:", "__ZENITH_NAV__:")
         ):
             self._view._emit_if_alive(

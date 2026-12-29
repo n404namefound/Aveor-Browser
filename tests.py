@@ -1820,6 +1820,48 @@ class BrowserTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_cef_run_javascript_trusted_types_csp(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class _CspHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Security-Policy", "require-trusted-types-for 'script'")
+                self.end_headers()
+                self.wfile.write(b"<html><head><title>CSP Test</title></head><body>OK</body></html>")
+
+            def log_message(self, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), _CspHandler)
+        port = srv.server_port
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            w = BrowserWindow("about:blank")
+            w.show()
+            v = w.current_view()
+            loop = QEventLoop()
+            v.loadFinished.connect(lambda _ok: loop.quit() if f":{port}/" in v.url().toString() else None)
+            v.setUrl(QUrl(f"http://127.0.0.1:{port}/"))
+            QTimer.singleShot(5000, loop.quit)
+            loop.exec()
+
+            res = []
+            lp2 = QEventLoop()
+            v.page().runJavaScript(
+                'document.readyState + "|" + document.title',
+                lambda val: (res.append(val), lp2.quit()),
+            )
+            QTimer.singleShot(4000, lp2.quit)
+            lp2.exec()
+            self.assertEqual(res, ["complete|CSP Test"])
+            w.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

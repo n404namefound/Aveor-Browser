@@ -1,4 +1,4 @@
-; Inno Setup script for Aveor Browser (per-user install, no admin rights required)
+; Inno Setup script for Aveor Browser (CEF build, per-user install, no admin rights required)
 #define MyAppName "Aveor Browser"
 #define MyAppVersion "1.1.1"
 #define MyAppExeName "Aveor.exe"
@@ -12,6 +12,10 @@ AppPublisher=Aveor Browser
 DefaultDirName={localappdata}\Programs\Aveor
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+CloseApplications=yes
+CloseApplicationsFilter=Aveor.exe,subprocess.exe
 OutputDir=..\dist
 OutputBaseFilename=Aveor-Setup-{#MyAppVersion}
 SetupIconFile=..\icons\aveor.ico
