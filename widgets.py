@@ -137,7 +137,26 @@ class CornerOverlay(QWidget):
                 )
         else:
             self.border_color = QColor(border_rgba)
+        self._update_region_mask()
         self.update()
+
+    def _update_region_mask(self) -> None:
+        w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return
+        if self.radius <= 0:
+            self.setMask(QRegion())
+            return
+        outer = QPainterPath()
+        outer.addRect(QRectF(0, 0, float(w), float(h)))
+        inner = QPainterPath()
+        inner.addRoundedRect(QRectF(1.0, 1.0, float(w) - 2.0, float(h) - 2.0), float(self.radius), float(self.radius))
+        spandrels = outer.subtracted(inner)
+        self.setMask(QRegion(spandrels.toFillPolygon().toPolygon()))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_region_mask()
 
     def paintEvent(self, event):
         if self.radius <= 0 or self.width() <= 0 or self.height() <= 0:
@@ -181,6 +200,7 @@ class RoundedWebContainer(QFrame):
     def set_radius(self, radius: int):
         self.radius = radius
         self.corner_overlay.radius = radius
+        self.corner_overlay._update_region_mask()
         self.corner_overlay.update()
 
     def set_theme_colors(self, radius: int, shell_hex: str, border_rgba: str):
