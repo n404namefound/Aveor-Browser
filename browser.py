@@ -355,9 +355,20 @@ class BrowserWindow(QMainWindow):
 
     RESIZE_MARGIN = 12
 
-    def __init__(self, start_url: str | None = None, incognito: bool = False, first_run: bool = False):
+    def __init__(
+        self,
+        start_url: str | None = None,
+        incognito: bool = False,
+        first_run: bool = False,
+        no_sandbox: bool = False,
+    ):
         super().__init__()
         self.incognito = incognito
+        self.no_sandbox = bool(
+            no_sandbox
+            or os.environ.get("QTWEBENGINE_DISABLE_SANDBOX") == "1"
+            or "--no-sandbox" in os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
+        )
         self.config = BrowserConfig.load()
         self.history_mgr = HistoryManager()
         self.password_mgr = PasswordManager()
@@ -1080,6 +1091,17 @@ class BrowserWindow(QMainWindow):
         self.progress_bar.setValue(0)
         self.progress_bar.setVisible(False)
         web_layout.addWidget(self.progress_bar)
+
+        self.sandbox_warning_banner = QLabel(
+            "⚠ Песочница Chromium отключена (--no-sandbox). Изоляция сайтов и безопасность снижены.",
+            self.web_container,
+        )
+        self.sandbox_warning_banner.setStyleSheet(
+            "background: #7f1d1d; color: #fef2f2; padding: 6px 12px; font-weight: 600;"
+        )
+        self.sandbox_warning_banner.setWordWrap(True)
+        self.sandbox_warning_banner.setVisible(self.no_sandbox)
+        web_layout.addWidget(self.sandbox_warning_banner)
 
         # Find Bar (Ctrl+F)
         self.find_bar = QFrame(self.web_container)
@@ -4607,14 +4629,13 @@ def listen_for_links(window: "BrowserWindow") -> QLocalServer:
     return server
 
 
-def _build_chromium_flags(cfg: BrowserConfig, safe_mode: bool = False) -> str:
-    flags = ["--autoplay-policy=no-user-gesture-required", "--disable-gpu-sandbox"]
+def _build_chromium_flags(cfg: BrowserConfig, safe_mode: bool = False, no_sandbox: bool = False) -> str:
+    flags = ["--autoplay-policy=no-user-gesture-required"]
     if safe_mode:
         flags.extend([
             "--disable-gpu",
             "--disable-gpu-compositing",
             "--disable-d3d11",
-            "--no-sandbox",
             "--num-raster-threads=1",
         ])
     elif not cfg.hardware_acceleration:
@@ -4623,6 +4644,8 @@ def _build_chromium_flags(cfg: BrowserConfig, safe_mode: bool = False) -> str:
         flags.extend(["--renderer-process-limit=2", "--num-raster-threads=1"])
     elif cfg.performance_mode == "balanced":
         flags.extend(["--renderer-process-limit=4", "--num-raster-threads=2"])
+    if no_sandbox:
+        flags.append("--no-sandbox")
     if cfg.proxy_enabled and cfg.proxy.strip():
         flags.append(f"--proxy-server={cfg.proxy.strip()}")
     return " ".join(flags)
@@ -4678,12 +4701,13 @@ def main():
 
     if safe_mode:
         os.environ["QT_OPENGL"] = "software"
+    if force_no_sandbox:
         os.environ["QTWEBENGINE_DISABLE_SANDBOX"] = "1"
-    elif force_no_sandbox or app_config.IS_FROZEN:
-        # On Windows --onefile bundles running from %TEMP%\_MEI*, QtWebEngine sandbox often fails on other PCs
-        os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
 
-    os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", _build_chromium_flags(cfg, safe_mode=safe_mode))
+    os.environ.setdefault(
+        "QTWEBENGINE_CHROMIUM_FLAGS",
+        _build_chromium_flags(cfg, safe_mode=safe_mode, no_sandbox=force_no_sandbox),
+    )
     QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
 
     app = QApplication(sys.argv[:1])
@@ -4721,6 +4745,7 @@ def main():
     window = BrowserWindow(
         start_url=start_url,
         first_run=(start_url is None and is_first),
+        no_sandbox=force_no_sandbox,
     )
     window.show()
     QTimer.singleShot(2500, lambda: pending_marker.unlink(missing_ok=True))

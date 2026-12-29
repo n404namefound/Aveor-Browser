@@ -1215,10 +1215,18 @@ class BrowserTests(unittest.TestCase):
 
         cfg = BrowserConfig()
         normal_flags = browser._build_chromium_flags(cfg, safe_mode=False)
-        self.assertIn("--disable-gpu-sandbox", normal_flags)
+        self.assertNotIn("--disable-gpu-sandbox", normal_flags)
+        self.assertNotIn("--no-sandbox", normal_flags)
         safe_flags = browser._build_chromium_flags(cfg, safe_mode=True)
-        for flag in ("--disable-gpu", "--disable-gpu-compositing", "--disable-d3d11", "--no-sandbox"):
+        for flag in ("--disable-gpu", "--disable-gpu-compositing", "--disable-d3d11"):
             self.assertIn(flag, safe_flags)
+        self.assertNotIn("--no-sandbox", safe_flags)
+        ns_flags = browser._build_chromium_flags(cfg, safe_mode=False, no_sandbox=True)
+        self.assertIn("--no-sandbox", ns_flags)
+
+        w_ns = BrowserWindow("about:blank", no_sandbox=True)
+        self.assertFalse(w_ns.sandbox_warning_banner.isHidden())
+        w_ns.close()
 
         w = BrowserWindow("about:blank")
         v = w.current_view()
