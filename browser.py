@@ -362,6 +362,17 @@ class BrowserWindow(QMainWindow):
         self.history_mgr = HistoryManager()
         self.password_mgr = PasswordManager()
         self.domain_rules = DomainRulesManager()
+        self._startup_data_warnings: list[str] = [
+            msg
+            for msg in (
+                getattr(app_config, "LAST_CONFIG_LOAD_ERROR", ""),
+                getattr(self.password_mgr, "load_error", ""),
+                getattr(self.domain_rules, "load_error", ""),
+            )
+            if msg
+        ]
+        if self._startup_data_warnings:
+            QTimer.singleShot(350, self._notify_startup_data_warnings)
         self.automation_mgr = AutomationManager()
         self.scheduler = SiteScheduler()
         self.stats_mgr = StatsManager()
@@ -4383,8 +4394,16 @@ class BrowserWindow(QMainWindow):
             self.password_mgr.add_or_update(domain, username, password, origin=origin)
             self._update_password_button()
             self._show_toast(f"Пароль для {domain} сохранён", "lock")
-        except Exception:
-            pass
+        except Exception as exc:
+            self._show_toast(f"Ошибка сохранения пароля: {exc}", "alert")
+
+    def _notify_startup_data_warnings(self):
+        warnings = getattr(self, "_startup_data_warnings", None)
+        if not warnings:
+            return
+        self._startup_data_warnings = []
+        for msg in warnings:
+            self._show_toast(msg, "alert")
 
     def _check_scheduled_sites(self):
         if not hasattr(self, "scheduler"):

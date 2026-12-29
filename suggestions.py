@@ -96,7 +96,8 @@ class HistoryManager:
 
     def _save(self) -> None:
         try:
-            self.path.write_text(
+            app_config.atomic_write_text(
+                self.path,
                 json.dumps(self.items, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )

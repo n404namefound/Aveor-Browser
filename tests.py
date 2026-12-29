@@ -1497,6 +1497,62 @@ class BrowserTests(unittest.TestCase):
         )
         self.assertEqual(cli3, [])
 
+    def test_stage2_data_loss_prevention(self):
+        import security_data
+
+        td = Path(self._tmp.name)
+
+        # 1) Corrupt config.json is backed up as .bak and warning is recorded
+        cfg_path = td / "config.json"
+        corrupt_cfg = "{bad json!!!"
+        cfg_path.write_text(corrupt_cfg, encoding="utf-8")
+        cfg_loaded = config.BrowserConfig.load(cfg_path)
+        self.assertIsInstance(cfg_loaded, config.BrowserConfig)
+        self.assertTrue((td / "config.json.bak").exists())
+        self.assertEqual((td / "config.json.bak").read_text(encoding="utf-8"), corrupt_cfg)
+        self.assertTrue(bool(config.LAST_CONFIG_LOAD_ERROR))
+
+        # 2) Corrupt passwords.aveor is backed up, write-locked (read_only=True), and BrowserWindow still starts
+        pw_path = td / "passwords.aveor"
+        pw_path.write_bytes(b"AVEOR_CORRUPT_BYTES")
+        pm = security_data.PasswordManager(pw_path)
+        self.assertTrue(pm.read_only)
+        self.assertTrue(bool(pm.load_error))
+        self.assertTrue((td / "passwords.aveor.bak").exists())
+        with self.assertRaises(RuntimeError):
+            pm.add_or_update("example.com", "u", "p")
+        self.assertEqual(pw_path.read_bytes(), b"AVEOR_CORRUPT_BYTES")
+
+        # 3) Corrupt domain_rules.json is backed up and write-locked
+        dr_path = td / "domain_rules.json"
+        dr_path.write_text("[not-a-dict]", encoding="utf-8")
+        dm = security_data.DomainRulesManager(dr_path)
+        self.assertTrue(dm.read_only)
+        self.assertTrue(bool(dm.load_error))
+        self.assertTrue((td / "domain_rules.json.bak").exists())
+        with self.assertRaises(RuntimeError):
+            dm.set_rule("example.com", {"zoom": 1.2})
+
+        # 4) BrowserWindow starts cleanly with corrupt files and records startup warnings
+        w = BrowserWindow("about:blank")
+        self.assertTrue(len(w._startup_data_warnings) >= 2)
+        w.close()
+
+        # 5) ZIP backup re-encrypts passwords with user password and restores cleanly
+        pw_path.unlink(missing_ok=True)
+        dr_path.unlink(missing_ok=True)
+        pm_ok = security_data.PasswordManager(pw_path)
+        pm_ok.add_or_update("portable.example", "alice", "pw-123")
+        zip_bak = td / "portable_bak.zip"
+        security_data.create_profile_backup_zip(zip_bak, password="zip-secret-99")
+        pw_path.unlink(missing_ok=True)
+        with self.assertRaises(ValueError):
+            security_data.restore_profile_backup_zip(zip_bak, password="")
+        restored = security_data.restore_profile_backup_zip(zip_bak, password="zip-secret-99")
+        self.assertIn("passwords.aveor", restored)
+        pm_restored = security_data.PasswordManager(pw_path)
+        self.assertEqual(len(pm_restored.match_origin("https://portable.example")), 1)
+
     def test_block3_block4_power_tools_ui_builder_and_i18n(self):
         from datetime import datetime
         import i18n

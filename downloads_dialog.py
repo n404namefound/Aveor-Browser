@@ -180,7 +180,8 @@ class DownloadsPageWidget(QWidget):
 
     def _save_records(self):
         try:
-            self.storage_path.write_text(
+            app_config.atomic_write_text(
+                self.storage_path,
                 json.dumps(self._records[:100], ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )

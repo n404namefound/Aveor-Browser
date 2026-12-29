@@ -2,9 +2,78 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+LAST_CONFIG_LOAD_ERROR: str = ""
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Atomically write bytes via a temporary file in the same directory and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+    """Atomically write text via atomic_write_bytes."""
+    atomic_write_bytes(path, text.encode(encoding))
+
+
+def backup_corrupt_file(path: Path) -> Path | None:
+    """Save a .bak copy of a corrupt file before recovery/reset."""
+    if not path.exists():
+        return None
+    bak = path.with_name(f"{path.name}.bak")
+    if bak.exists():
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        bak = path.with_name(f"{path.name}.{stamp}.bak")
+    try:
+        shutil.copy2(path, bak)
+        return bak
+    except OSError:
+        return None
+
+
+def backup_profile_files(names: tuple[str, ...] | None = None) -> list[Path]:
+    """Copy current profile files into DATA_DIR/backups before restore/import."""
+    targets = names or (
+        CONFIG_PATH.name,
+        SESSION_PATH.name,
+        DOWNLOADS_PATH.name,
+        "history.json",
+        "passwords.aveor",
+        "domain_rules.json",
+    )
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    bak_dir = DATA_DIR / "backups" / f"pre_import_{stamp}"
+    copied: list[Path] = []
+    for name in targets:
+        src = DATA_DIR / name
+        if src.exists() and src.is_file():
+            bak_dir.mkdir(parents=True, exist_ok=True)
+            dst = bak_dir / name
+            try:
+                shutil.copy2(src, dst)
+                copied.append(dst)
+            except OSError:
+                pass
+    return copied
 
 IS_FROZEN = bool(getattr(sys, "frozen", False))
 BUNDLE_DIR = (
@@ -245,14 +314,22 @@ class BrowserConfig:
 
     @classmethod
     def load(cls, path: Path | None = None) -> "BrowserConfig":
+        global LAST_CONFIG_LOAD_ERROR
+        LAST_CONFIG_LOAD_ERROR = ""
         target = path if path is not None else CONFIG_PATH
         if not target.exists():
             cfg = cls()
             cfg.save(target)
             return cfg
         try:
-            raw: dict[str, Any] = json.loads(target.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            raw: Any = json.loads(target.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("config.json must be a JSON object")
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            bak = backup_corrupt_file(target)
+            LAST_CONFIG_LOAD_ERROR = (
+                f"Повреждённый {target.name} сохранён в {bak.name if bak else '.bak'}; загружены настройки по умолчанию ({exc})."
+            )
             cfg = cls()
             cfg.save(target)
             return cfg
@@ -266,7 +343,8 @@ class BrowserConfig:
 
     def save(self, path: Path | None = None) -> None:
         target = path if path is not None else CONFIG_PATH
-        target.write_text(
+        atomic_write_text(
+            target,
             json.dumps(asdict(self), ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
@@ -286,7 +364,8 @@ def load_session(path: Path | None = None) -> dict[str, Any]:
 def save_session(data: dict[str, Any], path: Path | None = None) -> None:
     target = path if path is not None else SESSION_PATH
     try:
-        target.write_text(
+        atomic_write_text(
+            target,
             json.dumps(data, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )

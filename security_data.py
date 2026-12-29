@@ -219,6 +219,8 @@ class PasswordManager:
     def __init__(self, path: Path | None = None):
         self._explicit_path = path
         self.entries: list[dict[str, str]] = []
+        self.read_only: bool = False
+        self.load_error: str = ""
         self.load()
 
     @property
@@ -227,20 +229,30 @@ class PasswordManager:
 
     def load(self):
         self.entries = []
+        self.read_only = False
+        self.load_error = ""
         if not self.path.exists():
             return
         try:
             raw = unprotect_local_vault(self.path.read_bytes())
             data = json.loads(raw.decode("utf-8"))
-            if isinstance(data, list):
-                self.entries = [e for e in data if isinstance(e, dict) and e.get("domain") and e.get("username")]
-        except Exception:
+            if not isinstance(data, list):
+                raise ValueError("Формат списка паролей повреждён")
+            self.entries = [e for e in data if isinstance(e, dict) and e.get("domain") and e.get("username")]
+        except Exception as exc:
+            bak = app_config.backup_corrupt_file(self.path)
             self.entries = []
+            self.read_only = True
+            self.load_error = (
+                f"Не удалось расшифровать {self.path.name} (копия: {bak.name if bak else 'нет'}). "
+                f"Запись заблокирована: {exc}"
+            )
 
     def save(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.read_only:
+            raise RuntimeError(self.load_error or "Хранилище паролей повреждено — запись заблокирована")
         payload = json.dumps(self.entries, ensure_ascii=False, indent=2).encode("utf-8")
-        self.path.write_bytes(protect_local_vault(payload))
+        app_config.atomic_write_bytes(self.path, protect_local_vault(payload))
 
     def list_all(self) -> list[dict[str, str]]:
         return [dict(e) for e in self.entries]
@@ -319,6 +331,8 @@ class PasswordManager:
         return False
 
     def clear(self):
+        if self.read_only:
+            raise RuntimeError(self.load_error or "Хранилище паролей повреждено — запись заблокирована")
         self.entries = []
         if self.path.exists():
             try:
@@ -358,6 +372,8 @@ class DomainRulesManager:
     def __init__(self, path: Path | None = None):
         self._explicit_path = path
         self.rules: dict[str, dict] = {}
+        self.read_only: bool = False
+        self.load_error: str = ""
         self.load()
 
     @property
@@ -366,20 +382,34 @@ class DomainRulesManager:
 
     def load(self):
         self.rules = {}
+        self.read_only = False
+        self.load_error = ""
         if not self.path.exists():
             return
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                for k, v in data.items():
-                    if isinstance(k, str) and isinstance(v, dict):
-                        self.rules[_normalize_host(k)] = self._sanitize_rule(v)
-        except Exception:
+            if not isinstance(data, dict):
+                raise ValueError("domain_rules.json должен быть JSON-объектом")
+            for k, v in data.items():
+                if isinstance(k, str) and isinstance(v, dict):
+                    self.rules[_normalize_host(k)] = self._sanitize_rule(v)
+        except Exception as exc:
+            bak = app_config.backup_corrupt_file(self.path)
             self.rules = {}
+            self.read_only = True
+            self.load_error = (
+                f"Повреждён {self.path.name} (копия: {bak.name if bak else 'нет'}). "
+                f"Запись заблокирована: {exc}"
+            )
 
     def save(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self.rules, ensure_ascii=False, indent=2), encoding="utf-8")
+        if self.read_only:
+            raise RuntimeError(self.load_error or "Файл правил доменов повреждён — запись заблокирована")
+        app_config.atomic_write_text(
+            self.path,
+            json.dumps(self.rules, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
 
     @staticmethod
     def _sanitize_rule(raw: dict) -> dict:
@@ -435,7 +465,7 @@ class DomainRulesManager:
         return {k: dict(v) for k, v in sorted(self.rules.items())}
 
 
-def create_profile_backup_zip(dest_zip: Path) -> Path:
+def create_profile_backup_zip(dest_zip: Path, password: str = "") -> Path:
     """Create a portable ZIP backup of Aveor user configuration, bookmarks, rules, vault, and extensions."""
     data_dir = app_config.DATA_DIR
     dest_zip.parent.mkdir(parents=True, exist_ok=True)
@@ -444,18 +474,37 @@ def create_profile_backup_zip(dest_zip: Path) -> Path:
         app_config.SESSION_PATH,
         app_config.DOWNLOADS_PATH,
         data_dir / "history.json",
-        data_dir / "passwords.aveor",
         data_dir / "domain_rules.json",
     ]
+    pw_path = data_dir / "passwords.aveor"
     ext_dir = data_dir / "extensions"
-    with zipfile.ZipFile(dest_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for f in files_to_include:
-            if f.exists() and f.is_file():
-                zf.write(f, arcname=f.name)
-        if ext_dir.exists() and ext_dir.is_dir():
-            for p in ext_dir.rglob("*"):
-                if p.is_file():
-                    zf.write(p, arcname=str(Path("extensions") / p.relative_to(ext_dir)))
+    import tempfile
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest_zip.name}.", suffix=".tmp", dir=str(dest_zip.parent))
+    os.close(fd)
+    tmp_zip = Path(tmp_name)
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for f in files_to_include:
+                if f.exists() and f.is_file():
+                    zf.write(f, arcname=f.name)
+            if pw_path.exists() and pw_path.is_file():
+                if password:
+                    pw_mgr = PasswordManager(pw_path)
+                    if pw_mgr.read_only:
+                        raise RuntimeError(pw_mgr.load_error or "Не удалось прочитать passwords.aveor для бэкапа")
+                    payload = json.dumps(pw_mgr.list_all(), ensure_ascii=False, indent=2).encode("utf-8")
+                    zf.writestr("passwords.aveor", encrypt_bytes_with_password(payload, password))
+                else:
+                    zf.write(pw_path, arcname="passwords.aveor")
+            if ext_dir.exists() and ext_dir.is_dir():
+                for p in ext_dir.rglob("*"):
+                    if p.is_file():
+                        zf.write(p, arcname=str(Path("extensions") / p.relative_to(ext_dir)))
+        os.replace(tmp_zip, dest_zip)
+    except Exception:
+        tmp_zip.unlink(missing_ok=True)
+        raise
     return dest_zip
 
 
@@ -539,10 +588,12 @@ def restore_profile_backup_zip(
     include_proxy: bool = False,
     include_allow_permissions: bool = False,
     include_domain_rules: bool = True,
+    password: str = "",
 ) -> list[str]:
     """Restore profile files from a backup ZIP safely inside DATA_DIR (zip-slip & size safe)."""
     data_dir = app_config.DATA_DIR.resolve()
     data_dir.mkdir(parents=True, exist_ok=True)
+    app_config.backup_profile_files()
     restored: list[str] = []
     remaining = MAX_ZIP_TOTAL_BYTES
     allowed_top = {
@@ -594,12 +645,18 @@ def restore_profile_backup_zip(
                     target = app_config.SESSION_PATH
                 elif rel.name == app_config.DOWNLOADS_PATH.name:
                     target = app_config.DOWNLOADS_PATH
+                elif rel.name == "passwords.aveor":
+                    target = data_dir / rel.name
+                    if raw.startswith(_ENC_MAGIC) or raw.startswith(b"AVEOR_ENC_V2"):
+                        if not password:
+                            raise ValueError("Для восстановления зашифрованных паролей из ZIP требуется пароль")
+                        plain = decrypt_bytes_with_password(raw, password)
+                        raw = protect_local_vault(plain)
                 else:
                     target = data_dir / rel.name
             else:
                 continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(raw)
+            app_config.atomic_write_bytes(target, raw)
             restored.append(info.filename)
     return restored
 
@@ -627,8 +684,7 @@ def export_sync_bundle(dest_file: Path, password: str) -> Path:
     }
     compressed = zlib.compress(json.dumps(payload, ensure_ascii=False).encode("utf-8"), level=6)
     encrypted = encrypt_bytes_with_password(compressed, password)
-    dest_file.parent.mkdir(parents=True, exist_ok=True)
-    dest_file.write_bytes(_SYNC_MAGIC + encrypted)
+    app_config.atomic_write_bytes(dest_file, _SYNC_MAGIC + encrypted)
     return dest_file
 
 
@@ -646,6 +702,7 @@ def _load_sync_payload(src_file: Path, password: str) -> dict:
 def inspect_sync_bundle(src_file: Path, password: str) -> dict[str, object]:
     """Decrypt and summarize a .aveor sync bundle without modifying local files."""
     payload = _load_sync_payload(src_file, password)
+    app_config.backup_profile_files()
     inc_cfg = payload.get("config", {})
     proxy_enabled = False
     allow_permissions: list[str] = []
@@ -705,6 +762,7 @@ def import_sync_bundle(
 ) -> dict[str, int]:
     """Decrypt and import a .aveor sync bundle into the current profile."""
     payload = _load_sync_payload(src_file, password)
+    app_config.backup_profile_files()
 
     cfg = app_config.BrowserConfig.load()
     inc_cfg = payload.get("config", {})
@@ -773,6 +831,6 @@ def import_sync_bundle(
                 and name.lower() not in BUILTIN_EXTENSION_FILES
                 and isinstance(code, str)
             ):
-                (ext_dir / name).write_text(code, encoding="utf-8")
+                app_config.atomic_write_text(ext_dir / name, code, encoding="utf-8")
 
     return {"passwords": pw_count, "domain_rules": rules_count}

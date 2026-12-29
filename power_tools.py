@@ -108,8 +108,7 @@ class AutomationManager:
             self.macros = []
 
     def save(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self.macros, ensure_ascii=False, indent=2), encoding="utf-8")
+        app_config.atomic_write_text(self.path, json.dumps(self.macros, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def add_macro(self, name: str, target_url: str, steps: list[dict]) -> dict:
         clean_name = (name or "").strip()
@@ -190,8 +189,7 @@ class SiteScheduler:
             self.tasks = []
 
     def save(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self.tasks, ensure_ascii=False, indent=2), encoding="utf-8")
+        app_config.atomic_write_text(self.path, json.dumps(self.tasks, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def add_task(self, url: str, time_hhmm: str, title: str = "") -> dict:
         clean_url = (url or "").strip()
@@ -272,8 +270,7 @@ class StatsManager:
 
     def save(self):
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
+            app_config.atomic_write_text(self.path, json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
         except OSError:
             pass
 

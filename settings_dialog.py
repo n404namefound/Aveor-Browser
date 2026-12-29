@@ -2388,7 +2388,19 @@ class SettingsPageWidget(QWidget):
         path, _ = QFileDialog.getSaveFileName(self, "Сохранить резервную копию", "aveor_backup.zip", "ZIP (*.zip)")
         if not path:
             return
-        create_profile_backup_zip(Path(path))
+        pw = ""
+        if PasswordManager().list_all():
+            pw, ok = QInputDialog.getText(
+                self,
+                "Пароль для резервной копии",
+                "Введите пароль для перешифрования паролей в ZIP (для переноса на другой ПК):",
+                QLineEdit.EchoMode.Password,
+            )
+            if not ok or not pw:
+                if hasattr(self, "lbl_sync_status"):
+                    self.lbl_sync_status.setText("Экспорт отменён: нужен пароль для защиты паролей.")
+                return
+        create_profile_backup_zip(Path(path), password=pw)
         if hasattr(self, "lbl_sync_status"):
             self.lbl_sync_status.setText(f"Резервная копия сохранена: {Path(path).name}")
 
@@ -2405,13 +2417,29 @@ class SettingsPageWidget(QWidget):
         opts = _confirm_import_dialog(self, "Подтверждение восстановления из ZIP", summary)
         if opts is None:
             return
-        restored = restore_profile_backup_zip(
-            Path(path),
-            include_extensions=opts["include_extensions"],
-            include_proxy=opts["include_proxy"],
-            include_allow_permissions=opts["include_allow_permissions"],
-            include_domain_rules=opts["include_domain_rules"],
-        )
+        pw = ""
+        if summary.get("passwords_present"):
+            pw, ok = QInputDialog.getText(
+                self,
+                "Пароль резервной копии",
+                "Если пароли в ZIP защищены паролем, введите его (иначе оставьте пустым):",
+                QLineEdit.EchoMode.Password,
+            )
+            if not ok:
+                return
+        try:
+            restored = restore_profile_backup_zip(
+                Path(path),
+                include_extensions=opts["include_extensions"],
+                include_proxy=opts["include_proxy"],
+                include_allow_permissions=opts["include_allow_permissions"],
+                include_domain_rules=opts["include_domain_rules"],
+                password=pw,
+            )
+        except Exception as exc:
+            if hasattr(self, "lbl_sync_status"):
+                self.lbl_sync_status.setText(f"Ошибка восстановления: {exc}")
+            return
         self._refresh_passwords_list()
         self._refresh_domain_rules_list()
         if hasattr(self, "lbl_sync_status"):
@@ -2853,6 +2881,7 @@ class SettingsPageWidget(QWidget):
                 for k, v in perms.items()
             }
         known = {f.name for f in dc_fields(BrowserConfig)}
+        app_config.backup_profile_files((app_config.CONFIG_PATH.name,))
         for k, v in sanitized.items():
             if k in known:
                 setattr(self.config, k, v)
