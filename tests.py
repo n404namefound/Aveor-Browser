@@ -1707,7 +1707,7 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(sm.data["pages_loaded"], 2)
         self.assertEqual(sm.top_domains(1)[0], ("python.org", 2))
         diag = power_tools.run_diagnostics(check_network=False)
-        self.assertEqual(diag["app_version"], "1.1.0")
+        self.assertEqual(diag["app_version"], "1.1.1")
         self.assertIn("МБ", diag["profile_size_mb"])
 
         # 4) i18n + UI Builder (sidebar right + toolbar buttons + English)

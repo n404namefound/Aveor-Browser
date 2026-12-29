@@ -21,10 +21,30 @@ from PySide6.QtWebEngineCore import qWebEngineChromiumVersion
 
 import config as app_config
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 UPDATE_PUBLIC_KEY_HEX = "201d43c3db9eb8f5d672bf9f23b91584b091efec19fe6e6f9d531c62ab350919"
 
 CHANGELOG: list[dict[str, object]] = [
+    {
+        "version": "1.1.1",
+        "date": "2026-12-29",
+        "items": [
+            "Безопасность паролей: изоляция в UserWorld + QWebChannel, автозаполнение только по клику и только для HTTPS",
+            "Подтверждение импорта (JSON/ZIP/.aveor) и разрешений Chrome-расширений перед установкой",
+            "Проверка обновлений по Ed25519-подписи и SHA-256, защита аргументов --untrusted-args",
+            "Надёжность данных: атомарная запись, .bak для битых файлов, шифрование AES-256-GCM (PBKDF2 600k) и только DPAPI",
+            "Возвращена песочница Chromium, сборка onedir и установщик Inno Setup без прав администратора",
+            "Удалён Яндекс из поиска и подсказок, отключены подсказки в инкогнито и утечки фавиконок, XML через defusedxml",
+        ],
+        "items_en": [
+            "Password security: UserWorld + QWebChannel isolation, click-only HTTPS autofill",
+            "Confirmation dialogs for imports (JSON/ZIP/.aveor) and Chrome extension permissions",
+            "Signed updates via Ed25519 + SHA-256 and --untrusted-args isolation",
+            "Data safety: atomic writes, .bak backups for corrupt files, AES-256-GCM (600k PBKDF2), DPAPI-only local vault",
+            "Chromium sandbox restored, onedir build, and per-user Inno Setup installer",
+            "Removed Yandex from search/suggestions, disabled incognito suggestions & favicon leaks, defusedxml XML parsing",
+        ],
+    },
     {
         "version": "1.1.0",
         "date": "2026-12-28",

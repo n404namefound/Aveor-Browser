@@ -1,6 +1,6 @@
 ; Inno Setup script for Aveor Browser (per-user install, no admin rights required)
 #define MyAppName "Aveor Browser"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.1.1"
 #define MyAppExeName "Aveor.exe"
 #define MyProgId "AveorHTML"
 
