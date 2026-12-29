@@ -1394,8 +1394,9 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
         if v is None:
             return
         if not self.devtools_panel.isHidden() and self.devtools_panel._target_page is v.page():
-            self.devtools_panel.detach()
-            return
+            if getattr(v.page(), "hasDevTools", lambda: True)():
+                self.devtools_panel.detach()
+                return
         self.devtools_panel.attach(v.page(), v.title())
         total = max(840, self.viewport_splitter.width())
         dt_w = max(360, int(total * 0.38))

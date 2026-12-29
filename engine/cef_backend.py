@@ -6,6 +6,7 @@ import ctypes
 from ctypes import wintypes
 from enum import Enum
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -20,11 +21,20 @@ from PySide6.QtCore import QObject, QTimer, QUrl, Qt, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWebEngineCore import QWebEngineLoadingInfo, QWebEnginePage, QWebEngineSettings
 from PySide6.QtWidgets import QWidget
+import shiboken6
 
 _ENGINE_INITIALIZED = False
 _ENGINE_SHUTDOWN = False
+_IN_MESSAGE_LOOP = False
 _PUMP_TIMER: QTimer | None = None
 _ACTIVE_VIEWS: set["CefWebView"] = set()
+_DEVTOOLS_LOG = logging.getLogger("aveor.devtools")
+
+
+def _dt_log(msg: str) -> None:
+    _DEVTOOLS_LOG.info(msg)
+    if os.environ.get("AVEOR_DEVTOOLS_DEBUG") == "1":
+        print(f"[AveorDevTools] {msg}", file=sys.stderr, flush=True)
 
 
 def is_engine_initialized() -> bool:
@@ -61,7 +71,6 @@ def init_engine(
     if proxy and proxy.strip():
         switches["proxy-server"] = proxy.strip()
 
-    sys.excepthook = cef.ExceptHook
     cef.Initialize(settings=settings, switches=switches)
     _ENGINE_INITIALIZED = True
     _ENGINE_SHUTDOWN = False
@@ -69,8 +78,14 @@ def init_engine(
 
 
 def process_engine_events() -> None:
-    if _ENGINE_INITIALIZED and not _ENGINE_SHUTDOWN:
+    global _IN_MESSAGE_LOOP
+    if not _ENGINE_INITIALIZED or _ENGINE_SHUTDOWN or _IN_MESSAGE_LOOP:
+        return
+    _IN_MESSAGE_LOOP = True
+    try:
         cef.MessageLoopWork()
+    finally:
+        _IN_MESSAGE_LOOP = False
 
 
 def start_message_loop_pump(interval_ms: int = 10) -> None:
@@ -457,53 +472,81 @@ class CefWebPage(QObject):
     def setLifecycleState(self, state) -> None:
         self._lifecycle_state = state
 
+    def hasDevTools(self) -> bool:
+        browser = self._view._cef_browser
+        if browser is None:
+            return False
+        try:
+            return bool(browser.HasDevTools())
+        except Exception:
+            return False
+
     def setDevToolsPage(self, dev_page, _retry: int = 0) -> None:
         if _retry == 0:
             self._devtools_attach_token += 1
         token = self._devtools_attach_token
         browser = self._view._cef_browser
         if dev_page is None:
+            _dt_log(f"detach token={token}")
             prev_page = self._devtools_target_page
             self._devtools_target_page = None
             prev_view = getattr(prev_page, "_view", None)
-            if prev_view is not None:
+            if prev_view is not None and shiboken6.isValid(prev_view):
                 prev_view._embedded_hwnd = 0
             if browser is not None:
                 try:
                     if browser.HasDevTools():
                         browser.CloseDevTools()
                         self._last_devtools_closed = time.monotonic()
-                except Exception:
-                    pass
+                        _dt_log("CloseDevTools() called")
+                except Exception as exc:
+                    _dt_log(f"CloseDevTools() error: {exc}")
+            if shiboken6.isValid(self._view) and not self._view._closed:
+                QTimer.singleShot(0, lambda v=self._view: v._sync_bounds() if shiboken6.isValid(v) and not v._closed else None)
             return
 
         dev_view = getattr(dev_page, "_view", None)
-        if dev_view is None:
+        if dev_view is None or not shiboken6.isValid(dev_view) or dev_view._closed:
             return
         dev_view._is_devtools_host = True
         if dev_view._cef_browser is not None:
             dev_view._close_cef_browser()
         self._devtools_target_page = dev_page
 
+        # Defer the actual ShowDevTools() call on retry==0 so modal loops (e.g. QMenu.exec) exit first
+        if _retry == 0:
+            _dt_log(f"schedule ShowDevTools token={token}")
+            QTimer.singleShot(
+                0,
+                lambda t=token, dp=dev_page: (
+                    self.setDevToolsPage(dp, _retry=1) if self._devtools_attach_token == t else None
+                ),
+            )
+            return
+
         if browser is None:
-            if _retry < 25:
+            if _retry < 30:
                 QTimer.singleShot(
                     40,
                     lambda t=token, dp=dev_page, r=_retry + 1: (
                         self.setDevToolsPage(dp, _retry=r) if self._devtools_attach_token == t else None
                     ),
                 )
+            else:
+                _dt_log(f"aborted token={token}: target browser still None")
             return
 
         try:
             if browser.HasDevTools():
                 browser.CloseDevTools()
                 self._last_devtools_closed = time.monotonic()
+                _dt_log("closed previous DevTools before reopen")
         except Exception:
             pass
         elapsed = time.monotonic() - self._last_devtools_closed
-        if elapsed < 0.12 and _retry < 5:
-            wait_ms = max(30, int((0.12 - elapsed) * 1000))
+        if elapsed < 0.15 and _retry < 8:
+            wait_ms = max(35, int((0.15 - elapsed) * 1000))
+            _dt_log(f"waiting {wait_ms}ms after CloseDevTools before ShowDevTools (token={token})")
             QTimer.singleShot(
                 wait_ms,
                 lambda t=token, dp=dev_page, r=_retry + 1: (
@@ -512,31 +555,53 @@ class CefWebPage(QObject):
             )
             return
         before_hwnds = _find_devtools_hwnds()
+        _dt_log(f"calling ShowDevTools() token={token}, before_hwnds={before_hwnds}")
         try:
             browser.ShowDevTools()
-        except Exception:
+        except Exception as exc:
+            _dt_log(f"ShowDevTools() failed: {exc}")
             return
         self._poll_and_embed_devtools(token, browser, dev_view, before_hwnds, attempt=0)
 
-    def _poll_and_embed_devtools(self, token: int, browser, dev_view: "CefWebView", before_hwnds: set[int], attempt: int) -> None:
-        if token != self._devtools_attach_token or self._view._cef_browser is not browser:
+    def _poll_and_embed_devtools(
+        self, token: int, browser, dev_view: "CefWebView", before_hwnds: set[int], attempt: int
+    ) -> None:
+        if (
+            token != self._devtools_attach_token
+            or not shiboken6.isValid(self._view)
+            or self._view._closed
+            or self._view._cef_browser is not browser
+        ):
+            return
+        if not shiboken6.isValid(dev_view) or dev_view._closed:
+            try:
+                if browser.HasDevTools():
+                    browser.CloseDevTools()
+                    self._last_devtools_closed = time.monotonic()
+            except Exception:
+                pass
             return
         new_hwnds = _find_devtools_hwnds() - before_hwnds
         if new_hwnds:
             dt_hwnd = next(iter(new_hwnds))
             parent_hwnd = int(dev_view.winId())
+            _dt_log(f"found DevTools hwnd={dt_hwnd} on attempt={attempt}, embedding into parent={parent_hwnd}")
             if parent_hwnd:
                 _embed_hwnd(dt_hwnd, parent_hwnd, dev_view.width(), dev_view.height())
                 dev_view._embedded_hwnd = dt_hwnd
-                QTimer.singleShot(50, dev_view._sync_bounds)
-                dev_view.loadProgress.emit(100)
-                dev_view.loadFinished.emit(True)
+                QTimer.singleShot(
+                    50,
+                    lambda dv=dev_view: dv._sync_bounds() if shiboken6.isValid(dv) and not dv._closed else None,
+                )
+                dev_view._emit_if_alive(lambda: (dev_view.loadProgress.emit(100), dev_view.loadFinished.emit(True)))
             return
-        if attempt < 60:
+        if attempt < 160:
             QTimer.singleShot(
                 25,
                 lambda: self._poll_and_embed_devtools(token, browser, dev_view, before_hwnds, attempt + 1),
             )
+        else:
+            _dt_log(f"DevTools HWND not found after {attempt} attempts (token={token})")
 
     def runJavaScript(self, js: str, *args) -> None:
         cb = None
@@ -652,9 +717,8 @@ class _CefClientHandler:
             if url_str.startswith(("aveor://", "zenith://")):
                 if frame is not None and frame.IsMain():
                     target_url = QUrl(url_str)
-                    QTimer.singleShot(
-                        0,
-                        lambda u=target_url: self._view._page.internalNavigationRequested.emit(u),
+                    self._view._emit_if_alive(
+                        lambda u=target_url: self._view._page.internalNavigationRequested.emit(u)
                     )
                 return True
         return False
@@ -662,31 +726,33 @@ class _CefClientHandler:
     def OnLoadEnd(self, browser=None, frame=None, http_status_code: int = 0, **_kwargs) -> None:
         if browser is None or frame is None or not frame.IsMain():
             return
-        profile = self._view._page.profile()
-        if profile is None:
+        if self._view._closed or not shiboken6.isValid(self._view):
             return
-        for script in profile.scripts().toList():
-            code = script.sourceCode() if hasattr(script, "sourceCode") else ""
-            if code:
-                try:
-                    browser.ExecuteJavascript(code)
-                except Exception:
-                    pass
+        profile = self._view._page.profile()
+        if profile is not None:
+            for script in profile.scripts().toList():
+                code = script.sourceCode() if hasattr(script, "sourceCode") else ""
+                if code:
+                    try:
+                        browser.ExecuteJavascript(code)
+                    except Exception:
+                        pass
         self._view._on_cef_load_end()
 
     def OnConsoleMessage(self, browser=None, message: str = "", **_kwargs) -> None:
         if message and message.startswith(
             ("__AVEOR_SUGGEST__:", "__ZENITH_SUGGEST__:", "__AVEOR_NAV__:", "__ZENITH_NAV__:")
         ):
-            QTimer.singleShot(
-                0,
-                lambda msg=message: self._view._page.consoleActionMessage.emit(msg),
+            self._view._emit_if_alive(
+                lambda msg=message: self._view._page.consoleActionMessage.emit(msg)
             )
 
     def OnBeforePopup(self, browser=None, frame=None, target_url: str = "", **_kwargs) -> bool:
         if target_url:
             req = _NewWindowRequest(QUrl(target_url), self._view)
-            QTimer.singleShot(0, lambda r=req: self._view._page.newWindowRequested.emit(r))
+            self._view._emit_if_alive(
+                lambda r=req: self._view._page.newWindowRequested.emit(r)
+            )
             return True
         return False
 
@@ -712,11 +778,15 @@ def _find_devtools_hwnds() -> set[int]:
         proc_id = wintypes.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(proc_id))
         if proc_id.value == pid:
+            cls_buf = ctypes.create_unicode_buffer(64)
+            user32.GetClassNameW(hwnd, cls_buf, 64)
+            if cls_buf.value != "Chrome_WidgetWin_1":
+                return True
             length = user32.GetWindowTextLengthW(hwnd)
             if length > 0:
                 buf = ctypes.create_unicode_buffer(length + 1)
                 user32.GetWindowTextW(hwnd, buf, length + 1)
-                if buf.value == "DevTools" or buf.value.startswith("DevTools - "):
+                if buf.value in ("DevToolsApp", "DevTools") or buf.value.startswith("DevTools - "):
                     found.add(int(hwnd))
         return True
 
@@ -729,8 +799,11 @@ def _embed_hwnd(child_hwnd: int, parent_hwnd: int, width: int, height: int) -> N
     if sys.platform != "win32" or not child_hwnd or not parent_hwnd:
         return
     user32 = ctypes.windll.user32
+    SW_HIDE = 0
+    SW_SHOWNA = 8
     GWL_STYLE = -16
     WS_CHILD = 0x40000000
+    WS_CLIPSIBLINGS = 0x04000000
     WS_VISIBLE = 0x10000000
     WS_POPUP = 0x80000000
     WS_CAPTION = 0x00C00000
@@ -741,10 +814,15 @@ def _embed_hwnd(child_hwnd: int, parent_hwnd: int, width: int, height: int) -> N
     SWP_NOZORDER = 0x0004
     SWP_NOACTIVATE = 0x0010
     SWP_FRAMECHANGED = 0x0020
-    SWP_SHOWWINDOW = 0x0040
 
+    user32.ShowWindow(child_hwnd, SW_HIDE)
     style = user32.GetWindowLongW(child_hwnd, GWL_STYLE)
-    style = (style & ~(WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)) | WS_CHILD | WS_VISIBLE
+    style = (
+        (style & ~(WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU))
+        | WS_CHILD
+        | WS_CLIPSIBLINGS
+        | WS_VISIBLE
+    )
     user32.SetWindowLongW(child_hwnd, GWL_STYLE, style)
     user32.SetParent(child_hwnd, parent_hwnd)
     user32.SetWindowPos(
@@ -754,9 +832,10 @@ def _embed_hwnd(child_hwnd: int, parent_hwnd: int, width: int, height: int) -> N
         0,
         max(1, width),
         max(1, height),
-        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
     )
     user32.MoveWindow(child_hwnd, 0, 0, max(1, width), max(1, height), True)
+    user32.ShowWindow(child_hwnd, SW_SHOWNA)
 
 
 class CefWebView(QWidget):
@@ -787,7 +866,19 @@ class CefWebView(QWidget):
         self._load_finished_emitted: bool = False
         self._is_devtools_host: bool = False
         self._embedded_hwnd: int = 0
+        self._closed: bool = False
         _ACTIVE_VIEWS.add(self)
+
+    def _emit_if_alive(self, fn) -> None:
+        if self._closed or not shiboken6.isValid(self):
+            return
+
+        def _run():
+            if self._closed or not shiboken6.isValid(self) or not shiboken6.isValid(self._page):
+                return
+            fn()
+
+        QTimer.singleShot(0, _run)
 
     def _ensure_browser(self) -> None:
         if self._is_devtools_host or self._cef_browser is not None or not is_engine_initialized():
@@ -803,11 +894,19 @@ class CefWebView(QWidget):
             bindings = cef.JavascriptBindings()
             bindings.SetFunction(
                 "__aveor_pw_submit",
-                lambda u, p: self._page._pw_raw_submitted.emit(str(u or ""), str(p or "")),
+                lambda u, p: (
+                    self._page._pw_raw_submitted.emit(str(u or ""), str(p or ""))
+                    if not self._closed and shiboken6.isValid(self) and shiboken6.isValid(self._page)
+                    else None
+                ),
             )
             bindings.SetFunction(
                 "__aveor_js_res",
-                lambda rid, raw: self._page._js_raw_result.emit(str(rid), str(raw or "null")),
+                lambda rid, raw: (
+                    self._page._js_raw_result.emit(str(rid), str(raw or "null"))
+                    if not self._closed and shiboken6.isValid(self) and shiboken6.isValid(self._page)
+                    else None
+                ),
             )
             browser.SetJavascriptBindings(bindings)
             self._cef_browser = browser
@@ -917,12 +1016,12 @@ class CefWebView(QWidget):
     def _on_cef_address_change(self, url_str: str) -> None:
         qurl = QUrl(url_str)
         self._current_url = qurl
-        QTimer.singleShot(0, lambda u=qurl: self.urlChanged.emit(u))
+        self._emit_if_alive(lambda u=qurl: self.urlChanged.emit(u))
 
     def _on_cef_title_change(self, title: str) -> None:
         self._title = title or ""
         t = self._title
-        QTimer.singleShot(0, lambda s=t: self.titleChanged.emit(s))
+        self._emit_if_alive(lambda s=t: self.titleChanged.emit(s))
 
     def _on_cef_loading_state(self, is_loading: bool, can_go_back: bool, can_go_forward: bool) -> None:
         self._can_go_back = bool(can_go_back)
@@ -930,25 +1029,25 @@ class CefWebView(QWidget):
         if is_loading and not self._was_loading:
             self._was_loading = True
             self._load_finished_emitted = False
-            QTimer.singleShot(0, lambda: (self.loadStarted.emit(), self.loadProgress.emit(25)))
+            self._emit_if_alive(lambda: (self.loadStarted.emit(), self.loadProgress.emit(25)))
         elif not is_loading and self._was_loading:
             self._was_loading = False
             if not self._load_finished_emitted:
                 self._load_finished_emitted = True
-                QTimer.singleShot(0, lambda: (self.loadProgress.emit(100), self.loadFinished.emit(True)))
+                self._emit_if_alive(lambda: (self.loadProgress.emit(100), self.loadFinished.emit(True)))
 
     def _on_cef_load_end(self) -> None:
         if not self._load_finished_emitted:
             self._was_loading = False
             self._load_finished_emitted = True
-            QTimer.singleShot(0, lambda: (self.loadProgress.emit(100), self.loadFinished.emit(True)))
+            self._emit_if_alive(lambda: (self.loadProgress.emit(100), self.loadFinished.emit(True)))
 
     def _on_cef_load_error(self, error_code: int, error_text: str, failed_url: str) -> None:
         if error_code == -3:  # ERR_ABORTED
             return
         self._was_loading = False
         info = CefLoadingInfo(CefLoadingInfo.Status.LoadFailedStatus, QUrl(failed_url), error_code, error_text)
-        QTimer.singleShot(0, lambda i=info: (self.loadFinished.emit(False), self._page.loadingChanged.emit(i)))
+        self._emit_if_alive(lambda i=info: (self.loadFinished.emit(False), self._page.loadingChanged.emit(i)))
 
     def _close_cef_browser(self) -> None:
         self._embedded_hwnd = 0
@@ -976,11 +1075,13 @@ class CefWebView(QWidget):
             self._cef_browser = None
 
     def closeEvent(self, event) -> None:
+        self._closed = True
         _ACTIVE_VIEWS.discard(self)
         self._close_cef_browser()
         super().closeEvent(event)
 
     def deleteLater(self) -> None:
+        self._closed = True
         _ACTIVE_VIEWS.discard(self)
         self._close_cef_browser()
         super().deleteLater()

@@ -1779,6 +1779,21 @@ class BrowserTests(unittest.TestCase):
             self.assertTrue(
                 wait_until(lambda: b.HasDevTools() and w.devtools_panel.dev_view._embedded_hwnd != 0)
             )
+
+            # 5) Close tab while DevTools is open -> no RuntimeError/CEF shutdown, remaining tab still works
+            v2 = w.add_new_tab(QUrl(f"http://127.0.0.1:{port}/"), switch=False)
+            self.assertTrue(wait_until(lambda: v2._cef_browser is not None))
+            idx_cur = w.stack.currentIndex()
+            w.close_tab(idx_cur)
+            self.assertTrue(wait_until(lambda: w.devtools_panel.isHidden()))
+            w._select_tab(w._find_pane_index_for_view(v2))
+            self.assertIs(w.current_view(), v2)
+            w.open_devtools()
+            self.assertTrue(
+                wait_until(
+                    lambda: v2._cef_browser.HasDevTools() and w.devtools_panel.dev_view._embedded_hwnd != 0
+                )
+            )
             w.open_devtools()
             w.close()
         finally:
