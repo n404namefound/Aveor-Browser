@@ -1,6 +1,5 @@
 import json
 import os
-import re
 import sys
 import traceback
 from datetime import datetime
@@ -70,7 +69,7 @@ from downloads_dialog import DownloadsDialog
 from extensions import ExtensionManager
 from history_dialog import HistoryPageWidget
 from i18n import tr, translate_ui_text
-from power_tools import APP_VERSION, AutomationManager, SiteScheduler, StatsManager
+from power_tools import AutomationManager, SiteScheduler, StatsManager
 from security_data import DomainRulesManager, PasswordManager, format_https_origin, normalize_https_origin
 from settings_dialog import OnboardingPageWidget, SettingsPageWidget
 from suggestions import HistoryManager, SuggestWorker, get_cached_suggestions
@@ -609,11 +608,6 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
                 QWebEngineProfile.PersistentPermissionsPolicy.StoreOnDisk
             )
             QTimer.singleShot(800, self.profile, lambda p=self.profile: enable_extensions(p))
-        # Без пометки QtWebEngine + фирменная подпись Aveor в User-Agent
-        base_ua = re.sub(r"QtWebEngine/\S+ ", "", self.profile.httpUserAgent()).strip()
-        if "Aveor/" not in base_ua:
-            base_ua = f"{base_ua} Aveor/{APP_VERSION}"
-        self.profile.setHttpUserAgent(base_ua)
         self.profile.downloadRequested.connect(self._handle_download)
         self._apply_web_settings()
 

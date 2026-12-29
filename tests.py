@@ -1703,6 +1703,7 @@ class BrowserTests(unittest.TestCase):
         fake_info.block.assert_called_once_with(True)
         self.assertEqual(w._blocked_by_host.get("www.youtube.com"), 1)
         self.assertEqual(w.stats_mgr.data.get("ads_blocked"), 1)
+        self.assertNotIn("Aveor/", w.profile.httpUserAgent())
         w.close()
 
     def test_block3_block4_power_tools_ui_builder_and_i18n(self):
