@@ -2759,11 +2759,12 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
                         return True
         return super().eventFilter(obj, event)
 
+    @Slot(str, str)
     def _on_request_blocked(self, site_key: str, req_host: str):
         self._blocked_by_host[site_key] = self._blocked_by_host.get(site_key, 0) + 1
         if hasattr(self, "stats_mgr"):
             self.stats_mgr.record_blocked(1)
-        QTimer.singleShot(0, self._refresh_shield_counter_safe)
+        self._refresh_shield_counter_safe()
 
     def _refresh_shield_counter_safe(self):
         v = self.current_view()

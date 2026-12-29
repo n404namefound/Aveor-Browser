@@ -1,7 +1,9 @@
 from dataclasses import dataclass
 from pathlib import Path
+import threading
 from typing import Callable
 
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWebEngineCore import (
     QWebEngineProfile,
     QWebEngineScript,
@@ -180,22 +182,31 @@ BUILTIN_EXTENSIONS = {
 
 
 class AdBlockInterceptor(QWebEngineUrlRequestInterceptor):
-    """Network-level ad/tracker blocker with per-site whitelist and live telemetry."""
+    """Network-level ad/tracker blocker with per-site whitelist and thread-safe GUI signal."""
+
+    request_blocked = Signal(str, str)
 
     def __init__(self, enabled: bool = True, on_blocked: Callable[[str, str], None] | None = None):
         super().__init__()
+        self._lock = threading.Lock()
         self.enabled = enabled
         self.whitelist: set[str] = set()
         self.total_blocked = 0
         self.blocked_by_site: dict[str, int] = {}
         self.on_blocked = on_blocked
+        if on_blocked is not None:
+            self.request_blocked.connect(on_blocked, Qt.ConnectionType.QueuedConnection)
 
     def set_whitelist(self, domains: list[str]) -> None:
-        self.whitelist = {d.lower().removeprefix("www.") for d in domains if d}
+        new_wl = {d.lower().removeprefix("www.") for d in domains if d}
+        with self._lock:
+            self.whitelist = new_wl
 
     def _is_whitelisted(self, first_party_host: str) -> bool:
         h = first_party_host.lower().removeprefix("www.")
-        return any(h == w or h.endswith("." + w) for w in self.whitelist)
+        with self._lock:
+            wl = self.whitelist
+        return any(h == w or h.endswith("." + w) for w in wl)
 
     def _host_matches_ad(self, host: str) -> bool:
         if host in AD_HOSTS_SET:
@@ -217,14 +228,14 @@ class AdBlockInterceptor(QWebEngineUrlRequestInterceptor):
         if first_party and self._is_whitelisted(first_party):
             return
         info.block(True)
-        self.total_blocked += 1
         site_key = first_party or req_host
-        self.blocked_by_site[site_key] = self.blocked_by_site.get(site_key, 0) + 1
-        if self.on_blocked is not None:
-            try:
-                self.on_blocked(site_key, req_host)
-            except Exception:
-                pass
+        with self._lock:
+            self.total_blocked += 1
+            self.blocked_by_site[site_key] = self.blocked_by_site.get(site_key, 0) + 1
+        try:
+            self.request_blocked.emit(site_key, req_host)
+        except RuntimeError:
+            pass
 
 
 class ExtensionManager:

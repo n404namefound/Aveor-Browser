@@ -1670,6 +1670,41 @@ class BrowserTests(unittest.TestCase):
         self.assertNotIn("google.com/s2/favicons", nt_html)
         self.assertNotIn("Yandex", nt_html)
 
+    def test_adblock_interceptor_thread_safety(self):
+        import threading
+        import time
+        from PySide6.QtCore import QThread
+
+        w = BrowserWindow("about:blank")
+        observed_threads: list[QThread] = []
+        orig_handler = w._on_request_blocked
+
+        def spy_handler(site_key: str, req_host: str):
+            observed_threads.append(QThread.currentThread())
+            orig_handler(site_key, req_host)
+
+        w.ext_manager.interceptor.request_blocked.disconnect()
+        w.ext_manager.interceptor.request_blocked.connect(spy_handler, Qt.ConnectionType.QueuedConnection)
+
+        fake_info = MagicMock()
+        fake_info.requestUrl.return_value = QUrl("https://doubleclick.net/ad.js")
+        fake_info.firstPartyUrl.return_value = QUrl("https://www.youtube.com/watch?v=1")
+
+        t = threading.Thread(target=lambda: w.ext_manager.interceptor.interceptRequest(fake_info))
+        t.start()
+        t.join(timeout=5)
+        for _ in range(50):
+            APP.processEvents()
+            if observed_threads:
+                break
+            time.sleep(0.02)
+        self.assertEqual(len(observed_threads), 1)
+        self.assertEqual(observed_threads[0], APP.thread())
+        fake_info.block.assert_called_once_with(True)
+        self.assertEqual(w._blocked_by_host.get("www.youtube.com"), 1)
+        self.assertEqual(w.stats_mgr.data.get("ads_blocked"), 1)
+        w.close()
+
     def test_block3_block4_power_tools_ui_builder_and_i18n(self):
         from datetime import datetime
         import i18n
