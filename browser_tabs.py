@@ -95,6 +95,14 @@ class BrowserTabsMixin:
         )
         page.linkHovered.connect(self._on_link_hovered)
         page.recentlyAudibleChanged.connect(lambda audible, v=view: self._on_audible_changed(audible, v))
+        if hasattr(page, "internalNavigationRequested") and hasattr(self, "_dispatch_aveor_url"):
+            page.internalNavigationRequested.connect(lambda url, p=page: self._dispatch_aveor_url(url, p))
+        if hasattr(page, "consoleActionMessage") and hasattr(self, "_on_console_action_message"):
+            page.consoleActionMessage.connect(lambda msg, p=page: self._on_console_action_message(msg, p))
+        if hasattr(page, "passwordSubmitted") and hasattr(self, "on_password_submitted_from_page"):
+            page.passwordSubmitted.connect(
+                lambda u, pw, p=page: self.on_password_submitted_from_page(p, u, pw)
+            )
         view.urlChanged.connect(lambda url, v=view: self._on_url_changed(url, v))
         view.titleChanged.connect(lambda title, v=view: self._on_title_changed(title, v))
         view.iconChanged.connect(lambda icon, v=view: self._on_icon_changed(icon, v))

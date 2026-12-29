@@ -139,11 +139,17 @@ class CefWebSettingsAdapter:
 
 
 class _CefScriptsAdapter:
-    def clear(self) -> None:
-        pass
+    def __init__(self):
+        self._scripts: list[object] = []
 
-    def insert(self, _script) -> None:
-        pass
+    def clear(self) -> None:
+        self._scripts.clear()
+
+    def insert(self, script) -> None:
+        self._scripts.append(script)
+
+    def toList(self) -> list[object]:
+        return list(self._scripts)
 
 
 class DownloadState(Enum):
@@ -341,6 +347,10 @@ class CefWebPage(QObject):
     renderProcessTerminated = Signal(int, int)
     linkHovered = Signal(str)
     recentlyAudibleChanged = Signal(bool)
+    internalNavigationRequested = Signal(object)
+    consoleActionMessage = Signal(str)
+    passwordSubmitted = Signal(str, str)
+    _pw_raw_submitted = Signal(str, str)
 
     def __init__(self, view: "CefWebView", profile: CefProfileAdapter | None = None):
         super().__init__(view)
@@ -348,6 +358,7 @@ class CefWebPage(QObject):
         self._profile = profile
         self._settings = CefWebSettingsAdapter()
         self._muted = False
+        self._pw_raw_submitted.connect(self.passwordSubmitted, Qt.ConnectionType.QueuedConnection)
 
     def setProfile(self, profile: CefProfileAdapter | None) -> None:
         self._profile = profile
@@ -469,6 +480,42 @@ class _CefClientHandler:
                 return True
         return False
 
+    def OnBeforeBrowse(self, browser=None, frame=None, request=None, **_kwargs) -> bool:
+        if request is not None:
+            url_str = request.GetUrl() or ""
+            if url_str.startswith(("aveor://", "zenith://")):
+                if frame is not None and frame.IsMain():
+                    target_url = QUrl(url_str)
+                    QTimer.singleShot(
+                        0,
+                        lambda u=target_url: self._view._page.internalNavigationRequested.emit(u),
+                    )
+                return True
+        return False
+
+    def OnLoadEnd(self, browser=None, frame=None, http_status_code: int = 0, **_kwargs) -> None:
+        if browser is None or frame is None or not frame.IsMain():
+            return
+        profile = self._view._page.profile()
+        if profile is None:
+            return
+        for script in profile.scripts().toList():
+            code = script.sourceCode() if hasattr(script, "sourceCode") else ""
+            if code:
+                try:
+                    browser.ExecuteJavascript(code)
+                except Exception:
+                    pass
+
+    def OnConsoleMessage(self, browser=None, message: str = "", **_kwargs) -> None:
+        if message and message.startswith(
+            ("__AVEOR_SUGGEST__:", "__ZENITH_SUGGEST__:", "__AVEOR_NAV__:", "__ZENITH_NAV__:")
+        ):
+            QTimer.singleShot(
+                0,
+                lambda msg=message: self._view._page.consoleActionMessage.emit(msg),
+            )
+
 
 def _resize_hwnd(hwnd: int, w: int, h: int) -> None:
     if sys.platform == "win32" and hwnd:
@@ -516,6 +563,12 @@ class CefWebView(QWidget):
         browser = cef.CreateBrowserSync(window_info=wi, url=self._pending_url)
         if browser is not None:
             browser.SetClientHandler(self._handler)
+            bindings = cef.JavascriptBindings()
+            bindings.SetFunction(
+                "__aveor_pw_submit",
+                lambda u, p: self._page._pw_raw_submitted.emit(str(u or ""), str(p or "")),
+            )
+            browser.SetJavascriptBindings(bindings)
             self._cef_browser = browser
             self._sync_bounds()
 

@@ -2902,6 +2902,35 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
         elif dark_mode == "off":
             page.runJavaScript("document.documentElement.style.filter='';")
 
+    def _dispatch_aveor_url(self, url: QUrl, source_page):
+        if url.scheme() not in ("aveor", "zenith"):
+            return
+        host = url.host()
+        cur_url = source_page.url() if source_page is not None else QUrl()
+        if host == "search" and (is_local_newtab_url(cur_url) or is_local_search_url(cur_url)):
+            self.handle_search_navigation(QUrl(url), source_page=source_page)
+        elif host == "newtab" and (is_local_newtab_url(cur_url) or is_local_search_url(cur_url)):
+            target = self._new_tab_url()
+            QTimer.singleShot(
+                0,
+                lambda p=source_page, u=target, w=self: (
+                    p.setUrl(u) if getattr(w, "_page_still_alive", lambda _x: False)(p) else None
+                ),
+            )
+        elif is_local_newtab_url(cur_url):
+            self.handle_aveor_action(url, source_page=source_page)
+
+    def _on_console_action_message(self, message: str, source_page):
+        cur_url = source_page.url() if source_page is not None else QUrl()
+        for prefix in ("__AVEOR_SUGGEST__:", "__ZENITH_SUGGEST__:"):
+            if message.startswith(prefix) and is_local_newtab_url(cur_url):
+                self.handle_newtab_suggest(message[len(prefix) :], source_page)
+                return
+        for prefix in ("__AVEOR_NAV__:", "__ZENITH_NAV__:"):
+            if message.startswith(prefix) and (is_local_newtab_url(cur_url) or is_local_search_url(cur_url)):
+                self._dispatch_aveor_url(QUrl(message[len(prefix) :]), source_page)
+                return
+
     def _inject_password_helper(self, view: QWebEngineView):
         if (
             self.incognito
@@ -2912,17 +2941,10 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
             return
         if view.url().scheme().lower() != "https":
             return
-        qwc_js = _get_qwebchannel_js()
         hook_js = """
 (function() {
   if (window.__aveorPwHooked) return;
   window.__aveorPwHooked = true;
-  let bridgeObj = null;
-  if (typeof QWebChannel === 'function' && typeof qt !== 'undefined' && qt.webChannelTransport) {
-    new QWebChannel(qt.webChannelTransport, function(channel) {
-      bridgeObj = channel.objects.aveorPwBridge || null;
-    });
-  }
   document.addEventListener('submit', function(ev) {
     if (location.protocol !== 'https:') return;
     const form = ev.target;
@@ -2931,12 +2953,12 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
     if (!pw || !pw.value) return;
     const userField = form.querySelector('input[type="email"],input[type="text"],input[name*="user" i],input[name*="login" i],input[name*="mail" i]');
     const u = userField ? (userField.value || '').trim() : '';
-    if (!u || !bridgeObj) return;
-    bridgeObj.submitPassword(u, pw.value);
+    if (!u || typeof window.__aveor_pw_submit !== 'function') return;
+    window.__aveor_pw_submit(u, pw.value);
   }, true);
 })();
 """
-        view.page().runJavaScript(qwc_js + "\n" + hook_js, QWebEngineScript.ScriptWorldId.UserWorld)
+        view.page().runJavaScript(hook_js)
 
     def on_password_submitted_from_page(self, source_page: QWebEnginePage, username: str, password: str):
         if self.incognito or not hasattr(self, "password_banner") or source_page is None:

@@ -5,10 +5,6 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 from PySide6.QtCore import QObject, Qt, Signal
-from PySide6.QtWebEngineCore import (
-    QWebEngineProfile,
-    QWebEngineScript,
-)
 
 import config as app_config
 
@@ -243,12 +239,59 @@ class AdBlockInterceptor(QObject):
             info.block(True)
 
 
+class ScriptSpec:
+    """Engine-agnostic user script specification."""
+
+    class InjectionPoint:
+        DocumentReady = 0
+
+    class ScriptWorldId:
+        ApplicationWorld = 1
+
+    def __init__(self):
+        self._name = ""
+        self._source_code = ""
+        self._injection_point = ScriptSpec.InjectionPoint.DocumentReady
+        self._world_id = ScriptSpec.ScriptWorldId.ApplicationWorld
+        self._runs_on_sub_frames = False
+
+    def name(self) -> str:
+        return self._name
+
+    def setName(self, name: str) -> None:
+        self._name = name
+
+    def sourceCode(self) -> str:
+        return self._source_code
+
+    def setSourceCode(self, code: str) -> None:
+        self._source_code = code
+
+    def injectionPoint(self) -> int:
+        return self._injection_point
+
+    def setInjectionPoint(self, point: int) -> None:
+        self._injection_point = point
+
+    def worldId(self) -> int:
+        return self._world_id
+
+    def setWorldId(self, world_id: int) -> None:
+        self._world_id = world_id
+
+    def runsOnSubFrames(self) -> bool:
+        return self._runs_on_sub_frames
+
+    def setRunsOnSubFrames(self, runs: bool) -> None:
+        self._runs_on_sub_frames = bool(runs)
+
+
 class ExtensionManager:
-    """Manages built-in and custom .js / .user.js extensions via QWebEngineScript."""
+    """Manages built-in and custom .js / .user.js extensions."""
 
     def __init__(
         self,
-        profile: QWebEngineProfile,
+        profile: Any,
         on_blocked: Callable[[str, str], None] | None = None,
         extensions_dir: Path | None = None,
     ):
@@ -293,10 +336,10 @@ class ExtensionManager:
                     code = ext.script_path.read_text(encoding="utf-8")
                 except OSError:
                     continue
-            script = QWebEngineScript()
+            script = ScriptSpec()
             script.setName(ext.ext_id)
             script.setSourceCode(code)
-            script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentReady)
-            script.setWorldId(QWebEngineScript.ScriptWorldId.ApplicationWorld)
+            script.setInjectionPoint(ScriptSpec.InjectionPoint.DocumentReady)
+            script.setWorldId(ScriptSpec.ScriptWorldId.ApplicationWorld)
             script.setRunsOnSubFrames(False)
             scripts.insert(script)
