@@ -588,21 +588,36 @@ QFrame#MiniPreviewShell {{
 QPushButton#HoverCardBtn {{
     background-color: {p["surface_container_high"]};
     color: {p["on_surface"]};
-    border: 1px solid {p["outline_variant"]};
-    border-radius: {s["tile"]}px;
-    padding: 10px 14px;
+    border: 1.5px solid transparent;
+    border-radius: {s["lg"]}px;
+    padding: 12px 16px;
     text-align: left;
     font-weight: 500;
 }}
 QPushButton#HoverCardBtn:hover {{
-    background-color: {p["primary_container"]};
-    color: {p["on_primary_container"]};
-    border: 1px solid {p["primary"]};
+    background-color: {_mix(p["surface_container_high"], p["primary"], 0.14)};
+    color: {p["on_surface"]};
+    border: 1.5px solid {_rgba(p["primary"], 0.55)};
 }}
 QPushButton#HoverCardBtn:checked {{
-    background-color: {p["primary_container"]};
-    color: {p["on_primary_container"]};
+    background-color: {p["secondary_container"]};
+    color: {p["on_secondary_container"]};
     border: 1.5px solid {p["primary"]};
+}}
+QFrame#OnboardingCard {{
+    background-color: {p["surface_container_low"]};
+    border: none;
+    border-radius: {s["xl"]}px;
+}}
+QFrame#StepPill {{
+    background-color: {p["surface_container_highest"]};
+    border-radius: 4px;
+}}
+QFrame#StepPill[state="done"] {{
+    background-color: {p["primary_container"]};
+}}
+QFrame#StepPill[state="active"] {{
+    background-color: {p["primary"]};
 }}
 QDialog {{
     background-color: {p["surface"]};
@@ -721,9 +736,13 @@ QPushButton#IconBtn {{
     min-height: {icon_btn_sz}px;
     max-height: {icon_btn_sz}px;
 }}
+QPushButton#IconBtn:pressed {{
+    border-radius: 10px;
+}}
 QPushButton#IconBtn[active="true"] {{
-    background-color: {p["primary_container"]};
-    color: {p["on_primary_container"]};
+    background-color: {p["secondary_container"]};
+    color: {p["on_secondary_container"]};
+    border-radius: 12px;
 }}
 QPushButton#WinBtn, QPushButton#WinCloseBtn {{
     background-color: transparent;
@@ -1082,22 +1101,26 @@ QSlider::handle:horizontal:hover {{
     background: {_mix(p["primary"], p["on_primary"], 0.14)};
 }}
 
-/* Inputs & Controls */
+/* Inputs & Controls — Material 3 Expressive Filled Text Fields */
 QLineEdit, QComboBox, QSpinBox, QPlainTextEdit, QTextEdit {{
-    background-color: {p["surface"]};
+    background-color: {p["surface_container_high"]};
     color: {p["on_surface"]};
-    border: 1px solid {p["outline_variant"]};
-    border-radius: {s["tile"]}px;
-    padding: 7px 12px;
+    border: 1.5px solid transparent;
+    border-radius: {s["md"]}px;
+    padding: 8px 14px;
     selection-background-color: {p["primary"]};
     selection-color: {p["on_primary"]};
 }}
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QPlainTextEdit:focus, QTextEdit:focus {{
+QLineEdit:hover, QComboBox:hover, QSpinBox:hover {{
+    background-color: {p["surface_container_highest"]};
+}}
+QLineEdit:focus, QComboBox:focus, QComboBox:on, QSpinBox:focus, QPlainTextEdit:focus, QTextEdit:focus {{
     border: 1.5px solid {p["primary"]};
+    background-color: {p["surface_container_high"]};
 }}
 QComboBox::drop-down {{
     border: none;
-    width: 26px;
+    width: 28px;
 }}
 QComboBox::down-arrow {{
     image: url({arrow_path.as_posix()});
@@ -1105,23 +1128,25 @@ QComboBox::down-arrow {{
     height: 14px;
 }}
 QComboBox QAbstractItemView {{
-    background-color: {p["surface_container"]};
+    background-color: {p["surface_container_high"]};
     color: {p["on_surface"]};
-    border: 1px solid {p["outline_variant"]};
+    border: 1px solid {_rgba(p["outline_variant"], 0.65)};
     border-radius: {s["lg"]}px;
     padding: 6px;
-    selection-background-color: {p["primary_container"]};
-    selection-color: {p["on_primary_container"]};
+    selection-background-color: {p["secondary_container"]};
+    selection-color: {p["on_secondary_container"]};
     outline: none;
 }}
 QComboBox QAbstractItemView::item {{
-    padding: 7px 12px;
+    padding: 9px 14px;
+    min-height: 22px;
     border-radius: 10px;
+    margin: 2px 0px;
 }}
 QComboBox QAbstractItemView::item:hover,
 QComboBox QAbstractItemView::item:selected {{
-    background-color: {p["primary_container"]};
-    color: {p["on_primary_container"]};
+    background-color: {p["secondary_container"]};
+    color: {p["on_secondary_container"]};
 }}
 QSpinBox::up-button, QSpinBox::down-button {{
     background-color: transparent;
@@ -1212,27 +1237,31 @@ QLabel#BadgeCount {{
     font-weight: 500;
 }}
 
-/* Context Menus */
+/* Context Menus — M3 Expressive Vertical Menus (Standard & Vibrant) */
 QMenu {{
-    background-color: {p["surface_container"]};
+    background-color: {p["surface_container_high"]};
     color: {p["on_surface"]};
-    border: 1px solid {p["outline_variant"]};
+    border: 1px solid {_rgba(p["outline_variant"], 0.65)};
     border-radius: {s["lg"]}px;
     padding: 6px;
 }}
+QMenu[vibrant="true"] {{
+    background-color: {p["tertiary_container"]};
+    color: {p["on_tertiary_container"]};
+}}
 QMenu::item {{
-    padding: 8px 20px 8px 14px;
+    padding: 9px 22px 9px 16px;
     border-radius: 10px;
-    margin: 1px 0px;
+    margin: 2px 0px;
 }}
 QMenu::item:selected {{
-    background-color: {p["primary_container"]};
-    color: {p["on_primary_container"]};
+    background-color: {p["secondary_container"]};
+    color: {p["on_secondary_container"]};
 }}
 QMenu::separator {{
     height: 1px;
-    background: {p["outline_variant"]};
-    margin: 4px 10px;
+    background: {_rgba(p["outline_variant"], 0.55)};
+    margin: 5px 12px;
 }}
 
 /* Progress Bar */

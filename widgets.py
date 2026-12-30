@@ -2981,7 +2981,12 @@ class M3PopupDecorator(QObject):
         elif isinstance(obj, QWidget) and obj.metaObject().className() == "QComboBoxPrivateContainer":
             if etype in (QEvent.Type.Polish, QEvent.Type.Show):
                 prepare_m3_popup(obj)
-                obj.setStyleSheet("QFrame { background: transparent; border: none; }")
+                obj.setAutoFillBackground(False)
+                # Scope strictly to QComboBoxPrivateContainer so child QAbstractItemView keeps its opaque surface
+                obj.setStyleSheet("QComboBoxPrivateContainer { background: transparent; border: none; }")
+                view = obj.findChild(QAbstractItemView)
+                if view is not None:
+                    apply_m3_scrollbars(view)
                 if etype == QEvent.Type.Show:
                     fade_in_widget(obj, 150)
         return super().eventFilter(obj, event)
@@ -2999,11 +3004,17 @@ def install_m3_popup_decorator(target: QObject) -> M3PopupDecorator:
 
 
 class M3Menu(QMenu):
-    """Material 3 Expressive context/dropdown menu with 16px corners and no square Windows border."""
+    """Material 3 Expressive vertical menu (standard or vibrant) with 16px corners and no square Windows border."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, vibrant: bool = False, **kwargs):
         super().__init__(*args, **kwargs)
+        self.setProperty("vibrant", "true" if vibrant else "false")
         prepare_m3_popup(self)
+
+    def set_vibrant(self, vibrant: bool):
+        self.setProperty("vibrant", "true" if vibrant else "false")
+        self.style().unpolish(self)
+        self.style().polish(self)
 
     def showEvent(self, event):
         prepare_m3_popup(self)
@@ -3265,6 +3276,154 @@ class M3ExpressiveButton(QPushButton):
         else:
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, txt)
         painter.end()
+
+
+class M3IconButton(M3ExpressiveButton):
+    """Material 3 Expressive Icon Button (round/square, xs-xl, narrow/default/wide, toggleable)."""
+
+    _SIZES = {"xs": 32, "sm": 40, "md": 48, "lg": 56, "xl": 64}
+    _WIDTH_FACTOR = {"narrow": 0.85, "default": 1.0, "wide": 1.25}
+
+    def __init__(
+        self,
+        icon_name: str,
+        selected_icon_name: str = "",
+        variant: str = "standard",
+        shape_kind: str = "round",
+        size_key: str = "sm",
+        width_kind: str = "default",
+        mode: str = "dark",
+        accent: str = "#d8c8fa",
+        tooltip: str = "",
+        parent=None,
+    ):
+        self._shape_kind = shape_kind
+        self._base_icon = icon_name
+        self._selected_icon = selected_icon_name or icon_name
+        super().__init__("", variant=variant, mode=mode, accent=accent, icon_name=icon_name, parent=parent)
+        h = self._SIZES.get(size_key, 40)
+        w = max(28, int(round(h * self._WIDTH_FACTOR.get(width_kind, 1.0))))
+        self.setFixedSize(w, h)
+        self.setStyleSheet("border: none; background: transparent; padding: 0px;")
+        if tooltip:
+            self.setToolTip(tooltip)
+        self.toggled.connect(self._sync_icon_state)
+
+    def _sync_icon_state(self, checked: bool):
+        self._icon_name = self._selected_icon if checked else self._base_icon
+        self.update()
+
+    def _colors(self, p: dict[str, str]) -> tuple[QColor, QColor, QColor | None]:
+        if self._variant == "standard":
+            if self.isChecked():
+                return QColor(p["secondary_container"]), QColor(p["on_secondary_container"]), None
+            return QColor(0, 0, 0, 0), QColor(p["on_surface_variant"]), None
+        return super()._colors(p)
+
+
+class M3TextField(QFrame):
+    """Material 3 Expressive Filled or Outlined text field with label, icons, and supporting text."""
+
+    textChanged = Signal(str)
+    returnPressed = Signal()
+
+    def __init__(
+        self,
+        label: str = "",
+        placeholder: str = "",
+        variant: str = "filled",
+        leading_icon: str = "",
+        supporting_text: str = "",
+        mode: str = "dark",
+        accent: str = "#d8c8fa",
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._variant = variant
+        self._leading_icon = leading_icon
+        self._supporting_default = supporting_text
+        self._error_text = ""
+        self._mode = mode
+        self._accent = accent
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(4)
+
+        self.box = QFrame(self)
+        b_lay = QHBoxLayout(self.box)
+        b_lay.setContentsMargins(14, 6, 10, 6)
+        b_lay.setSpacing(8)
+
+        self.lead_lbl = QLabel(self.box)
+        self.lead_lbl.setFixedSize(18, 18)
+        self.lead_lbl.setVisible(bool(leading_icon))
+        b_lay.addWidget(self.lead_lbl)
+
+        inner_col = QVBoxLayout()
+        inner_col.setContentsMargins(0, 0, 0, 0)
+        inner_col.setSpacing(1)
+        self.lbl_caption = QLabel(label, self.box)
+        self.lbl_caption.setVisible(bool(label))
+        inner_col.addWidget(self.lbl_caption)
+
+        self.edit = QLineEdit(self.box)
+        self.edit.setPlaceholderText(placeholder)
+        self.edit.setClearButtonEnabled(True)
+        self.edit.setStyleSheet("QLineEdit { background: transparent; border: none; padding: 0px; }")
+        self.edit.textChanged.connect(self.textChanged.emit)
+        self.edit.returnPressed.connect(self.returnPressed.emit)
+        self.edit.installEventFilter(self)
+        inner_col.addWidget(self.edit)
+        b_lay.addLayout(inner_col, 1)
+
+        root.addWidget(self.box)
+
+        self.lbl_support = QLabel(supporting_text, self)
+        self.lbl_support.setVisible(bool(supporting_text))
+        root.addWidget(self.lbl_support)
+        self._refresh_style(focused=False)
+
+    def text(self) -> str:
+        return self.edit.text()
+
+    def setText(self, text: str):
+        self.edit.setText(text)
+
+    def set_error(self, message: str = ""):
+        self._error_text = message
+        txt = message or self._supporting_default
+        self.lbl_support.setText(txt)
+        self.lbl_support.setVisible(bool(txt))
+        self._refresh_style(focused=self.edit.hasFocus())
+
+    def set_theme(self, mode: str, accent: str):
+        self._mode = mode
+        self._accent = accent
+        self._refresh_style(focused=self.edit.hasFocus())
+
+    def eventFilter(self, obj, event):
+        if obj is self.edit:
+            if event.type() == QEvent.Type.FocusIn:
+                self._refresh_style(focused=True)
+            elif event.type() == QEvent.Type.FocusOut:
+                self._refresh_style(focused=False)
+        return super().eventFilter(obj, event)
+
+    def _refresh_style(self, focused: bool):
+        p = build_m3_palette(self._mode, self._accent)
+        has_err = bool(self._error_text)
+        bd = p["error"] if has_err else (p["primary"] if focused else (p["outline"] if self._variant == "outlined" else "transparent"))
+        bg = "transparent" if self._variant == "outlined" else p["surface_container_high"]
+        self.box.setStyleSheet(
+            f"QFrame {{ background: {bg}; border: 1.5px solid {bd}; border-radius: 12px; }}"
+        )
+        cap_col = p["error"] if has_err else (p["primary"] if focused else p["on_surface_variant"])
+        self.lbl_caption.setStyleSheet(f"color: {cap_col}; font-size: 11px; font-weight: 500; background: transparent; border: none;")
+        sup_col = p["error"] if has_err else p["on_surface_variant"]
+        self.lbl_support.setStyleSheet(f"color: {sup_col}; font-size: 11px; background: transparent;")
+        if self._leading_icon:
+            self.lead_lbl.setPixmap(load_m3_pixmap(self._leading_icon, p["on_surface_variant"], 17))
 
 
 class _M3SplitHalf(QPushButton):

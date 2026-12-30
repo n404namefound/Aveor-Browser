@@ -1988,7 +1988,24 @@ class BrowserTests(unittest.TestCase):
         APP.processEvents()
         popup_win = cb.view().window()
         self.assertTrue(popup_win.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground))
+        popup_img = popup_win.grab().toImage()
+        self.assertEqual(popup_img.pixelColor(popup_win.width() // 2, popup_win.height() // 2).alpha(), 255)
+        self.assertEqual(popup_img.pixelColor(0, 0).alpha(), 0)
         cb.hidePopup()
+
+        ib = widgets.M3IconButton("star", "star_filled", variant="tonal", size_key="md")
+        ib.setCheckable(True)
+        ib.setChecked(True)
+        ib.repaint()
+
+        tf = widgets.M3TextField("Domain", "example.com", leading_icon="globe", supporting_text="Required")
+        tf.setText("aveor.dev")
+        self.assertEqual(tf.text(), "aveor.dev")
+        tf.set_error("Invalid")
+        self.assertEqual(tf.lbl_support.text(), "Invalid")
+
+        vmenu = widgets.M3Menu(vibrant=True)
+        self.assertEqual(vmenu.property("vibrant"), "true")
 
         toast = widgets.ToastNotification()
         toast.show_toast("Saved", "sparkles", "dark", "#d8c8fa", duration_ms=100, action_text="Undo")

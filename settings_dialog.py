@@ -69,7 +69,7 @@ from security_data import (
     inspect_sync_bundle,
     restore_profile_backup_zip,
 )
-from theme import THEME_PRESETS, build_m3_palette, build_stylesheet, load_m3_icon
+from theme import THEME_PRESETS, build_m3_palette, build_stylesheet, load_m3_icon, load_m3_pixmap
 from widgets import (
     M3ScrollBar,
     M3SwitchRow,
@@ -3261,19 +3261,27 @@ class OnboardingPageWidget(QWidget):
         hover_patch: dict,
         on_select,
         dot_color: str = "",
+        icon_name: str = "",
     ) -> HoverOptionButton:
         btn = HoverOptionButton("", parent)
         lay = QHBoxLayout(btn)
-        lay.setContentsMargins(12, 8, 12, 8)
+        lay.setContentsMargins(14, 10, 14, 10)
         lay.setSpacing(10)
         if dot_color:
             dot = QLabel(btn)
-            dot.setFixedSize(14, 14)
+            dot.setFixedSize(16, 16)
             dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
             dot.setStyleSheet(
-                f"background-color: {dot_color}; border-radius: 7px; border: 1px solid rgba(255,255,255,0.3);"
+                f"background-color: {dot_color}; border-radius: 8px; border: 1.5px solid rgba(255,255,255,0.35);"
             )
             lay.addWidget(dot)
+        elif icon_name:
+            ic = QLabel(btn)
+            ic.setFixedSize(18, 18)
+            ic.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            p = build_m3_palette(self._sel_mode, self._sel_accent)
+            ic.setPixmap(load_m3_pixmap(icon_name, p["primary"], 17))
+            lay.addWidget(ic)
         lbl = QLabel(title, btn)
         lbl.setWordWrap(True)
         lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -3284,20 +3292,41 @@ class OnboardingPageWidget(QWidget):
         return btn
 
     def _build_ui(self):
+        p = build_m3_palette(self._sel_mode, self._sel_accent)
         root = QVBoxLayout(self)
         root.setContentsMargins(28, 22, 28, 20)
-        root.setSpacing(14)
+        root.setSpacing(16)
 
         top_bar = QHBoxLayout()
+        top_bar.setSpacing(14)
+
+        brand_badge = QLabel(self)
+        brand_badge.setFixedSize(44, 44)
+        brand_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        brand_badge.setObjectName("BrandIconTile")
+        brand_badge.setPixmap(load_m3_icon("sparkles", p["primary"], 22).pixmap(22, 22))
+        top_bar.addWidget(brand_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+
         title_box = QVBoxLayout()
         title_box.setSpacing(2)
         title = QLabel("Добро пожаловать в Aveor", self)
-        title.setObjectName("SectionTitle")
-        self.lbl_step = QLabel("Шаг 1 из 4 — наведите курсор на любой вариант, чтобы увидеть превью", self)
+        title.setObjectName("HeadlineText")
+        self.lbl_step = QLabel("Шаг 1 из 5 — наведите на вариант, чтобы увидеть превью", self)
         self.lbl_step.setObjectName("MutedText")
         title_box.addWidget(title)
         title_box.addWidget(self.lbl_step)
         top_bar.addLayout(title_box, 1)
+
+        self._step_pills: list[QFrame] = []
+        pills_row = QHBoxLayout()
+        pills_row.setSpacing(6)
+        for _ in range(5):
+            pill = QFrame(self)
+            pill.setObjectName("StepPill")
+            pill.setFixedSize(12, 8)
+            self._step_pills.append(pill)
+            pills_row.addWidget(pill)
+        top_bar.addLayout(pills_row)
         root.addLayout(top_bar)
 
         mid = QHBoxLayout()
@@ -3312,10 +3341,10 @@ class OnboardingPageWidget(QWidget):
         mid.addWidget(self.stack, 1)
 
         preview_card = QFrame(self)
-        preview_card.setObjectName("Card")
+        preview_card.setObjectName("OnboardingCard")
         pv_lay = QVBoxLayout(preview_card)
-        pv_lay.setContentsMargins(14, 12, 14, 14)
-        pv_lay.setSpacing(8)
+        pv_lay.setContentsMargins(18, 16, 18, 18)
+        pv_lay.setSpacing(10)
         pv_hdr = QLabel("Живой предпросмотр (наведите на вариант слева)", preview_card)
         pv_hdr.setObjectName("MutedText")
         pv_lay.addWidget(pv_hdr)
@@ -3326,6 +3355,7 @@ class OnboardingPageWidget(QWidget):
         root.addLayout(mid, 1)
 
         footer = QHBoxLayout()
+        footer.setSpacing(10)
         self.btn_skip_all = QPushButton("Пропустить всё", self)
         self.btn_skip_all.clicked.connect(self._skip_all)
 
@@ -3350,10 +3380,10 @@ class OnboardingPageWidget(QWidget):
 
     def _build_language_step(self) -> QWidget:
         card = QFrame(self)
-        card.setObjectName("Card")
+        card.setObjectName("OnboardingCard")
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(18, 16, 18, 16)
-        lay.setSpacing(12)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(14)
 
         hdr = QLabel("1. Язык интерфейса / Language", card)
         hdr.setObjectName("AccentTitle")
@@ -3369,7 +3399,7 @@ class OnboardingPageWidget(QWidget):
         row.setSpacing(10)
         for code, title in (("ru", "Русский (RU)"), ("en", "English (EN)")):
             b = self._make_hover_btn(
-                card, title, {"lang": code}, lambda _=False, c=code: self._select_language(c)
+                card, title, {"lang": code}, lambda _=False, c=code: self._select_language(c), icon_name="globe"
             )
             self._lang_btns[code] = b
             row.addWidget(b)
@@ -3418,20 +3448,21 @@ class OnboardingPageWidget(QWidget):
 
     def _build_theme_step(self) -> QWidget:
         card = QFrame(self)
-        card.setObjectName("Card")
+        card.setObjectName("OnboardingCard")
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(18, 16, 18, 16)
-        lay.setSpacing(10)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(12)
 
-        hdr = QLabel("1. Тема и акцентный цвет", card)
+        hdr = QLabel("2. Тема и акцентный цвет", card)
         hdr.setObjectName("AccentTitle")
         lay.addWidget(hdr)
 
         self._theme_btns: dict[str, HoverOptionButton] = {}
         t_row = QHBoxLayout()
-        for mode_val, label in (("dark", "Тёмная тема"), ("light", "Светлая тема")):
+        t_row.setSpacing(10)
+        for mode_val, label, ic_name in (("dark", "Тёмная тема", "moon"), ("light", "Светлая тема", "sun")):
             btn = self._make_hover_btn(
-                card, label, {"mode": mode_val}, lambda _=False, m=mode_val: self._select_mode(m)
+                card, label, {"mode": mode_val}, lambda _=False, m=mode_val: self._select_mode(m), icon_name=ic_name
             )
             self._theme_btns[mode_val] = btn
             t_row.addWidget(btn)
@@ -3479,20 +3510,24 @@ class OnboardingPageWidget(QWidget):
 
     def _build_layout_perf_step(self) -> QWidget:
         card = QFrame(self)
-        card.setObjectName("Card")
+        card.setObjectName("OnboardingCard")
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(18, 16, 18, 16)
-        lay.setSpacing(10)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(12)
 
-        hdr = QLabel("2. Макет, скругления и скорость", card)
+        hdr = QLabel("3. Макет, скругления и скорость", card)
         hdr.setObjectName("AccentTitle")
         lay.addWidget(hdr)
 
         self._layout_btns: dict[str, HoverOptionButton] = {}
         l_row = QHBoxLayout()
-        for key, label in (("vertical", "Боковая панель (Aveor)"), ("horizontal", "Вкладки сверху (Chrome)")):
+        l_row.setSpacing(10)
+        for key, label, ic_name in (
+            ("vertical", "Боковая панель (Aveor)", "sidebar"),
+            ("horizontal", "Вкладки сверху (Chrome)", "maximize"),
+        ):
             b = self._make_hover_btn(
-                card, label, {"tab_layout": key}, lambda _=False, k=key: self._select_layout(k)
+                card, label, {"tab_layout": key}, lambda _=False, k=key: self._select_layout(k), icon_name=ic_name
             )
             self._layout_btns[key] = b
             l_row.addWidget(b)
@@ -3532,12 +3567,12 @@ class OnboardingPageWidget(QWidget):
 
     def _build_search_wp_step(self) -> QWidget:
         card = QFrame(self)
-        card.setObjectName("Card")
+        card.setObjectName("OnboardingCard")
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(18, 16, 18, 16)
-        lay.setSpacing(10)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(12)
 
-        hdr = QLabel("3. Поисковик Zenit и фон новой вкладки", card)
+        hdr = QLabel("4. Поисковик Zenit и фон новой вкладки", card)
         hdr.setObjectName("AccentTitle")
         lay.addWidget(hdr)
 
@@ -3548,7 +3583,11 @@ class OnboardingPageWidget(QWidget):
         for idx, eng in enumerate(engines):
             title = "Zenit (встроенный)" if eng == "Zenit" else eng
             b = self._make_hover_btn(
-                card, title, {"search_engine": eng}, lambda _=False, e=eng: self._select_search(e)
+                card,
+                title,
+                {"search_engine": eng},
+                lambda _=False, e=eng: self._select_search(e),
+                icon_name="sparkles" if eng == "Zenit" else "search",
             )
             self._search_btns[eng] = b
             sg.addWidget(b, idx // 2, idx % 2)
@@ -3592,18 +3631,19 @@ class OnboardingPageWidget(QWidget):
 
     def _build_workspaces_step(self) -> QWidget:
         card = QFrame(self)
-        card.setObjectName("Card")
+        card.setObjectName("OnboardingCard")
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(18, 16, 18, 16)
-        lay.setSpacing(10)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(12)
 
-        hdr = QLabel("4. Названия рабочих пространств", card)
+        hdr = QLabel("5. Названия рабочих пространств", card)
         hdr.setObjectName("AccentTitle")
         lay.addWidget(hdr)
 
         self.ws_list = QListWidget(card)
         self.ws_list.setObjectName("ZenTabList")
         self.ws_list.setMaximumHeight(160)
+        apply_m3_scrollbars(self.ws_list, self._sel_mode, self._sel_accent)
         for ws in self.config.workspaces:
             self.ws_list.addItem(ws)
         lay.addWidget(self.ws_list)
@@ -3802,6 +3842,18 @@ class OnboardingPageWidget(QWidget):
     def _sync_step_ui(self):
         idx = self.stack.currentIndex()
         total = self.stack.count()
+        for i, pill in enumerate(getattr(self, "_step_pills", [])):
+            if i == idx:
+                pill.setFixedSize(30, 8)
+                pill.setProperty("state", "active")
+            elif i < idx:
+                pill.setFixedSize(14, 8)
+                pill.setProperty("state", "done")
+            else:
+                pill.setFixedSize(10, 8)
+                pill.setProperty("state", "todo")
+            pill.style().unpolish(pill)
+            pill.style().polish(pill)
         is_en = (self._sel_lang or "ru").lower().startswith("en")
         if is_en:
             self.lbl_step.setText(f"Step {idx + 1} of {total} — hover any option to preview (skippable)")
