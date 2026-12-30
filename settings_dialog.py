@@ -907,6 +907,7 @@ class SettingsPageWidget(QWidget):
         self.combo_theme.addItem("Тёмная (Dark)", "dark")
         self.combo_theme.addItem("Светлая (Light)", "light")
         self.combo_theme.setCurrentIndex(0 if self.config.theme_mode == "dark" else 1)
+        self.combo_theme.currentIndexChanged.connect(lambda _idx: self._live_preview())
         r1.addWidget(self.combo_theme, 1)
         c_lay.addLayout(r1)
 
@@ -924,6 +925,7 @@ class SettingsPageWidget(QWidget):
         btn_color = QPushButton("Палитра…")
         btn_color.setObjectName("TonalButton")
         btn_color.clicked.connect(self._pick_custom_color)
+        self.combo_accent.currentIndexChanged.connect(lambda _idx: self._live_preview())
         r2.addWidget(self.combo_accent, 1)
         r2.addWidget(btn_color)
         c_lay.addLayout(r2)
@@ -937,6 +939,7 @@ class SettingsPageWidget(QWidget):
         self.combo_shape.addItem("Balanced (сбалансированные)", "balanced")
         self.combo_shape.addItem("Sharp (строгие углы)", "sharp")
         self.combo_shape.setCurrentIndex(max(0, self.combo_shape.findData(self.config.shape_style)))
+        self.combo_shape.currentIndexChanged.connect(lambda _idx: self._live_preview())
         r3.addWidget(self.combo_shape, 1)
         c2_lay.addLayout(r3)
 
@@ -946,6 +949,7 @@ class SettingsPageWidget(QWidget):
         self.combo_density.addItem("Комфортная", "comfortable")
         self.combo_density.addItem("Компактная", "compact")
         self.combo_density.setCurrentIndex(0 if self.config.density == "comfortable" else 1)
+        self.combo_density.currentIndexChanged.connect(lambda _idx: self._live_preview())
         r4.addWidget(self.combo_density, 1)
         c2_lay.addLayout(r4)
 
@@ -954,6 +958,7 @@ class SettingsPageWidget(QWidget):
         self.spin_font = QSpinBox()
         self.spin_font.setRange(11, 18)
         self.spin_font.setValue(self.config.font_size)
+        self.spin_font.valueChanged.connect(lambda _val: self._live_preview())
         r5.addWidget(self.spin_font, 1)
         c2_lay.addLayout(r5)
 
@@ -2133,12 +2138,18 @@ class SettingsPageWidget(QWidget):
             and self.config.accent_color.lower() == accent.lower()
         ):
             return
-        self.combo_theme.setCurrentIndex(0 if mode == "dark" else 1)
-        idx = self.combo_accent.findData(accent)
-        if idx < 0:
-            self.combo_accent.addItem(f"Пресет ({accent})", accent)
-            idx = self.combo_accent.count() - 1
-        self.combo_accent.setCurrentIndex(idx)
+        self.combo_theme.blockSignals(True)
+        self.combo_accent.blockSignals(True)
+        try:
+            self.combo_theme.setCurrentIndex(0 if mode == "dark" else 1)
+            idx = self.combo_accent.findData(accent)
+            if idx < 0:
+                self.combo_accent.addItem(f"Пресет ({accent})", accent)
+                idx = self.combo_accent.count() - 1
+            self.combo_accent.setCurrentIndex(idx)
+        finally:
+            self.combo_theme.blockSignals(False)
+            self.combo_accent.blockSignals(False)
         self._live_preview()
 
     def _add_workspace(self):
@@ -2908,8 +2919,12 @@ class SettingsPageWidget(QWidget):
         color = QColorDialog.getColor(parent=self, title="Выберите акцентный цвет")
         if color.isValid():
             hex_val = color.name()
-            self.combo_accent.addItem(f"Свой ({hex_val})", hex_val)
-            self.combo_accent.setCurrentIndex(self.combo_accent.count() - 1)
+            self.combo_accent.blockSignals(True)
+            try:
+                self.combo_accent.addItem(f"Свой ({hex_val})", hex_val)
+                self.combo_accent.setCurrentIndex(self.combo_accent.count() - 1)
+            finally:
+                self.combo_accent.blockSignals(False)
             self._live_preview()
 
     def _collect_into_config(self):

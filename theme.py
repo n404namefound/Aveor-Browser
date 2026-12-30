@@ -1,5 +1,5 @@
-import colorsys
 import ctypes
+import math
 import sys
 
 from PySide6.QtCore import QByteArray, QSize, Qt
@@ -147,14 +147,84 @@ def _rgb_to_hex(r: int, g: int, b: int) -> str:
     return f"#{max(0, min(255, r)):02x}{max(0, min(255, g)):02x}{max(0, min(255, b)):02x}"
 
 
-def _hex_to_hls(hex_color: str) -> tuple[float, float, float]:
-    r, g, b = _hex_to_rgb(hex_color)
-    return colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
+def _srgb_to_lin(c: float) -> float:
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
 
 
-def _hls_to_hex(h: float, lightness: float, s: float) -> str:
-    r, g, b = colorsys.hls_to_rgb(h % 1.0, max(0.0, min(1.0, lightness)), max(0.0, min(1.0, s)))
-    return _rgb_to_hex(int(round(r * 255)), int(round(g * 255)), int(round(b * 255)))
+def _lin_to_srgb(c: float) -> float:
+    c = max(0.0, min(1.0, c))
+    return 12.92 * c if c <= 0.0031308 else 1.055 * (c ** (1.0 / 2.4)) - 0.055
+
+
+def _hex_to_lch(hex_color: str) -> tuple[float, float, float]:
+    """Convert sRGB hex to perceptual CIE LCH (Tone 0..100, Chroma, Hue deg)."""
+    r8, g8, b8 = _hex_to_rgb(hex_color)
+    r, g, b = _srgb_to_lin(r8 / 255.0), _srgb_to_lin(g8 / 255.0), _srgb_to_lin(b8 / 255.0)
+    x = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047
+    y = 0.2126729 * r + 0.7151522 * g + 0.0721750 * b
+    z = (0.0193339 * r + 0.1191920 * g + 0.9503041 * b) / 1.08883
+
+    def _f(t: float) -> float:
+        return t ** (1.0 / 3.0) if t > (216.0 / 24389.0) else ((24389.0 / 27.0) * t + 16.0) / 116.0
+
+    fx, fy, fz = _f(x), _f(y), _f(z)
+    tone = max(0.0, min(100.0, 116.0 * fy - 16.0))
+    a = 500.0 * (fx - fy)
+    b_lab = 200.0 * (fy - fz)
+    chroma = math.hypot(a, b_lab)
+    hue = math.degrees(math.atan2(b_lab, a)) % 360.0
+    return (tone, chroma, hue)
+
+
+def _lch_to_lin_rgb(tone: float, chroma: float, hue_deg: float) -> tuple[float, float, float]:
+    rad = math.radians(hue_deg)
+    a = chroma * math.cos(rad)
+    b_lab = chroma * math.sin(rad)
+    fy = (tone + 16.0) / 116.0
+    fx = a / 500.0 + fy
+    fz = fy - b_lab / 200.0
+
+    def _finv(t: float) -> float:
+        t3 = t * t * t
+        return t3 if t3 > (216.0 / 24389.0) else (116.0 * t - 16.0) / (24389.0 / 27.0)
+
+    x = 0.95047 * _finv(fx)
+    y = _finv(fy)
+    z = 1.08883 * _finv(fz)
+    r = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z
+    g = -0.9692660 * x + 1.8760108 * y + 0.0415560 * z
+    b = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z
+    return (r, g, b)
+
+
+def _tone_to_hex(hue_deg: float, chroma: float, tone: float) -> str:
+    """Map M3 (Hue, Chroma, Tone 0..100) into sRGB gamut, clamping chroma cleanly if out-of-gamut."""
+    t = max(0.0, min(100.0, tone))
+    if t <= 0.01:
+        return "#000000"
+    if t >= 99.99:
+        return "#ffffff"
+    r, g, b = _lch_to_lin_rgb(t, chroma, hue_deg)
+    if -1e-4 <= r <= 1.0 + 1e-4 and -1e-4 <= g <= 1.0 + 1e-4 and -1e-4 <= b <= 1.0 + 1e-4:
+        return _rgb_to_hex(
+            int(round(_lin_to_srgb(r) * 255)),
+            int(round(_lin_to_srgb(g) * 255)),
+            int(round(_lin_to_srgb(b) * 255)),
+        )
+    lo, hi = 0.0, max(0.0, chroma)
+    for _ in range(16):
+        mid = (lo + hi) * 0.5
+        mr, mg, mb = _lch_to_lin_rgb(t, mid, hue_deg)
+        if 0.0 <= mr <= 1.0 and 0.0 <= mg <= 1.0 and 0.0 <= mb <= 1.0:
+            lo = mid
+        else:
+            hi = mid
+    r, g, b = _lch_to_lin_rgb(t, lo, hue_deg)
+    return _rgb_to_hex(
+        int(round(_lin_to_srgb(r) * 255)),
+        int(round(_lin_to_srgb(g) * 255)),
+        int(round(_lin_to_srgb(b) * 255)),
+    )
 
 
 def _rgba(hex_color: str, alpha: float) -> str:
@@ -173,12 +243,8 @@ def _mix(hex1: str, hex2: str, t: float) -> str:
 
 def _luminance(hex_color: str) -> float:
     """Compute WCAG 2.1 relative luminance in [0.0, 1.0]."""
-    def _lin(c: int) -> float:
-        s = c / 255.0
-        return s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4
-
-    r, g, b = _hex_to_rgb(hex_color)
-    return 0.2126 * _lin(r) + 0.7152 * _lin(g) + 0.0722 * _lin(b)
+    r8, g8, b8 = _hex_to_rgb(hex_color)
+    return 0.2126 * _srgb_to_lin(r8 / 255.0) + 0.7152 * _srgb_to_lin(g8 / 255.0) + 0.0722 * _srgb_to_lin(b8 / 255.0)
 
 
 def _contrast_ratio(fg_hex: str, bg_hex: str) -> float:
@@ -194,21 +260,22 @@ def _ensure_contrast(
     min_ratio: float = 4.5,
     prefer_light: bool | None = None,
 ) -> str:
-    """Adjust foreground lightness until WCAG contrast ratio against bg reaches min_ratio."""
+    """Adjust perceptual Tone until WCAG contrast ratio against bg reaches min_ratio."""
     fg = _normalize_hex(fg_hex)
     bg = _normalize_hex(bg_hex)
     if _contrast_ratio(fg, bg) >= min_ratio:
         return fg
-    h, lightness, s = _hex_to_hls(fg)
-    go_light = (_luminance(bg) < 0.35) if prefer_light is None else prefer_light
-    step = 0.03 if go_light else -0.03
-    cur_l = lightness
+    tone, chroma, hue = _hex_to_lch(fg)
+    bg_tone, _, _ = _hex_to_lch(bg)
+    go_light = (bg_tone < 50.0) if prefer_light is None else prefer_light
+    step = 3.0 if go_light else -3.0
+    cur_t = tone
     for _ in range(36):
-        cur_l = max(0.0, min(1.0, cur_l + step))
-        cand = _hls_to_hex(h, cur_l, s)
+        cur_t = max(0.0, min(100.0, cur_t + step))
+        cand = _tone_to_hex(hue, chroma, cur_t)
         if _contrast_ratio(cand, bg) >= min_ratio:
             return cand
-        if cur_l in (0.0, 1.0):
+        if cur_t in (0.0, 100.0):
             break
     white_cr = _contrast_ratio("#ffffff", bg)
     dark_cr = _contrast_ratio("#111113", bg)
@@ -250,40 +317,46 @@ def apply_windows_dwm_style(hwnd: int, dark: bool = True) -> None:
 
 
 def build_m3_palette(mode: str, accent: str) -> dict[str, str]:
-    """Generate full Material 3 Expressive tonal palette from seed color with contrast guarantees."""
+    """Generate official Material 3 5-key tonal palette (Neutral, NeutralVariant, Primary, Secondary, Tertiary)."""
     seed = _normalize_hex(accent)
-    h, _l, s = _hex_to_hls(seed)
-    n_s = min(s * 0.16, 0.08) if s > 0.02 else 0.0
-    sec_h = (h + 0.04) % 1.0
-    ter_h = (h + 0.16) % 1.0
+    _seed_t, seed_c, seed_h = _hex_to_lch(seed)
+
+    p_chroma = max(36.0, min(seed_c, 72.0)) if seed_c >= 6.0 else 0.0
+    s_chroma = min(16.0, seed_c * 0.40) if seed_c >= 6.0 else 0.0
+    t_hue = (seed_h + 60.0) % 360.0
+    t_chroma = max(24.0, min(seed_c * 0.60, 48.0)) if seed_c >= 6.0 else 0.0
+    n_chroma = 4.0 if seed_c >= 6.0 else 0.0
+    nv_chroma = 8.0 if seed_c >= 6.0 else 0.0
 
     if mode == "light":
-        surface = _hls_to_hex(h, 0.99, min(n_s, 0.04))
+        surface = _tone_to_hex(seed_h, n_chroma, 98.0)
         surf_lowest = "#ffffff"
-        surf_low = _hls_to_hex(h, 0.965, min(n_s * 1.1, 0.06))
-        surf_med = _hls_to_hex(h, 0.94, min(n_s * 1.2, 0.08))
-        surf_high = _hls_to_hex(h, 0.91, min(n_s * 1.3, 0.09))
-        surf_highest = _hls_to_hex(h, 0.875, min(n_s * 1.4, 0.10))
-        on_surface = _ensure_contrast(_hls_to_hex(h, 0.11, min(n_s, 0.06)), surf_highest, 7.0, prefer_light=False)
-        on_surface_variant = _ensure_contrast(_hls_to_hex(h, 0.34, min(n_s * 1.3, 0.08)), surf_med, 4.5, prefer_light=False)
-        outline = _hls_to_hex(h, 0.48, min(n_s * 1.2, 0.07))
-        outline_variant_hex = _hls_to_hex(h, 0.80, min(n_s * 1.2, 0.07))
-        primary = _ensure_contrast(seed, surf_med, 4.5, prefer_light=False)
+        surf_low = _tone_to_hex(seed_h, n_chroma, 96.0)
+        surf_med = _tone_to_hex(seed_h, n_chroma, 94.0)
+        surf_high = _tone_to_hex(seed_h, n_chroma, 92.0)
+        surf_highest = _tone_to_hex(seed_h, n_chroma, 90.0)
+        on_surface = _tone_to_hex(seed_h, n_chroma, 10.0)
+        on_surface_variant = _ensure_contrast(_tone_to_hex(seed_h, nv_chroma, 30.0), surf_med, 4.5, prefer_light=False)
+        outline = _tone_to_hex(seed_h, nv_chroma, 50.0)
+        outline_variant = _tone_to_hex(seed_h, nv_chroma, 80.0)
+        outline_strong = _tone_to_hex(seed_h, nv_chroma, 68.0)
+
+        primary = _ensure_contrast(_tone_to_hex(seed_h, p_chroma, 40.0), surf_med, 4.5, prefer_light=False)
         on_primary = _contrast_text(primary)
-        primary_container = _hls_to_hex(h, 0.90, max(0.24, min(s * 0.85, 0.88)))
-        on_primary_container = _ensure_contrast(_hls_to_hex(h, 0.20, min(s, 0.75)), primary_container, 4.5, prefer_light=False)
-        secondary_container = _hls_to_hex(sec_h, 0.89, max(0.16, min(s * 0.45, 0.45)))
-        on_secondary_container = _ensure_contrast(_hls_to_hex(sec_h, 0.21, min(s * 0.6, 0.50)), secondary_container, 4.5, prefer_light=False)
-        tertiary_container = _hls_to_hex(ter_h, 0.90, max(0.22, min(s * 0.65, 0.75)))
-        on_tertiary_container = _ensure_contrast(_hls_to_hex(ter_h, 0.20, 0.65), tertiary_container, 4.5, prefer_light=False)
-        tertiary = _ensure_contrast(_hls_to_hex(ter_h, 0.40, max(0.40, min(s, 0.72))), surface, 4.5, prefer_light=False)
+        primary_container = _tone_to_hex(seed_h, p_chroma, 90.0)
+        on_primary_container = _ensure_contrast(_tone_to_hex(seed_h, p_chroma, 10.0), primary_container, 4.5, prefer_light=False)
+        secondary_container = _tone_to_hex(seed_h, s_chroma, 90.0)
+        on_secondary_container = _ensure_contrast(_tone_to_hex(seed_h, s_chroma, 10.0), secondary_container, 4.5, prefer_light=False)
+        tertiary_container = _tone_to_hex(t_hue, t_chroma, 90.0)
+        on_tertiary_container = _ensure_contrast(_tone_to_hex(t_hue, t_chroma, 10.0), tertiary_container, 4.5, prefer_light=False)
+        tertiary = _ensure_contrast(_tone_to_hex(t_hue, t_chroma, 40.0), surface, 4.5, prefer_light=False)
         error = "#b3261e"
         on_error = "#ffffff"
         error_container = "#f9dedc"
         on_error_container = "#410e0b"
         return {
             "shell": surf_med,
-            "titlebar": surf_high,
+            "titlebar": surf_med,
             "surface": surface,
             "surface_container_lowest": surf_lowest,
             "surface_container_low": surf_low,
@@ -293,9 +366,9 @@ def build_m3_palette(mode: str, accent: str) -> dict[str, str]:
             "on_surface": on_surface,
             "on_surface_variant": on_surface_variant,
             "outline": outline,
-            "outline_variant": _rgba(on_surface, 0.12),
-            "outline_variant_hex": outline_variant_hex,
-            "outline_strong": _rgba(on_surface, 0.22),
+            "outline_variant": outline_variant,
+            "outline_variant_hex": outline_variant,
+            "outline_strong": outline_strong,
             "primary": primary,
             "on_primary": on_primary,
             "primary_container": primary_container,
@@ -318,34 +391,34 @@ def build_m3_palette(mode: str, accent: str) -> dict[str, str]:
             "danger_container": error_container,
         }
 
-    surf_lowest = _hls_to_hex(h, 0.055, n_s)
-    surface = _hls_to_hex(h, 0.085, n_s)
-    surf_low = _hls_to_hex(h, 0.11, n_s)
-    surf_med = _hls_to_hex(h, 0.135, n_s)
-    surf_high = _hls_to_hex(h, 0.175, n_s)
-    surf_highest = _hls_to_hex(h, 0.22, n_s)
-    on_surface = _ensure_contrast(_hls_to_hex(h, 0.93, min(n_s, 0.05)), surf_highest, 7.0, prefer_light=True)
-    on_surface_variant = _ensure_contrast(_hls_to_hex(h, 0.74, min(n_s * 1.4, 0.08)), surf_med, 4.5, prefer_light=True)
-    outline = _hls_to_hex(h, 0.52, min(n_s * 1.3, 0.07))
-    outline_variant = _hls_to_hex(h, 0.23, min(n_s * 1.2, 0.06))
-    outline_strong = _hls_to_hex(h, 0.34, min(n_s * 1.2, 0.06))
+    surf_lowest = _tone_to_hex(seed_h, n_chroma, 4.0)
+    surface = _tone_to_hex(seed_h, n_chroma, 6.0)
+    surf_low = _tone_to_hex(seed_h, n_chroma, 10.0)
+    surf_med = _tone_to_hex(seed_h, n_chroma, 12.0)
+    surf_high = _tone_to_hex(seed_h, n_chroma, 17.0)
+    surf_highest = _tone_to_hex(seed_h, n_chroma, 22.0)
+    on_surface = _tone_to_hex(seed_h, n_chroma, 90.0)
+    on_surface_variant = _ensure_contrast(_tone_to_hex(seed_h, nv_chroma, 80.0), surf_med, 4.5, prefer_light=True)
+    outline = _tone_to_hex(seed_h, nv_chroma, 60.0)
+    outline_variant = _tone_to_hex(seed_h, nv_chroma, 30.0)
+    outline_strong = _tone_to_hex(seed_h, nv_chroma, 40.0)
 
-    primary = _ensure_contrast(seed, surf_med, 4.5, prefer_light=True)
-    on_primary = _contrast_text(primary)
-    primary_container = _hls_to_hex(h, 0.24, max(0.18, min(s * 0.55, 0.48)))
-    on_primary_container = _ensure_contrast(_hls_to_hex(h, 0.90, min(s, 0.85)), primary_container, 4.5, prefer_light=True)
-    secondary_container = _hls_to_hex(sec_h, 0.22, max(0.12, min(s * 0.35, 0.30)))
-    on_secondary_container = _ensure_contrast(_hls_to_hex(sec_h, 0.88, min(s * 0.6, 0.55)), secondary_container, 4.5, prefer_light=True)
-    tertiary_container = _hls_to_hex(ter_h, 0.25, max(0.18, min(s * 0.45, 0.42)))
-    on_tertiary_container = _ensure_contrast(_hls_to_hex(ter_h, 0.90, 0.65), tertiary_container, 4.5, prefer_light=True)
-    tertiary = _ensure_contrast(_hls_to_hex(ter_h, 0.76, max(0.45, min(s, 0.78))), surface, 4.5, prefer_light=True)
+    primary = _ensure_contrast(_tone_to_hex(seed_h, p_chroma, 80.0), surf_med, 4.5, prefer_light=True)
+    on_primary = _ensure_contrast(_tone_to_hex(seed_h, p_chroma, 20.0), primary, 4.5, prefer_light=False)
+    primary_container = _tone_to_hex(seed_h, p_chroma, 30.0)
+    on_primary_container = _ensure_contrast(_tone_to_hex(seed_h, p_chroma, 90.0), primary_container, 4.5, prefer_light=True)
+    secondary_container = _tone_to_hex(seed_h, s_chroma, 30.0)
+    on_secondary_container = _ensure_contrast(_tone_to_hex(seed_h, s_chroma, 90.0), secondary_container, 4.5, prefer_light=True)
+    tertiary_container = _tone_to_hex(t_hue, t_chroma, 30.0)
+    on_tertiary_container = _ensure_contrast(_tone_to_hex(t_hue, t_chroma, 90.0), tertiary_container, 4.5, prefer_light=True)
+    tertiary = _ensure_contrast(_tone_to_hex(t_hue, t_chroma, 80.0), surface, 4.5, prefer_light=True)
     error = "#f2b8b5"
     on_error = "#601410"
     error_container = "#8c1d18"
     on_error_container = "#f9dedc"
     return {
-        "shell": surf_lowest,
-        "titlebar": surf_lowest,
+        "shell": surf_med,
+        "titlebar": surf_med,
         "surface": surface,
         "surface_container_lowest": surf_lowest,
         "surface_container_low": surf_low,
@@ -528,7 +601,7 @@ QPushButton#HoverCardBtn:checked {{
     border: 1.5px solid {p["primary"]};
 }}
 QDialog {{
-    background-color: {p["surface_container_low"]};
+    background-color: {p["surface"]};
     color: {p["on_surface"]};
 }}
 QWidget#SettingsPage, QScrollArea, QScrollArea > QWidget > QWidget {{
@@ -537,11 +610,11 @@ QWidget#SettingsPage, QScrollArea, QScrollArea > QWidget > QWidget {{
     border: none;
 }}
 QFrame#TitleHeader {{
-    background-color: {p["titlebar"]};
-    border-bottom: 1px solid {p["outline_variant"]};
+    background-color: {p["surface_container"]};
+    border: none;
 }}
 QFrame#NavToolbar {{
-    background-color: {p["shell"]};
+    background-color: {p["surface_container"]};
 }}
 QFrame#TopBarDivider {{
     background-color: {p["outline_variant"]};
@@ -551,12 +624,12 @@ QFrame#TopBarDivider {{
     max-height: 18px;
 }}
 QFrame#BookmarksBar {{
-    background-color: {p["shell"]};
-    border-bottom: 1px solid {p["outline_variant"]};
+    background-color: {p["surface_container"]};
+    border: none;
 }}
 QFrame#ZenSidebar {{
-    background-color: {p["surface_container_lowest"]};
-    border: 1px solid {p["outline_variant"]};
+    background-color: {p["surface_container"]};
+    border: none;
     border-radius: {s["card"]}px;
 }}
 QFrame#SideDrawer {{
@@ -586,14 +659,14 @@ QFrame#Hairline {{
     min-height: 1px;
 }}
 QFrame#Card {{
-    background-color: {p["surface_container"]};
+    background-color: {p["surface_container_low"]};
     border: 1px solid {p["outline_variant"]};
     border-radius: {s["card"]}px;
 }}
 QFrame#FloatingCard {{
-    background-color: {p["surface_container"]};
-    border: 1px solid {p["outline_strong"]};
-    border-radius: {s["card"]}px;
+    background-color: {p["surface"]};
+    border: 1px solid {p["outline_variant"]};
+    border-radius: {s["xl"]}px;
 }}
 QFrame#ToastCard {{
     background-color: {p["surface_container_high"]};
@@ -668,7 +741,7 @@ QPushButton#TonalButton {{
 QPushButton#TonalButton:hover {{
     background-color: {p["primary_hover"]};
 }}
-QPushButton#FilledButton {{
+QPushButton#FilledButton, QPushButton#AccentButton {{
     background-color: {p["primary"]};
     color: {p["on_primary"]};
     border: 1px solid transparent;
@@ -679,7 +752,7 @@ QPushButton#FilledButton {{
     font-size: {font_size}px;
     font-weight: 500;
 }}
-QPushButton#FilledButton:hover {{
+QPushButton#FilledButton:hover, QPushButton#AccentButton:hover {{
     background-color: {_mix(p["primary"], p["on_primary"], 0.10)};
 }}
 QPushButton#SidebarNewTabBtn {{
@@ -1049,10 +1122,10 @@ QListWidget#SuggestList::item:hover, QListWidget#SuggestList::item:selected {{
     color: {p["on_primary_container"]};
 }}
 QListWidget#SettingsNav {{
-    background-color: {p["surface_container_lowest"]};
-    border: 1px solid {p["outline_variant"]};
+    background-color: {p["surface_container"]};
+    border: none;
     border-radius: {s["card"]}px;
-    padding: 6px;
+    padding: 8px;
     outline: none;
 }}
 QListWidget#SettingsNav::item {{

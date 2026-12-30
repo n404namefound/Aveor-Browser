@@ -1608,7 +1608,7 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
                 self.lbl_ws_icon.setStyleSheet("")
                 self.btn_ws_switcher.setMinimumSize(0, 44)
                 self.btn_ws_switcher.setMaximumSize(16777215, 44)
-                self.ws_layout.setAlignment(self.btn_ws_switcher, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                self.ws_layout.setAlignment(self.btn_ws_switcher, Qt.AlignmentFlag.AlignVCenter)
             self.btn_new_tab_side.setProperty("compact", "true" if compact else "false")
             self.btn_new_tab_side.style().unpolish(self.btn_new_tab_side)
             self.btn_new_tab_side.style().polish(self.btn_new_tab_side)
