@@ -621,9 +621,9 @@ QFrame#NavToolbar {{
     background-color: {p["surface_container"]};
 }}
 QFrame#TopBarDivider {{
-    background-color: {p["outline_variant"]};
-    min-width: 1px;
-    max-width: 1px;
+    background-color: transparent;
+    min-width: 6px;
+    max-width: 6px;
     min-height: 18px;
     max-height: 18px;
 }}
@@ -638,7 +638,7 @@ QFrame#ZenSidebar {{
 }}
 QFrame#SideDrawer {{
     background-color: {p["surface_container_low"]};
-    border: 1px solid {p["outline_variant"]};
+    border: none;
     border-radius: {s["card"]}px;
 }}
 QFrame#WebContainer {{
@@ -648,28 +648,28 @@ QFrame#WebContainer {{
 }}
 QFrame#SplitPaneBar {{
     background-color: {p["surface_container"]};
-    border-bottom: 1px solid {p["outline_variant"]};
+    border-bottom: none;
 }}
 QSplitter::handle {{
-    background-color: {p["outline_variant"]};
-    width: 3px;
+    background-color: transparent;
+    width: 10px;
 }}
 QSplitter::handle:hover {{
-    background-color: {p["primary"]};
+    background-color: transparent;
 }}
 QFrame#Hairline {{
-    background-color: {p["outline_variant"]};
-    max-height: 1px;
-    min-height: 1px;
+    background-color: transparent;
+    max-height: 4px;
+    min-height: 4px;
 }}
 QFrame#Card {{
     background-color: {p["surface_container_low"]};
-    border: 1px solid {p["outline_variant"]};
+    border: 1px solid {_rgba(p["outline_variant"], 0.45)};
     border-radius: {s["card"]}px;
 }}
 QFrame#FloatingCard {{
     background-color: {p["surface"]};
-    border: 1px solid {p["outline_variant"]};
+    border: 1px solid {_rgba(p["outline_variant"], 0.45)};
     border-radius: {s["xl"]}px;
 }}
 QFrame#ToastCard {{
@@ -798,8 +798,8 @@ QLabel#BrandTitle {{
     letter-spacing: -0.6px;
 }}
 QPushButton#WorkspaceSwitcherBtn {{
-    background-color: {p["surface"]};
-    border: 1px solid {p["outline_variant"]};
+    background-color: {p["surface_container_low"]};
+    border: none;
     border-radius: 18px;
     min-height: 44px;
     padding: 0px;
@@ -807,7 +807,7 @@ QPushButton#WorkspaceSwitcherBtn {{
 }}
 QPushButton#WorkspaceSwitcherBtn:hover {{
     background-color: {p["surface_container_high"]};
-    border: 1px solid {p["outline_strong"]};
+    border: none;
 }}
 QLabel#WorkspaceIconBadge {{
     background-color: {p["surface_container_high"]};
@@ -878,23 +878,39 @@ QPushButton#WorkspacePill:hover {{
 QPushButton#WorkspacePill[active="true"] {{
     background-color: {p["secondary_container"]};
     color: {p["on_secondary_container"]};
-    border: 1px solid {_rgba(p["primary"], 0.35)};
+    border: none;
     font-weight: 500;
 }}
 
 /* Omnibox */
 QFrame#Omnibox {{
-    background-color: {p["surface"]};
-    border: 1px solid {p["outline_variant"]};
+    background-color: {p["surface_container_high"]};
+    border: 1.5px solid transparent;
     border-radius: {omni_h // 2}px;
     min-height: {omni_h}px;
     max-height: {omni_h}px;
 }}
 QFrame#Omnibox:hover {{
-    background-color: {p["surface_container_high"]};
-    border: 1px solid {p["outline_strong"]};
+    background-color: {p["surface_container_highest"]};
+    border: 1.5px solid transparent;
 }}
 QFrame#Omnibox:focus-within {{
+    border: 1.5px solid {p["primary"]};
+    background-color: {p["surface_container_high"]};
+}}
+QLineEdit#PaletteInput {{
+    background-color: {p["surface_container_high"]};
+    color: {p["on_surface"]};
+    border: 1.5px solid transparent;
+    border-radius: 23px;
+    min-height: 46px;
+    max-height: 46px;
+    padding: 0px 18px;
+    font-size: {typo["Title"]["size"]}px;
+    selection-background-color: {p["primary"]};
+    selection-color: {p["on_primary"]};
+}}
+QLineEdit#PaletteInput:focus {{
     border: 1.5px solid {p["primary"]};
     background-color: {p["surface_container_high"]};
 }}
@@ -953,17 +969,17 @@ QLabel#KbdBadge {{
 
 /* Horizontal Custom Tab Pills */
 QFrame#HTabPill {{
-    background-color: {p["surface"]};
-    border: 1px solid {p["outline_variant"]};
+    background-color: transparent;
+    border: none;
     border-radius: {s["tile"]}px;
 }}
 QFrame#HTabPill:hover {{
-    background-color: {p["surface_container"]};
-    border: 1px solid {p["outline"]};
+    background-color: {p["surface_container_high"]};
+    border: none;
 }}
 QFrame#HTabPill[active="true"] {{
     background-color: {p["secondary_container"]};
-    border: 1px solid {p["primary_container"]};
+    border: none;
 }}
 QLabel#HTabTitle {{
     background-color: transparent;
@@ -1004,7 +1020,7 @@ QLabel#TabTitle {{
     font-weight: 500;
 }}
 QLabel#TabTitle[active="true"] {{
-    color: {p["primary"]};
+    color: {p["on_primary_container"]};
     font-weight: 500;
 }}
 QLabel#PinBadge {{
@@ -1126,9 +1142,9 @@ QListWidget#SuggestList {{
     outline: none;
 }}
 QListWidget#SuggestList::item {{
-    padding: 6px 10px;
-    border-radius: 10px;
-    margin: 1px 0px;
+    padding: 10px 14px;
+    border-radius: 14px;
+    margin: 2px 0px;
 }}
 QListWidget#SuggestList::item:hover, QListWidget#SuggestList::item:selected {{
     background-color: {p["primary_container"]};
@@ -1161,7 +1177,7 @@ QListWidget#SettingsNav::item:selected {{
 /* Find Bar & Status Bubble */
 QFrame#FindBar {{
     background-color: {p["surface_container"]};
-    border-bottom: 1px solid {p["outline_variant"]};
+    border-bottom: none;
 }}
 QLabel#StatusBubble {{
     background-color: {p["surface_container"]};

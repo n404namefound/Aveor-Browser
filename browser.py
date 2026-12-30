@@ -43,11 +43,9 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidgetItem,
     QMainWindow,
-    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
-    QSplitter,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -96,6 +94,9 @@ from widgets import (
     DraggableTabListWidget,
     ExtensionsPopover,
     HorizontalTabStrip,
+    M3Menu,
+    M3ScrollBar,
+    M3Splitter,
     PasswordSaveBanner,
     PawOverlayWidget,
     PermissionBanner,
@@ -108,6 +109,8 @@ from widgets import (
     TabPaneContainer,
     ToastNotification,
     ZenTabRow,
+    apply_m3_scrollbars,
+    install_m3_popup_decorator,
 )
 
 BASE_DIR = app_config.BUNDLE_DIR
@@ -517,7 +520,8 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
     def changeEvent(self, event):
         if event.type() == QEvent.Type.WindowStateChange and hasattr(self, "window_frame"):
             is_max = self.isMaximized()
-            self.window_frame.setProperty("maximized", "true" if is_max else "false")
+            is_full = self.isFullScreen()
+            self.window_frame.setProperty("maximized", "true" if (is_max or is_full) else "false")
             self.window_frame.style().unpolish(self.window_frame)
             self.window_frame.style().polish(self.window_frame)
             p = build_m3_palette(self.config.theme_mode, self.config.accent_color)
@@ -525,6 +529,7 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
                 load_m3_icon("restore" if is_max else "maximize", p["on_surface_variant"], 14)
             )
             self._update_window_mask()
+            self._sync_viewport_chrome_margins()
         super().changeEvent(event)
 
     def closeEvent(self, event):
@@ -634,6 +639,9 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
         return btn
 
     def _setup_ui(self):
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            install_m3_popup_decorator(app_inst)
         self.window_frame = QFrame(self)
         self.window_frame.setObjectName("WindowFrame")
         self.window_frame.setProperty("maximized", "false")
@@ -760,8 +768,9 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
 
         self.v_tab_list = DraggableTabListWidget(self.sidebar)
         self.v_tab_list.setObjectName("ZenTabList")
-        self.v_tab_list.setSpacing(0)
+        self.v_tab_list.setSpacing(2)
         self.v_tab_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        apply_m3_scrollbars(self.v_tab_list, self.config.theme_mode, self.config.accent_color)
         self.v_tab_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.v_tab_list.customContextMenuRequested.connect(self._on_v_tab_context_menu)
         self.v_tab_list.currentRowChanged.connect(self._on_v_tab_selected)
@@ -776,6 +785,7 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
 
         self.ws_hairline = QFrame(self.ws_host)
         self.ws_hairline.setObjectName("Hairline")
+        self.ws_hairline.setVisible(False)
         self.ws_layout.addWidget(self.ws_hairline)
 
         self.lbl_ws_header = QLabel("Пространство", self.ws_host)
@@ -1036,8 +1046,12 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
         self.devtools_panel = AveorDevToolsPanel(self.config.theme_mode, self.config.accent_color, right_col)
         self.devtools_panel.popout_requested.connect(self._popout_devtools)
 
-        self.viewport_splitter = QSplitter(Qt.Orientation.Horizontal, right_col)
-        self.viewport_splitter.setHandleWidth(4)
+        self.viewport_splitter = M3Splitter(
+            Qt.Orientation.Horizontal,
+            right_col,
+            self.config.theme_mode,
+            self.config.accent_color,
+        )
         self.viewport_splitter.addWidget(self.web_container)
         self.viewport_splitter.addWidget(self.devtools_panel)
         self.viewport_splitter.setStretchFactor(0, 1)
@@ -1196,7 +1210,7 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
 
     def _open_chrome_menu(self):
         lang = getattr(self.config, "language", "ru")
-        menu = QMenu(self)
+        menu = M3Menu(self)
         menu.addAction(f"{tr('command_palette', lang)} (Ctrl+K)", self.open_command_palette)
         menu.addAction(f"{tr('new_tab', lang)} (Ctrl+T)", lambda: self.add_new_tab(self._new_tab_url()))
         menu.addAction(f"{tr('clone_tab', lang)} (Ctrl+Shift+D)", lambda: self.clone_tab())
@@ -1516,6 +1530,11 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
                 self.side_drawer.update_theme(cfg.theme_mode, cfg.accent_color)
 
             self.h_tab_strip.update_theme(cfg.theme_mode, cfg.accent_color)
+            if hasattr(self, "viewport_splitter") and isinstance(self.viewport_splitter, M3Splitter):
+                self.viewport_splitter.set_theme(cfg.theme_mode, cfg.accent_color)
+            for sb in (self.v_tab_list.verticalScrollBar(), self.suggest_popup.list_widget.verticalScrollBar()):
+                if isinstance(sb, M3ScrollBar):
+                    sb.set_theme(cfg.theme_mode, cfg.accent_color)
             for i in range(self.v_tab_list.count()):
                 item = self.v_tab_list.item(i)
                 w = self.v_tab_list.itemWidget(item)
@@ -1525,13 +1544,10 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
                 if isinstance(pane, TabPaneContainer):
                     pane.update_theme(cfg.theme_mode, cfg.accent_color)
 
-        container_key = (cfg.theme_mode, cfg.accent_color.lower(), cfg.shape_style)
+        container_key = (cfg.theme_mode, cfg.accent_color.lower(), cfg.shape_style, self.isFullScreen())
         if container_key != self._applied_container_key:
             self._applied_container_key = container_key
-            viewport_radius = get_shape_tokens(cfg.shape_style)["viewport"]
-            self.web_container.set_theme_colors(
-                viewport_radius, p["shell"], p["outline_variant"]
-            )
+            self._sync_viewport_chrome_margins()
 
         is_vertical = cfg.tab_layout == "vertical"
         compact = cfg.sidebar_compact
@@ -1569,17 +1585,16 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
                     for w in win_widgets:
                         self.th_lay.removeWidget(w)
                         self.nav_row.addWidget(w)
-                    self.body_layout.setContentsMargins(10, 10, 10, 10)
                 else:
                     for w in win_widgets:
                         self.nav_row.removeWidget(w)
                         self.th_lay.addWidget(w)
-                    self.body_layout.setContentsMargins(8, 4, 8, 8)
+                self._sync_viewport_chrome_margins()
 
             self.sidebar.setFixedWidth(72 if compact else cfg.sidebar_width)
             self.side_brand_title.setVisible(not compact)
+            self.ws_hairline.setVisible(False)
             self.tabs_head_host.setVisible(not compact)
-            self.ws_hairline.setVisible(not compact)
             self.lbl_ws_header.setVisible(not compact)
             self.lbl_ws_name.setVisible(not compact)
             self.lbl_ws_chevrons.setVisible(not compact)
@@ -1749,10 +1764,25 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
         finally:
             self._syncing_tabs = False
 
-    def _build_workspace_menu(self) -> QMenu:
+    def _sync_viewport_chrome_margins(self):
+        if not hasattr(self, "body_layout") or not hasattr(self, "web_container"):
+            return
+        p = build_m3_palette(self.config.theme_mode, self.config.accent_color)
+        if self.isFullScreen():
+            self.body_layout.setContentsMargins(0, 0, 0, 0)
+            self.body_layout.setSpacing(0)
+            self.web_container.set_theme_colors(0, p["surface"], "transparent")
+            return
+        is_vert = self.config.tab_layout == "vertical"
+        self.body_layout.setContentsMargins(10, 10 if is_vert else 4, 10, 10)
+        self.body_layout.setSpacing(10)
+        viewport_radius = get_shape_tokens(self.config.shape_style)["viewport"]
+        self.web_container.set_theme_colors(viewport_radius, p["shell"], "transparent")
+
+    def _build_workspace_menu(self) -> M3Menu:
         lang = getattr(self.config, "language", "ru")
         p = build_m3_palette(self.config.theme_mode, self.config.accent_color)
-        menu = QMenu(self)
+        menu = M3Menu(self)
         menu.setToolTipsVisible(True)
         for ws in self.config.workspaces:
             prefix = "✓ " if ws == self.current_workspace else "    "
@@ -1923,7 +1953,7 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
         self.bm_bar_lay.addWidget(btn_hist)
 
     def _on_bookmark_context_menu(self, btn: QPushButton, idx: int, url: str, pos: QPoint):
-        menu = QMenu(self)
+        menu = M3Menu(self)
         menu.addAction("Открыть в новой вкладке", lambda: self.add_new_tab(QUrl(url)))
         menu.addAction("Удалить закладку", lambda: self._delete_bookmark(idx))
         menu.exec(btn.mapToGlobal(pos))
@@ -2438,7 +2468,7 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
             return
         port = url.port()
         expected_origin = f"https://{url.host()}" if port in (-1, 443) else f"https://{url.host()}:{port}"
-        menu = QMenu(self)
+        menu = M3Menu(self)
         for m in matches:
             uname = m.get("username", "")
             pw = m.get("password", "")
@@ -2486,6 +2516,7 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
             self.showNormal()
         else:
             self.showFullScreen()
+        self._sync_viewport_chrome_margins()
 
     def _on_url_edited(self, text: str):
         q = text.strip()
@@ -2569,8 +2600,8 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
             self.suggest_popup.addItem(item)
 
         if self.suggest_popup.count() > 0 and self.url_bar.hasFocus():
-            pos = self.omnibox.mapToGlobal(QPoint(0, self.omnibox.height() + 4))
-            h = min(310, self.suggest_popup.count() * 34 + 12)
+            pos = self.omnibox.mapToGlobal(QPoint(0, self.omnibox.height() + 6))
+            h = min(360, self.suggest_popup.count() * 44 + 16)
             self.suggest_popup.set_popup_geometry(pos, self.omnibox.width(), h)
             if QApplication.instance() is None:
                 self.suggest_popup.setStyleSheet(self._current_qss or self.styleSheet())
@@ -3149,6 +3180,7 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
             if is_vert and self.config.sidebar_visible:
                 self.sidebar.show()
             self.showNormal()
+        self._sync_viewport_chrome_margins()
 
     def _handle_download(self, download):
         suggested = download.suggestedFileName()

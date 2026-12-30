@@ -5,12 +5,12 @@ from PySide6.QtCore import QPoint, QSize, QUrl
 from PySide6.QtGui import QAction
 from PySide6.QtWebEngineCore import QWebEngineNewWindowRequest, QWebEnginePage, QWebEnginePermission
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtWidgets import QListWidgetItem, QMenu
+from PySide6.QtWidgets import QListWidgetItem
 
 from engine import CefWebView
 from i18n import tr
 from theme import build_m3_palette, load_m3_icon
-from widgets import TabPaneContainer, ZenTabRow, permission_request_phrase
+from widgets import M3Menu, TabPaneContainer, ZenTabRow, permission_request_phrase
 
 
 class BrowserTabsMixin:
@@ -412,7 +412,7 @@ class BrowserTabsMixin:
         is_muted = view.page().isAudioMuted()
 
         lang = getattr(self.config, "language", "ru")
-        menu = QMenu(self)
+        menu = M3Menu(self)
         menu.addAction(
             tr("unpin_tab", lang) if is_pinned else tr("pin_tab", lang),
             lambda: self._toggle_pin_tab(index),

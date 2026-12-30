@@ -49,6 +49,7 @@ from PySide6.QtWidgets import (
     QScrollBar,
     QSizePolicy,
     QSplitter,
+    QSplitterHandle,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -238,7 +239,9 @@ class CornerOverlay(QWidget):
     def set_appearance(self, radius: int, shell_hex: str, border_rgba: str) -> None:
         self.radius = max(0, radius)
         self.shell_color = QColor(shell_hex)
-        if border_rgba.startswith("rgba("):
+        if border_rgba == "transparent":
+            self.border_color = QColor(0, 0, 0, 0)
+        elif border_rgba.startswith("rgba("):
             parts = border_rgba[5:-1].split(",")
             if len(parts) == 4:
                 self.border_color = QColor(
@@ -257,7 +260,7 @@ class CornerOverlay(QWidget):
         if w <= 0 or h <= 0:
             return
         if self.radius <= 0:
-            self.setMask(QRegion())
+            self.clearMask()
             return
         outer = QPainterPath()
         outer.addRect(QRectF(0, 0, float(w), float(h)))
@@ -289,9 +292,10 @@ class CornerOverlay(QWidget):
         painter.setBrush(self.shell_color)
         painter.drawPath(spandrels)
 
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(self.border_color)
-        painter.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), r, r)
+        if self.border_color.alpha() > 0:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(self.border_color)
+            painter.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), r, r)
         painter.end()
 
 
@@ -373,13 +377,15 @@ class SuggestPopup(FloatingPopup):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.card_layout.setContentsMargins(6, 6, 6, 6)
+        self.card_layout.setContentsMargins(10, 10, 10, 10)
 
         self.list_widget = QListWidget(self.card)
         self.list_widget.setObjectName("SuggestList")
         self.list_widget.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.list_widget.setIconSize(QSize(15, 15))
+        self.list_widget.setIconSize(QSize(16, 16))
+        self.list_widget.setSpacing(2)
         self.list_widget.itemClicked.connect(self.itemClicked.emit)
+        apply_m3_scrollbars(self.list_widget)
         self.card_layout.addWidget(self.list_widget)
 
     def clear(self):
@@ -1093,6 +1099,89 @@ class ErrorOverlayWidget(QFrame):
             b.style().polish(b)
 
 
+class M3SplitterHandle(QSplitterHandle):
+    """Material 3 Expressive Split View divider with centered pill drag handle glowing on hover."""
+
+    def __init__(self, orientation: Qt.Orientation, parent: QSplitter, mode: str = "dark", accent: str = "#d8c8fa"):
+        super().__init__(orientation, parent)
+        self._mode = mode
+        self._accent = accent
+        self._hover_t = 0.0
+        self.setMouseTracking(True)
+
+    def set_theme(self, mode: str, accent: str):
+        self._mode = mode
+        self._accent = accent
+        self.update()
+
+    def _get_hover_t(self) -> float:
+        return self._hover_t
+
+    def _set_hover_t(self, val: float):
+        self._hover_t = max(0.0, min(1.0, float(val)))
+        self.update()
+
+    hover_t = Property(float, _get_hover_t, _set_hover_t)
+
+    def enterEvent(self, event):
+        animate_property(self, b"hover_t", self._hover_t, 1.0, 150, QEasingCurve.Type.OutCubic, "_spl_anim")
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        animate_property(self, b"hover_t", self._hover_t, 0.0, 180, QEasingCurve.Type.OutCubic, "_spl_anim")
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        p = build_m3_palette(self._mode, self._accent)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        t = self._hover_t
+        w, h = float(self.width()), float(self.height())
+        cx, cy = w / 2.0, h / 2.0
+
+        line_col = _mix_color(_with_alpha(p["outline_variant"], 0.45), _with_alpha(p["primary"], 0.65), t)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(line_col)
+        if self.orientation() == Qt.Orientation.Horizontal:
+            painter.drawRect(QRectF(cx - 0.75, 4.0, 1.5, max(0.0, h - 8.0)))
+            pill_w = 4.0 + 1.5 * t
+            pill_h = min(max(24.0, h * 0.25), 34.0 + 10.0 * t)
+            pill_rect = QRectF(cx - pill_w / 2.0, cy - pill_h / 2.0, pill_w, pill_h)
+            rad = pill_w / 2.0
+        else:
+            painter.drawRect(QRectF(4.0, cy - 0.75, max(0.0, w - 8.0), 1.5))
+            pill_h = 4.0 + 1.5 * t
+            pill_w = min(max(24.0, w * 0.25), 34.0 + 10.0 * t)
+            pill_rect = QRectF(cx - pill_w / 2.0, cy - pill_h / 2.0, pill_w, pill_h)
+            rad = pill_h / 2.0
+
+        pill_col = _mix_color(QColor(p["outline"]), QColor(p["primary"]), t)
+        painter.setBrush(pill_col)
+        painter.drawRoundedRect(pill_rect, rad, rad)
+        painter.end()
+
+
+class M3Splitter(QSplitter):
+    """QSplitter creating M3SplitterHandle dividers."""
+
+    def __init__(self, orientation: Qt.Orientation, parent=None, mode: str = "dark", accent: str = "#d8c8fa"):
+        self._mode = mode
+        self._accent = accent
+        super().__init__(orientation, parent)
+        self.setHandleWidth(10)
+
+    def createHandle(self) -> QSplitterHandle:
+        return M3SplitterHandle(self.orientation(), self, self._mode, self._accent)
+
+    def set_theme(self, mode: str, accent: str):
+        self._mode = mode
+        self._accent = accent
+        for i in range(self.count()):
+            h = self.handle(i)
+            if isinstance(h, M3SplitterHandle):
+                h.set_theme(mode, accent)
+
+
 class TabPaneContainer(QWidget):
     """Tab body supporting single pane or side-by-side Split View."""
 
@@ -1120,8 +1209,7 @@ class TabPaneContainer(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
 
-        self.splitter = QSplitter(Qt.Orientation.Horizontal, self)
-        self.splitter.setHandleWidth(4)
+        self.splitter = M3Splitter(Qt.Orientation.Horizontal, self, self._theme_mode, self._accent)
 
         self.primary_host = QWidget(self.splitter)
         pri_lay = QVBoxLayout(self.primary_host)
@@ -1221,6 +1309,8 @@ class TabPaneContainer(QWidget):
         self._theme_mode = mode
         self._accent = accent
         p = build_m3_palette(mode, accent)
+        if isinstance(self.splitter, M3Splitter):
+            self.splitter.set_theme(mode, accent)
         self.btn_swap.setIcon(load_m3_icon("swap", p["on_surface_variant"], 13))
         self.btn_close_split.setIcon(load_m3_icon("close", p["on_surface_variant"], 13))
         self.pri_crash.icon_lbl.setPixmap(load_m3_pixmap("alert", p["danger"], 32))
@@ -1806,7 +1896,7 @@ class ExtensionsPopover(FloatingPopup):
 
 
 class CommandPalette(QWidget):
-    """Centered Raycast/Arc-style floating Command Palette (Ctrl+K)."""
+    """Centered Material 3 Expressive floating Command Palette (Ctrl+K)."""
 
     action_triggered = Signal(str, str)  # kind, payload
 
@@ -1816,24 +1906,22 @@ class CommandPalette(QWidget):
         self._items_source: list[tuple[str, str, str, str]] = []  # icon, label, kind, payload
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(0, 72, 0, 0)
-        root.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
+        root.setContentsMargins(24, 24, 24, 24)
+        root.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self.card = QFrame(self)
         self.card.setObjectName("FloatingCard")
-        self.card.setFixedWidth(580)
+        self.card.setFixedWidth(640)
         self.card.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Maximum)
-        shadow = QGraphicsDropShadowEffect(self.card)
-        shadow.setBlurRadius(34)
-        shadow.setOffset(0, 12)
-        shadow.setColor(QColor(0, 0, 0, 155))
-        self.card.setGraphicsEffect(shadow)
+        self.card.setGraphicsEffect(make_m3_shadow(self.card, blur=38, dy=14, alpha=160))
 
         lay = QVBoxLayout(self.card)
-        lay.setContentsMargins(14, 14, 14, 12)
-        lay.setSpacing(8)
+        lay.setContentsMargins(18, 18, 18, 16)
+        lay.setSpacing(12)
 
         self.input = QLineEdit(self.card)
+        self.input.setObjectName("PaletteInput")
+        self.input.setClearButtonEnabled(True)
         self.input.setPlaceholderText("Поиск по вкладкам, действиям, закладкам, истории или в сети…")
         self.input.textChanged.connect(self._filter)
         self.input.installEventFilter(self)
@@ -1841,24 +1929,26 @@ class CommandPalette(QWidget):
 
         self.list_widget = QListWidget(self.card)
         self.list_widget.setObjectName("SuggestList")
-        self.list_widget.setMinimumHeight(200)
-        self.list_widget.setMaximumHeight(340)
-        self.list_widget.setIconSize(QSize(16, 16))
+        self.list_widget.setMinimumHeight(220)
+        self.list_widget.setMaximumHeight(360)
+        self.list_widget.setIconSize(QSize(18, 18))
+        self.list_widget.setSpacing(2)
         self.list_widget.itemClicked.connect(self._activate_item)
+        apply_m3_scrollbars(self.list_widget)
         lay.addWidget(self.list_widget)
 
         root.addWidget(self.card)
-        root.addStretch(1)
 
     def paintEvent(self, event: QPaintEvent):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(0, 0, 0, 115))
+        painter.fillRect(self.rect(), QColor(0, 0, 0, 140))
         painter.end()
 
     def open_palette(self, entries: list[tuple[str, str, str, str]], mode: str, accent: str):
         self._mode = mode
         self._accent = accent
         self._items_source = entries
+        apply_m3_scrollbars(self.list_widget, mode, accent)
         self.setGeometry(0, 0, self.parent().width(), self.parent().height())
         self.setVisible(True)
         self.raise_()
