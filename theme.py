@@ -526,6 +526,10 @@ def build_stylesheet(
     s = get_shape_tokens(shape_style)
     sp = get_spacing_tokens(density)
     typo = get_typography_tokens(font_size)
+    ov_r, ov_g, ov_b = _hex_to_rgb(p["on_surface_variant"])
+    sb_idle = f"rgba({ov_r}, {ov_g}, {ov_b}, 0.20)"
+    sb_hover = f"rgba({ov_r}, {ov_g}, {ov_b}, 0.48)"
+    sb_pressed = p["primary"]
     is_compact = density == "compact"
     pad_v = sp["xxs"] if is_compact else sp["xs"]
     omni_h = 38 if is_compact else 42
@@ -669,9 +673,18 @@ QFrame#FloatingCard {{
     border-radius: {s["xl"]}px;
 }}
 QFrame#ToastCard {{
+    background-color: {p["surface_container_highest"]};
+    border: 1px solid {p["outline_variant"]};
+    border-radius: {s["lg"]}px;
+}}
+QFrame#M3FloatingToolbar {{
     background-color: {p["surface_container_high"]};
-    border: 1px solid {p["outline_strong"]};
+    border: 1px solid {p["outline_variant"]};
     border-radius: {s["pill"]}px;
+}}
+QFrame#M3FloatingToolbar[vibrant="true"] {{
+    background-color: {p["primary_container"]};
+    border: 1px solid {p["outline_variant"]};
 }}
 QToolTip {{
     background-color: {p["surface_container_highest"]};
@@ -1062,16 +1075,16 @@ QComboBox::down-arrow {{
 QComboBox QAbstractItemView {{
     background-color: {p["surface_container"]};
     color: {p["on_surface"]};
-    border: 1px solid {p["outline_strong"]};
-    border-radius: 10px;
-    padding: 4px;
+    border: 1px solid {p["outline_variant"]};
+    border-radius: {s["lg"]}px;
+    padding: 6px;
     selection-background-color: {p["primary_container"]};
     selection-color: {p["on_primary_container"]};
     outline: none;
 }}
 QComboBox QAbstractItemView::item {{
-    padding: 6px 10px;
-    border-radius: 6px;
+    padding: 7px 12px;
+    border-radius: 10px;
 }}
 QComboBox QAbstractItemView::item:hover,
 QComboBox QAbstractItemView::item:selected {{
@@ -1171,13 +1184,14 @@ QLabel#BadgeCount {{
 QMenu {{
     background-color: {p["surface_container"]};
     color: {p["on_surface"]};
-    border: 1px solid {p["outline_strong"]};
-    border-radius: {s["tile"]}px;
+    border: 1px solid {p["outline_variant"]};
+    border-radius: {s["lg"]}px;
     padding: 6px;
 }}
 QMenu::item {{
-    padding: 7px 20px 7px 14px;
-    border-radius: 8px;
+    padding: 8px 20px 8px 14px;
+    border-radius: 10px;
+    margin: 1px 0px;
 }}
 QMenu::item:selected {{
     background-color: {p["primary_container"]};
@@ -1186,7 +1200,7 @@ QMenu::item:selected {{
 QMenu::separator {{
     height: 1px;
     background: {p["outline_variant"]};
-    margin: 4px 8px;
+    margin: 4px 10px;
 }}
 
 /* Progress Bar */
@@ -1200,19 +1214,24 @@ QProgressBar::chunk {{
     background-color: {p["primary"]};
 }}
 
-/* Scrollbars */
+/* Scrollbars — thin translucent M3E bars */
 QScrollBar:vertical {{
     background: transparent;
-    width: 7px;
-    margin: 2px;
+    width: 8px;
+    margin: 4px 1px;
 }}
 QScrollBar::handle:vertical {{
-    background: {p["outline_variant"]};
+    background: {sb_idle};
     border-radius: 3px;
-    min-height: 24px;
+    min-height: 28px;
+    margin: 0px 2px;
 }}
 QScrollBar::handle:vertical:hover {{
-    background: {p["outline"]};
+    background: {sb_hover};
+    margin: 0px 0px;
+}}
+QScrollBar::handle:vertical:pressed {{
+    background: {sb_pressed};
 }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
@@ -1221,16 +1240,21 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
 }}
 QScrollBar:horizontal {{
     background: transparent;
-    height: 6px;
-    margin: 2px;
+    height: 8px;
+    margin: 1px 4px;
 }}
 QScrollBar::handle:horizontal {{
-    background: {p["outline_variant"]};
+    background: {sb_idle};
     border-radius: 3px;
-    min-width: 24px;
+    min-width: 28px;
+    margin: 2px 0px;
 }}
 QScrollBar::handle:horizontal:hover {{
-    background: {p["outline"]};
+    background: {sb_hover};
+    margin: 0px 0px;
+}}
+QScrollBar::handle:horizontal:pressed {{
+    background: {sb_pressed};
 }}
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,
 QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{

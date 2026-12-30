@@ -789,12 +789,15 @@ class BrowserTests(unittest.TestCase):
 
         # Isolated-world Zenit-over-Google UI renders extracted Google answers inside #aveor-zenit-page and skips /sorry
         import threading
-        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
         class _MockSerpHandler(BaseHTTPRequestHandler):
+            timeout = 1.0
+
             def do_GET(self):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Connection", "close")
                 self.end_headers()
                 if self.path.startswith("/sorry"):
                     self.wfile.write(b"<html><body><form id='captcha-form'></form></body></html>")
@@ -811,7 +814,8 @@ class BrowserTests(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        serp_srv = HTTPServer(("127.0.0.1", 0), _MockSerpHandler)
+        serp_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockSerpHandler)
+        serp_srv.daemon_threads = True
         serp_port = serp_srv.server_port
         threading.Thread(target=serp_srv.serve_forever, daemon=True).start()
         try:
@@ -1764,19 +1768,23 @@ class BrowserTests(unittest.TestCase):
 
     def test_cef_devtools_and_lifecycle(self):
         import threading
-        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
         class _PageHandler(BaseHTTPRequestHandler):
+            timeout = 1.0
+
             def do_GET(self):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(b"<html><body><h1 id='h'>DevTools Test</h1></body></html>")
 
             def log_message(self, *args):
                 pass
 
-        srv = HTTPServer(("127.0.0.1", 0), _PageHandler)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _PageHandler)
+        srv.daemon_threads = True
         port = srv.server_port
         threading.Thread(target=srv.serve_forever, daemon=True).start()
 
@@ -1865,12 +1873,15 @@ class BrowserTests(unittest.TestCase):
 
     def test_cef_run_javascript_trusted_types_csp(self):
         import threading
-        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
         class _CspHandler(BaseHTTPRequestHandler):
+            timeout = 1.0
+
             def do_GET(self):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Connection", "close")
                 self.send_header("Content-Security-Policy", "require-trusted-types-for 'script'")
                 self.end_headers()
                 self.wfile.write(b"<html><head><title>CSP Test</title></head><body>OK</body></html>")
@@ -1878,7 +1889,8 @@ class BrowserTests(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        srv = HTTPServer(("127.0.0.1", 0), _CspHandler)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _CspHandler)
+        srv.daemon_threads = True
         port = srv.server_port
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
@@ -1904,6 +1916,84 @@ class BrowserTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_stage2_m3e_widgets_and_animations(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QComboBox, QMenu, QScrollArea
+        import widgets
+
+        widgets.install_m3_popup_decorator(APP)
+
+        sw = widgets.ToggleSwitch(False, "dark", "#d8c8fa")
+        sw.setChecked(True)
+        self.assertTrue(sw.isChecked())
+
+        row = widgets.M3SwitchRow("Test Switch", False, "dark", "#d8c8fa")
+        row.setChecked(True)
+        self.assertTrue(row.isChecked())
+        self.assertEqual(row.text(), "Test Switch")
+
+        btn = widgets.M3ExpressiveButton("Action", variant="filled", mode="dark", accent="#ff2e63")
+        btn.setCheckable(True)
+        btn.setChecked(True)
+        btn.repaint()
+
+        split = widgets.M3SplitButton("Save", variant="tonal", size="md")
+        split_menu = widgets.M3Menu(split)
+        split_menu.addAction("Save As")
+        split.set_menu(split_menu)
+        self.assertTrue(split_menu.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground))
+
+        seg = widgets.M3SegmentedButtonGroup("dark", "#d8c8fa")
+        seg.add_segment("a", "Alpha")
+        seg.add_segment("b", "Beta")
+        seg.set_current("b")
+        self.assertEqual(seg.current_key(), "b")
+
+        loader = widgets.M3LoadingIndicator(contained=True)
+        loader._step()
+        loader.repaint()
+        loader.stop()
+
+        sf = widgets.M3ScrollField(13, 10, 24, size="sm")
+        sf.setValue(16)
+        self.assertEqual(sf.value(), 16)
+
+        tb = widgets.M3FloatingToolbar(Qt.Orientation.Horizontal, vibrant=True)
+        tb.add_widget(btn)
+
+        fab = widgets.M3FabMenu()
+        fab.add_item("one", "First", "plus")
+        fab.add_item("two", "Second", "star")
+        fab.open_menu()
+        self.assertFalse(fab.items_host.isHidden())
+        fab.close_menu()
+        self.assertTrue(fab.items_host.isHidden())
+
+        sa = QScrollArea()
+        widgets.apply_m3_scrollbars(sa, "dark", "#d8c8fa")
+        self.assertIsInstance(sa.verticalScrollBar(), widgets.M3ScrollBar)
+
+        qm = QMenu()
+        qm.addAction("Item 1")
+        qm.show()
+        APP.processEvents()
+        self.assertTrue(qm.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground))
+        self.assertTrue(bool(qm.windowFlags() & Qt.WindowType.NoDropShadowWindowHint))
+        qm.close()
+
+        cb = QComboBox()
+        cb.addItems(["A", "B"])
+        cb.showPopup()
+        APP.processEvents()
+        popup_win = cb.view().window()
+        self.assertTrue(popup_win.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground))
+        cb.hidePopup()
+
+        toast = widgets.ToastNotification()
+        toast.show_toast("Saved", "sparkles", "dark", "#d8c8fa", duration_ms=100, action_text="Undo")
+        self.assertTrue(toast.btn_action.isVisible())
+        toast.close()
 
 
 if __name__ == "__main__":
