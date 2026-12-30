@@ -70,7 +70,14 @@ from security_data import (
     restore_profile_backup_zip,
 )
 from theme import THEME_PRESETS, build_m3_palette, build_stylesheet, load_m3_icon
-from widgets import ToggleSwitch, fade_in_widget, permission_type_label
+from widgets import (
+    M3ScrollBar,
+    M3SwitchRow,
+    ToggleSwitch,
+    apply_m3_scrollbars,
+    fade_in_widget,
+    permission_type_label,
+)
 
 
 def _confirm_import_dialog(parent, title: str, summary: dict) -> dict[str, bool] | None:
@@ -103,28 +110,23 @@ def _confirm_import_dialog(parent, title: str, summary: dict) -> dict[str, bool]
     info_lbl.setWordWrap(True)
     lay.addWidget(info_lbl)
 
-    chk_ext = QCheckBox("Импортировать пользовательские скрипты (extensions)")
-    chk_ext.setChecked(False)
+    chk_ext = M3SwitchRow("Импортировать пользовательские скрипты (extensions)", False, parent=dlg)
     chk_ext.setVisible(bool(summary.get("extensions")))
     lay.addWidget(chk_ext)
 
-    chk_proxy = QCheckBox("Включить настройки прокси")
-    chk_proxy.setChecked(False)
+    chk_proxy = M3SwitchRow("Включить настройки прокси", False, parent=dlg)
     chk_proxy.setVisible(bool(summary.get("proxy_enabled")))
     lay.addWidget(chk_proxy)
 
-    chk_perms = QCheckBox("Применить разрешения «allow» для всех сайтов")
-    chk_perms.setChecked(False)
+    chk_perms = M3SwitchRow("Применить разрешения «allow» для всех сайтов", False, parent=dlg)
     chk_perms.setVisible(bool(summary.get("allow_permissions")))
     lay.addWidget(chk_perms)
 
-    chk_rules = QCheckBox("Импортировать правила доменов")
-    chk_rules.setChecked(False)
+    chk_rules = M3SwitchRow("Импортировать правила доменов", False, parent=dlg)
     chk_rules.setVisible(bool(summary.get("domain_rules_count")))
     lay.addWidget(chk_rules)
 
-    chk_pw_rep = QCheckBox("Заменять существующие пароли с тем же логином")
-    chk_pw_rep.setChecked(False)
+    chk_pw_rep = M3SwitchRow("Заменять существующие пароли с тем же логином", False, parent=dlg)
     chk_pw_rep.setVisible(bool(summary.get("passwords_replace")))
     lay.addWidget(chk_pw_rep)
 
@@ -653,6 +655,23 @@ class SettingsPageWidget(QWidget):
         "updates",
         "system",
     )
+    NAV_ICONS = (
+        "settings",
+        "sparkles",
+        "home",
+        "layers",
+        "sliders",
+        "search",
+        "refresh",
+        "puzzle",
+        "shield",
+        "key",
+        "globe",
+        "download",
+        "command",
+        "spark",
+        "bookmark_bar",
+    )
 
     def __init__(self, config: BrowserConfig, ext_manager: ExtensionManager, parent=None, dialog_mode: bool = False):
         super().__init__(parent)
@@ -660,9 +679,9 @@ class SettingsPageWidget(QWidget):
         self.config = config
         self.ext_manager = ext_manager
         self._dialog_mode = dialog_mode
-        self._ext_checks: dict[str, QCheckBox] = {}
+        self._ext_checks: dict[str, M3SwitchRow] = {}
         self._perm_default_combos: dict[str, QComboBox] = {}
-        self._toolbar_checks: dict[str, QCheckBox] = {}
+        self._toolbar_checks: dict[str, M3SwitchRow] = {}
         self._pw_revealed = False
         self.password_mgr = PasswordManager()
         self.domain_rules = DomainRulesManager()
@@ -695,18 +714,56 @@ class SettingsPageWidget(QWidget):
 
     def _on_nav_changed(self, row: int):
         self.pages.setCurrentIndex(row)
+        self._sync_nav_icons()
         fade_in_widget(self.pages.currentWidget(), 150)
 
-    def _make_card(self, parent, title: str) -> tuple[QFrame, QVBoxLayout]:
+    def _sync_nav_icons(self, mode: str | None = None, accent: str | None = None):
+        if not hasattr(self, "nav"):
+            return
+        m = mode or self.config.theme_mode
+        a = accent or self.config.accent_color
+        p = build_m3_palette(m, a)
+        cur = self.nav.currentRow()
+        for i, icon_name in enumerate(self.NAV_ICONS):
+            item = self.nav.item(i)
+            if item is not None:
+                col = p["on_secondary_container"] if i == cur else p["on_surface_variant"]
+                item.setIcon(load_m3_icon(icon_name, col, 18))
+
+    def _sync_m3_controls_theme(self, mode: str, accent: str):
+        self._sync_nav_icons(mode, accent)
+        for sw in self.findChildren(M3SwitchRow):
+            sw.set_theme(mode, accent)
+        for ts in self.findChildren(ToggleSwitch):
+            ts.set_theme(mode, accent)
+        for sb in self.findChildren(M3ScrollBar):
+            sb.set_theme(mode, accent)
+
+    def _make_card(self, parent, title: str, subtitle: str = "") -> tuple[QFrame, QVBoxLayout]:
         card = QFrame(parent)
         card.setObjectName("Card")
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(10)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(12)
         lbl = QLabel(title, card)
         lbl.setObjectName("AccentTitle")
         layout.addWidget(lbl)
+        if subtitle:
+            sub = QLabel(subtitle, card)
+            sub.setObjectName("MutedText")
+            sub.setWordWrap(True)
+            layout.addWidget(sub)
         return card, layout
+
+    def _make_switch(self, text: str, checked: bool = False, description: str = "", parent=None) -> M3SwitchRow:
+        return M3SwitchRow(
+            text=text,
+            checked=checked,
+            mode=self.config.theme_mode,
+            accent=self.config.accent_color,
+            parent=parent,
+            description=description,
+        )
 
     def _wrap_scroll(self, widget: QWidget) -> QScrollArea:
         if not hasattr(self, "_no_wheel_filter"):
@@ -728,6 +785,7 @@ class SettingsPageWidget(QWidget):
         sa.setWidgetResizable(True)
         sa.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         sa.setFrameShape(QFrame.Shape.NoFrame)
+        apply_m3_scrollbars(sa, self.config.theme_mode, self.config.accent_color)
         sa.setWidget(widget)
         return sa
 
@@ -741,7 +799,10 @@ class SettingsPageWidget(QWidget):
 
         self.nav = QListWidget(self)
         self.nav.setObjectName("SettingsNav")
-        self.nav.setFixedWidth(205)
+        self.nav.setFixedWidth(226)
+        self.nav.setIconSize(QSize(18, 18))
+        self.nav.setSpacing(2)
+        apply_m3_scrollbars(self.nav, self.config.theme_mode, self.config.accent_color)
         for label in (
             "Главное",
             "Внешний вид",
@@ -852,8 +913,12 @@ class SettingsPageWidget(QWidget):
         lay.addWidget(lang_card)
 
         start_card, s_lay = self._make_card(page, "Запуск и домашняя страница")
-        self.chk_restore = QCheckBox("Восстанавливать открытые вкладки после перезапуска (фоновые — лениво)", start_card)
-        self.chk_restore.setChecked(self.config.restore_session)
+        self.chk_restore = self._make_switch(
+            "Восстанавливать открытые вкладки после перезапуска",
+            self.config.restore_session,
+            "Фоновые вкладки загружаются лениво при переключении",
+            start_card,
+        )
         s_lay.addWidget(self.chk_restore)
 
         r_home = QHBoxLayout()
@@ -962,8 +1027,12 @@ class SettingsPageWidget(QWidget):
         r5.addWidget(self.spin_font, 1)
         c2_lay.addLayout(r5)
 
-        self.chk_animations = QCheckBox("Плавные анимации стартовой страницы и переходов")
-        self.chk_animations.setChecked(self.config.animations_enabled)
+        self.chk_animations = self._make_switch(
+            "Плавные анимации интерфейса и переходов",
+            self.config.animations_enabled,
+            "Пружинные M3E-переходы панелей, кнопок и стартовой страницы",
+            card2,
+        )
         c2_lay.addWidget(self.chk_animations)
         lay.addWidget(card2)
         lay.addStretch(1)
@@ -976,8 +1045,12 @@ class SettingsPageWidget(QWidget):
         lay.setSpacing(12)
 
         card, c_lay = self._make_card(page, "Оформление новой вкладки")
-        self.chk_newtab = QCheckBox("Открывать фирменную стартовую страницу Aveor на новой вкладке")
-        self.chk_newtab.setChecked(self.config.use_custom_newtab)
+        self.chk_newtab = self._make_switch(
+            "Открывать фирменную стартовую страницу Aveor",
+            self.config.use_custom_newtab,
+            "Включает встроенную страницу с часами, поиском и закладками",
+            card,
+        )
         c_lay.addWidget(self.chk_newtab)
 
         r_wp = QHBoxLayout()
@@ -1065,12 +1138,18 @@ class SettingsPageWidget(QWidget):
         self.lbl_bg_status.setObjectName("MutedText")
         c_lay.addWidget(self.lbl_bg_status)
 
-        self.chk_show_clock = QCheckBox("Показывать часы и дату по центру")
-        self.chk_show_clock.setChecked(self.config.newtab_show_clock)
+        self.chk_show_clock = self._make_switch(
+            "Показывать часы и дату по центру",
+            self.config.newtab_show_clock,
+            parent=card,
+        )
         c_lay.addWidget(self.chk_show_clock)
 
-        self.chk_show_links = QCheckBox("Показывать панель «Быстрые ссылки»")
-        self.chk_show_links.setChecked(self.config.newtab_show_bookmarks)
+        self.chk_show_links = self._make_switch(
+            "Показывать панель «Быстрые ссылки»",
+            self.config.newtab_show_bookmarks,
+            parent=card,
+        )
         c_lay.addWidget(self.chk_show_links)
         lay.addWidget(card)
 
@@ -1215,12 +1294,20 @@ class SettingsPageWidget(QWidget):
         r2.addWidget(self.spin_sidebar, 1)
         c_lay.addLayout(r2)
 
-        self.chk_compact = QCheckBox("Компактная боковая панель (только иконки)")
-        self.chk_compact.setChecked(self.config.sidebar_compact)
+        self.chk_compact = self._make_switch(
+            "Компактная боковая панель",
+            self.config.sidebar_compact,
+            "Отображать только иконки вкладок и пространств",
+            card,
+        )
         c_lay.addWidget(self.chk_compact)
 
-        self.chk_bookmarks_bar = QCheckBox("Показывать панель закладок под адресной строкой (Ctrl+Shift+B)")
-        self.chk_bookmarks_bar.setChecked(self.config.show_bookmarks_bar)
+        self.chk_bookmarks_bar = self._make_switch(
+            "Показывать панель закладок под адресной строкой",
+            self.config.show_bookmarks_bar,
+            "Быстрое переключение горячей клавишей Ctrl+Shift+B",
+            card,
+        )
         c_lay.addWidget(self.chk_bookmarks_bar)
         lay.addWidget(card)
 
@@ -1312,23 +1399,37 @@ class SettingsPageWidget(QWidget):
         r_sleep.addWidget(self.combo_sleep, 1)
         p_lay.addLayout(r_sleep)
 
-        self.chk_hw_accel = QCheckBox("Аппаратное ускорение GPU (нужен перезапуск)")
-        self.chk_hw_accel.setToolTip("Снимите галочку для снижения нагрузки на видеокарту; нужен перезапуск")
-        self.chk_hw_accel.setChecked(self.config.hardware_acceleration)
+        self.chk_hw_accel = self._make_switch(
+            "Аппаратное ускорение GPU",
+            self.config.hardware_acceleration,
+            "Для применения изменения требуется перезапуск браузера",
+            perf_card,
+        )
+        self.chk_hw_accel.setToolTip("Отключите для снижения нагрузки на видеокарту; нужен перезапуск")
         p_lay.addWidget(self.chk_hw_accel)
 
-        self.chk_smooth = QCheckBox("Плавная прокрутка страниц")
-        self.chk_smooth.setChecked(self.config.smooth_scrolling)
+        self.chk_smooth = self._make_switch(
+            "Плавная прокрутка страниц",
+            self.config.smooth_scrolling,
+            parent=perf_card,
+        )
         p_lay.addWidget(self.chk_smooth)
 
-        self.chk_autoplay = QCheckBox("Автовоспроизведение видео (YouTube и медиа)")
-        self.chk_autoplay.setChecked(self.config.autoplay)
+        self.chk_autoplay = self._make_switch(
+            "Автовоспроизведение видео",
+            self.config.autoplay,
+            "Разрешать автозапуск медиа на YouTube и сайтах",
+            perf_card,
+        )
         p_lay.addWidget(self.chk_autoplay)
         lay.addWidget(perf_card)
 
         proxy_card, pr_lay = self._make_card(page, "Прокси-сервер")
-        self.chk_proxy_enabled = QCheckBox("Включить прокси-сервер")
-        self.chk_proxy_enabled.setChecked(self.config.proxy_enabled)
+        self.chk_proxy_enabled = self._make_switch(
+            "Включить прокси-сервер",
+            self.config.proxy_enabled,
+            parent=proxy_card,
+        )
         pr_lay.addWidget(self.chk_proxy_enabled)
 
         r3 = QHBoxLayout()
@@ -1533,8 +1634,12 @@ class SettingsPageWidget(QWidget):
         lay.setSpacing(12)
 
         card, c_lay = self._make_card(page, "Менеджер паролей Aveor")
-        self.chk_pw_autofill = QCheckBox("Автозаполнение и предложение сохранения паролей на сайтах", card)
-        self.chk_pw_autofill.setChecked(bool(getattr(self.config, "password_autofill", True)))
+        self.chk_pw_autofill = self._make_switch(
+            "Автозаполнение и сохранение паролей",
+            bool(getattr(self.config, "password_autofill", True)),
+            "Предлагать сохранение и подстановку учётных данных на HTTPS-сайтах",
+            card,
+        )
         c_lay.addWidget(self.chk_pw_autofill)
 
         self.pw_list = QListWidget(card)
@@ -1624,8 +1729,7 @@ class SettingsPageWidget(QWidget):
         self.spin_rule_zoom.setValue(100)
         self.spin_rule_zoom.setSuffix("%")
 
-        self.chk_rule_js = QCheckBox("JavaScript включён", card)
-        self.chk_rule_js.setChecked(True)
+        self.chk_rule_js = self._make_switch("JavaScript включён", True, parent=card)
 
         form.addWidget(self.edit_rule_domain, 0, 0, 1, 2)
         form.addWidget(self.combo_rule_adblock, 1, 0)
@@ -2185,9 +2289,12 @@ class SettingsPageWidget(QWidget):
         if self.ext_manager is None:
             return
         for ext in self.ext_manager.list_extensions():
-            chk = QCheckBox(ext.name)
-            chk.setToolTip(ext.description)
-            chk.setChecked(ext.ext_id in self.config.enabled_extensions)
+            chk = self._make_switch(
+                ext.name,
+                ext.ext_id in self.config.enabled_extensions,
+                ext.description,
+                self,
+            )
             self._ext_checks[ext.ext_id] = chk
             self._ext_list_lay.addWidget(chk)
 
@@ -3024,11 +3131,13 @@ class SettingsPageWidget(QWidget):
             return
         self._last_preview_key = v_key
         self._collect_into_config()
+        self._sync_m3_controls_theme(self.config.theme_mode, self.config.accent_color)
         self.config_applied.emit(self.config)
 
     def _apply_and_save(self):
         self._collect_into_config()
         self._last_preview_key = self._visual_state_key()
+        self._sync_m3_controls_theme(self.config.theme_mode, self.config.accent_color)
         self.config.save()
         self.config_applied.emit(self.config)
         self.proxy_changed.emit()

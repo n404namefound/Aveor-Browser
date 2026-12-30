@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QProgressBar,
@@ -19,6 +20,8 @@ from PySide6.QtWidgets import (
 
 import config as app_config
 from engine import DownloadState
+from theme import build_m3_palette, load_m3_pixmap
+from widgets import apply_m3_scrollbars
 
 
 def _fmt_size(num_bytes: int) -> str:
@@ -139,7 +142,7 @@ class DownloadsPageWidget(QWidget):
 
         root = QVBoxLayout(self)
         root.setContentsMargins(28, 22, 28, 22)
-        root.setSpacing(12)
+        root.setSpacing(14)
 
         header = QHBoxLayout()
         title = QLabel("Загрузки", self)
@@ -152,22 +155,44 @@ class DownloadsPageWidget(QWidget):
         header.addWidget(btn_clear)
         root.addLayout(header)
 
+        self.search = QLineEdit(self)
+        self.search.setObjectName("SearchBar")
+        self.search.setClearButtonEnabled(True)
+        self.search.setPlaceholderText("Поиск по имени файла или статусу…")
+        self.search.textChanged.connect(self._apply_filter)
+        root.addWidget(self.search)
+
         card = QFrame(self)
         card.setObjectName("Card")
         c_lay = QVBoxLayout(card)
-        c_lay.setContentsMargins(8, 8, 8, 8)
+        c_lay.setContentsMargins(12, 12, 12, 12)
+        c_lay.setSpacing(8)
 
         self.list_widget = QListWidget(card)
         self.list_widget.setObjectName("ZenTabList")
+        self.list_widget.setSpacing(4)
+        apply_m3_scrollbars(self.list_widget)
         c_lay.addWidget(self.list_widget, 1)
 
-        self.empty_lbl = QLabel("Пока нет активных или завершённых загрузок.", card)
+        self.empty_state = QWidget(card)
+        es_lay = QVBoxLayout(self.empty_state)
+        es_lay.setContentsMargins(16, 36, 16, 36)
+        es_lay.setSpacing(10)
+        es_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        p = build_m3_palette("dark", "#d8c8fa")
+        empty_icon = QLabel(self.empty_state)
+        empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_icon.setPixmap(load_m3_pixmap("download", p["on_surface_variant"], 32))
+        self.empty_lbl = QLabel("Загрузок пока нет", self.empty_state)
         self.empty_lbl.setObjectName("MutedText")
         self.empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        c_lay.addWidget(self.empty_lbl)
+        es_lay.addWidget(empty_icon)
+        es_lay.addWidget(self.empty_lbl)
+        c_lay.addWidget(self.empty_state)
         root.addWidget(card, 1)
 
         self._restore_saved()
+        self._sync_empty_state()
 
     def _load_records(self) -> list[dict[str, Any]]:
         if not self.storage_path.exists():
@@ -193,12 +218,35 @@ class DownloadsPageWidget(QWidget):
             p = Path(rec.get("path", ""))
             if not p.name:
                 continue
-            self.empty_lbl.hide()
             item = QListWidgetItem()
             row = DownloadRow(p, saved_meta=rec)
             item.setSizeHint(row.sizeHint())
             self.list_widget.addItem(item)
             self.list_widget.setItemWidget(item, row)
+
+    def _sync_empty_state(self):
+        visible_rows = 0
+        for i in range(self.list_widget.count()):
+            if not self.list_widget.item(i).isHidden():
+                visible_rows += 1
+        has_visible = visible_rows > 0
+        self.list_widget.setVisible(has_visible)
+        self.empty_state.setVisible(not has_visible)
+        self.empty_lbl.setVisible(not has_visible)
+        if not has_visible:
+            q = self.search.text().strip() if hasattr(self, "search") else ""
+            self.empty_lbl.setText("Ничего не найдено" if q else "Загрузок пока нет")
+
+    def _apply_filter(self, query: str):
+        q = query.strip().lower()
+        for i in range(self.list_widget.count()):
+            item = self.list_widget.item(i)
+            w = self.list_widget.itemWidget(item)
+            if w is None:
+                continue
+            hay = f"{w.lbl_name.text()} {w.lbl_status.text()}".lower()
+            item.setHidden(bool(q and q not in hay))
+        self._sync_empty_state()
 
     def _on_row_finished(self, file_path: Path, status: str):
         self._records = [r for r in self._records if r.get("path") != str(file_path)]
@@ -206,18 +254,18 @@ class DownloadsPageWidget(QWidget):
         self._save_records()
 
     def add_download(self, download: Any, file_path: Path):
-        self.empty_lbl.hide()
         item = QListWidgetItem()
         row = DownloadRow(file_path, download=download, on_state_change=self._on_row_finished)
         item.setSizeHint(row.sizeHint())
         self.list_widget.insertItem(0, item)
         self.list_widget.setItemWidget(item, row)
+        self._apply_filter(self.search.text() if hasattr(self, "search") else "")
 
     def clear_history(self):
         self._records.clear()
         self._save_records()
         self.list_widget.clear()
-        self.empty_lbl.show()
+        self._sync_empty_state()
 
 
 class DownloadsDialog(QDialog):

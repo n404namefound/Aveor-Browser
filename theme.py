@@ -664,8 +664,8 @@ QFrame#Hairline {{
 }}
 QFrame#Card {{
     background-color: {p["surface_container_low"]};
-    border: 1px solid {_rgba(p["outline_variant"], 0.45)};
-    border-radius: {s["card"]}px;
+    border: none;
+    border-radius: {s["lg"]}px;
 }}
 QFrame#FloatingCard {{
     background-color: {p["surface"]};
@@ -914,6 +914,22 @@ QLineEdit#PaletteInput:focus {{
     border: 1.5px solid {p["primary"]};
     background-color: {p["surface_container_high"]};
 }}
+QLineEdit#SearchBar {{
+    background-color: {p["surface_container_high"]};
+    color: {p["on_surface"]};
+    border: 1.5px solid transparent;
+    border-radius: 20px;
+    min-height: 40px;
+    max-height: 40px;
+    padding: 0px 16px;
+    font-size: {font_size}px;
+    selection-background-color: {p["primary"]};
+    selection-color: {p["on_primary"]};
+}}
+QLineEdit#SearchBar:focus {{
+    border: 1.5px solid {p["primary"]};
+    background-color: {p["surface_container_high"]};
+}}
 QPushButton#SecurityPill {{
     background-color: {p["surface_container_high"]};
     color: {p["on_surface_variant"]};
@@ -1153,25 +1169,25 @@ QListWidget#SuggestList::item:hover, QListWidget#SuggestList::item:selected {{
 QListWidget#SettingsNav {{
     background-color: {p["surface_container"]};
     border: none;
-    border-radius: {s["card"]}px;
-    padding: 8px;
+    border-radius: {s["lg"]}px;
+    padding: 10px 8px;
     outline: none;
 }}
 QListWidget#SettingsNav::item {{
-    padding: 10px 12px;
-    border-radius: 10px;
+    padding: 10px 14px;
+    border-radius: 20px;
     color: {p["on_surface_variant"]};
-    font-weight: 400;
+    font-weight: 500;
     margin: 2px 0px;
 }}
 QListWidget#SettingsNav::item:hover {{
-    background-color: {p["surface_container"]};
+    background-color: {p["surface_container_high"]};
     color: {p["on_surface"]};
 }}
 QListWidget#SettingsNav::item:selected {{
-    background-color: {p["primary_container"]};
-    color: {p["on_primary_container"]};
-    font-weight: 500;
+    background-color: {p["secondary_container"]};
+    color: {p["on_secondary_container"]};
+    font-weight: 600;
 }}
 
 /* Find Bar & Status Bubble */

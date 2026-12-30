@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
@@ -15,10 +15,12 @@ from PySide6.QtWidgets import (
 )
 
 from suggestions import HistoryManager
+from theme import build_m3_palette, load_m3_icon, load_m3_pixmap
+from widgets import apply_m3_scrollbars
 
 
 class HistoryPageWidget(QWidget):
-    """In-browser history viewer page with instant search and removal (Ctrl+H)."""
+    """In-browser history viewer page with instant M3 search and removal (Ctrl+H)."""
 
     open_url = Signal(str)
 
@@ -32,7 +34,7 @@ class HistoryPageWidget(QWidget):
     def _build_ui(self):
         root = QVBoxLayout(self)
         root.setContentsMargins(28, 22, 28, 22)
-        root.setSpacing(12)
+        root.setSpacing(14)
 
         header = QHBoxLayout()
         title = QLabel("История посещений", self)
@@ -53,6 +55,8 @@ class HistoryPageWidget(QWidget):
         root.addLayout(header)
 
         self.search = QLineEdit(self)
+        self.search.setObjectName("SearchBar")
+        self.search.setClearButtonEnabled(True)
         self.search.setPlaceholderText("Поиск по названию или адресу…")
         self.search.textChanged.connect(self._populate)
         root.addWidget(self.search)
@@ -60,12 +64,31 @@ class HistoryPageWidget(QWidget):
         card = QFrame(self)
         card.setObjectName("Card")
         c_lay = QVBoxLayout(card)
-        c_lay.setContentsMargins(8, 8, 8, 8)
+        c_lay.setContentsMargins(12, 12, 12, 12)
+        c_lay.setSpacing(8)
 
         self.list_widget = QListWidget(card)
         self.list_widget.setObjectName("ZenTabList")
+        self.list_widget.setSpacing(2)
+        self.list_widget.setIconSize(QSize(16, 16))
         self.list_widget.itemDoubleClicked.connect(self._on_open)
+        apply_m3_scrollbars(self.list_widget)
         c_lay.addWidget(self.list_widget, 1)
+
+        self.empty_state = QWidget(card)
+        es_lay = QVBoxLayout(self.empty_state)
+        es_lay.setContentsMargins(16, 36, 16, 36)
+        es_lay.setSpacing(10)
+        es_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_icon = QLabel(self.empty_state)
+        self._empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_lbl = QLabel("История посещений пуста", self.empty_state)
+        self.empty_lbl.setObjectName("MutedText")
+        self.empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        es_lay.addWidget(self._empty_icon)
+        es_lay.addWidget(self.empty_lbl)
+        c_lay.addWidget(self.empty_state)
+
         root.addWidget(card, 1)
 
         footer = QHBoxLayout()
@@ -84,17 +107,27 @@ class HistoryPageWidget(QWidget):
 
     def _populate(self, query: str):
         self.list_widget.clear()
+        p = build_m3_palette("dark", "#d8c8fa")
+        icon = load_m3_icon("history", p["primary"], 15)
         for entry in self.history_mgr.match(query, limit=200):
-            title = str(entry.get("title", "Страница"))[:52]
+            title = str(entry.get("title", "Страница"))[:56]
             url = str(entry.get("url", ""))
             ts = entry.get("visited_at")
             ts_str = ""
             if isinstance(ts, (int, float)) and ts > 0:
                 ts_str = datetime.fromtimestamp(ts).strftime("%d.%m %H:%M  •  ")
-            item = QListWidgetItem(f"{ts_str}{title}  —  {url}")
+            item = QListWidgetItem(icon, f"{ts_str}{title}  —  {url}")
             item.setData(Qt.ItemDataRole.UserRole, url)
             item.setToolTip(url)
             self.list_widget.addItem(item)
+        has_items = self.list_widget.count() > 0
+        self.list_widget.setVisible(has_items)
+        self.empty_state.setVisible(not has_items)
+        if not has_items:
+            self._empty_icon.setPixmap(load_m3_pixmap("history", p["on_surface_variant"], 32))
+            self.empty_lbl.setText(
+                "Ничего не найдено" if query.strip() else "История посещений пуста"
+            )
 
     def _on_open(self, item: QListWidgetItem | None):
         if item is None:

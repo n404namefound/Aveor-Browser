@@ -2866,6 +2866,7 @@ class M3SwitchRow(QWidget):
         mode: str = "dark",
         accent: str = "#d8c8fa",
         parent=None,
+        description: str = "",
     ):
         super().__init__(parent)
         self._mode = mode
@@ -2874,15 +2875,27 @@ class M3SwitchRow(QWidget):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(8, 4, 4, 4)
+        lay.setContentsMargins(8, 6, 4, 6)
         lay.setSpacing(12)
+
+        text_col = QVBoxLayout()
+        text_col.setContentsMargins(0, 0, 0, 0)
+        text_col.setSpacing(2)
 
         self.label = QLabel(text, self)
         self.label.setWordWrap(True)
+        text_col.addWidget(self.label)
+
+        self.desc_label = QLabel(description, self)
+        self.desc_label.setObjectName("MutedText")
+        self.desc_label.setWordWrap(True)
+        self.desc_label.setVisible(bool(description))
+        text_col.addWidget(self.desc_label)
+
         self.switch = ToggleSwitch(checked, mode=mode, accent=accent, parent=self)
         self.switch.toggled.connect(self._on_toggled)
 
-        lay.addWidget(self.label, 1)
+        lay.addLayout(text_col, 1)
         lay.addWidget(self.switch, 0, Qt.AlignmentFlag.AlignVCenter)
 
     def _on_toggled(self, checked: bool):
