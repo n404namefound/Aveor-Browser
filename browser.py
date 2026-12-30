@@ -1102,7 +1102,7 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
         return edges
 
     def mouseMoveEvent(self, event):
-        edges = self._detect_resize_edges(event.pos())
+        edges = self._detect_resize_edges(event.position().toPoint())
         if edges in (Qt.Edge.LeftEdge | Qt.Edge.TopEdge, Qt.Edge.RightEdge | Qt.Edge.BottomEdge):
             self.setCursor(Qt.CursorShape.SizeFDiagCursor)
         elif edges in (Qt.Edge.RightEdge | Qt.Edge.TopEdge, Qt.Edge.LeftEdge | Qt.Edge.BottomEdge):
@@ -1117,7 +1117,7 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            edges = self._detect_resize_edges(event.pos())
+            edges = self._detect_resize_edges(event.position().toPoint())
             if edges and self.windowHandle() is not None:
                 self.windowHandle().startSystemResize(edges)
                 event.accept()
@@ -2719,22 +2719,23 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
         v_list = getattr(self, "v_tab_list", None)
         if v_list is not None and obj is v_list.viewport() and event.type() == QEvent.Type.MouseButtonPress:
             if event.button() == Qt.MouseButton.MiddleButton:
-                item = v_list.itemAt(event.pos())
+                item = v_list.itemAt(event.position().toPoint())
                 if item is not None:
                     self.close_tab(v_list.row(item))
                     return True
         if obj in (getattr(self, "title_header", None), getattr(self, "top_bar", None)):
             if event.type() == QEvent.Type.MouseButtonDblClick and event.button() == Qt.MouseButton.LeftButton:
-                child = obj.childAt(event.pos())
+                child = obj.childAt(event.position().toPoint())
                 if not isinstance(child, (QPushButton, QLineEdit)):
                     self._toggle_maximize()
                     return True
             if event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
-                edges = self._detect_resize_edges(obj.mapTo(self, event.pos()))
+                pos_pt = event.position().toPoint()
+                edges = self._detect_resize_edges(obj.mapTo(self, pos_pt))
                 if edges and self.windowHandle() is not None:
                     self.windowHandle().startSystemResize(edges)
                     return True
-                child = obj.childAt(event.pos())
+                child = obj.childAt(pos_pt)
                 if (
                     child is None
                     or child is self.lbl_zen_title
