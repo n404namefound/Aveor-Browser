@@ -1,43 +1,23 @@
-"""Заморозка фоновых вкладок, прокси из настроек, быстрый поиск и Chrome Web Store."""
-import re
-import shutil
-import tempfile
+"""Заморозка фоновых вкладок, прокси из настроек и быстрый поиск в Google."""
 import time
-from pathlib import Path
 from urllib.parse import quote_plus
 
-from PySide6.QtCore import QEvent, QObject, QTimer, QUrl, QUrlQuery
+from PySide6.QtCore import QObject, QTimer, QUrl, QUrlQuery
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtNetwork import QNetworkAccessManager, QNetworkProxy, QNetworkReply, QNetworkRequest
-from PySide6.QtWebEngineCore import QWebEnginePage, qWebEngineChromiumVersion
-from PySide6.QtWidgets import QPushButton
+from PySide6.QtNetwork import QNetworkProxy
 
-from chrome_extensions import confirm_chrome_extension_install, crx_to_zip, enable_extensions
-
-STORE = re.compile(r"^https://chromewebstore\.google\.com/detail/(?:[^/]+/)?([a-p]{32})")
+import config as app_config
+from engine import CefWebPage, EngineLifecycleState
 
 
 class Addons(QObject):
-    """Background tab memory freezer, proxy controller, search helpers, and Web Store button."""
+    """Background tab memory freezer, runtime proxy controller, and search helper."""
 
     def __init__(self, window):
         super().__init__(window)
         self.window = window
-        self.hidden_since: dict[QWebEnginePage, float] = {}
-        self._redirected_urls: dict[QWebEnginePage, tuple[str, float]] = {}
-        self.ext_id: str | None = None
-        self.net = QNetworkAccessManager(self)
-        get = getattr(window.profile, "extensionManager", None)
-        self.manager = None if get is None or window.incognito else get()
-
-        self.button = QPushButton("Установить расширение", window)
-        self.button.setObjectName("TonalButton")
-        self.button.clicked.connect(self.download)
-        self.button.hide()
-        if self.manager:
-            self.manager.installFinished.connect(self.installed)
-
-        window.installEventFilter(self)
+        self.hidden_since: dict[CefWebPage, float] = {}
+        self._redirected_urls: dict[CefWebPage, tuple[str, float]] = {}
         self.apply_proxy()
 
         QShortcut(QKeySequence("Ctrl+Shift+G"), window, self.search_google)
@@ -46,21 +26,24 @@ class Addons(QObject):
         self._timer.timeout.connect(self.tick)
         self._timer.start(1000)
 
-    def eventFilter(self, obj, event):
-        if obj is self.window and event.type() == QEvent.Type.Resize and self.button.isVisible():
-            self._reposition_store_button()
-        return super().eventFilter(obj, event)
-
-    def forget_page(self, page: QWebEnginePage | None):
+    def forget_page(self, page: CefWebPage | None):
         if page is not None:
             self.hidden_since.pop(page, None)
             self._redirected_urls.pop(page, None)
             if hasattr(self.window, "_zenit_queries"):
                 self.window._zenit_queries.pop(page, None)
 
+    def cleanup(self):
+        """Stop timers cleanly when owning BrowserWindow closes."""
+        if hasattr(self, "_timer") and self._timer is not None:
+            self._timer.stop()
+        self.hidden_since.clear()
+        self._redirected_urls.clear()
+
     def apply_proxy(self):
         """Apply proxy settings configured in Settings without toolbar clutter."""
         cfg = self.window.config
+        app_config.set_runtime_proxy(cfg.proxy_enabled, cfg.proxy)
         if not cfg.proxy_enabled:
             QNetworkProxy.setApplicationProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
             return
@@ -89,25 +72,8 @@ class Addons(QObject):
         if text:
             view.load(QUrl("https://www.google.com/search?q=" + quote_plus(text)))
 
-    def _reposition_store_button(self):
-        self.button.adjustSize()
-        self.button.move(
-            self.window.width() - self.button.width() - 24,
-            self.window.height() - self.button.height() - 24,
-        )
-        self.button.raise_()
-
     def tick(self):
         self.freeze_background()
-        view = self.window.current_view()
-        match = STORE.match(view.url().toString()) if view and self.manager else None
-        ext_id = match[1] if match else None
-        if ext_id != self.ext_id:
-            self.ext_id = ext_id
-            self.reset_button()
-        self.button.setVisible(ext_id is not None)
-        if ext_id:
-            self._reposition_store_button()
 
     def freeze_background(self):
         delay = int(getattr(self.window.config, "tab_sleep_seconds", 20))
@@ -119,7 +85,7 @@ class Addons(QObject):
 
         now = time.monotonic()
         stack = self.window.stack
-        alive_pages: set[QWebEnginePage] = set()
+        alive_pages: set[CefWebPage] = set()
         for i in range(stack.count()):
             pane = stack.widget(i)
             if getattr(pane, "is_internal", lambda: False)():
@@ -131,55 +97,17 @@ class Addons(QObject):
                 alive_pages.add(page)
                 if page.isVisible():
                     self.hidden_since.pop(page, None)
+                    if page.lifecycleState() != EngineLifecycleState.Active:
+                        page.setLifecycleState(EngineLifecycleState.Active)
                     continue
                 since = self.hidden_since.setdefault(page, now)
                 if (
                     now - since > delay
-                    and page.lifecycleState() == QWebEnginePage.LifecycleState.Active
-                    and page.recommendedState() != QWebEnginePage.LifecycleState.Active
+                    and page.lifecycleState() == EngineLifecycleState.Active
+                    and page.recommendedState() != EngineLifecycleState.Active
                 ):
-                    page.setLifecycleState(QWebEnginePage.LifecycleState.Frozen)
+                    page.setLifecycleState(EngineLifecycleState.Frozen)
 
         for stale in list(self.hidden_since):
             if stale not in alive_pages:
                 self.hidden_since.pop(stale, None)
-
-    def reset_button(self, text="Установить расширение"):
-        self.button.setText(text)
-        self.button.setEnabled(True)
-
-    def download(self):
-        self.button.setText("Скачиваю…")
-        self.button.setEnabled(False)
-        version = qWebEngineChromiumVersion()
-        url = (
-            "https://clients2.google.com/service/update2/crx?response=redirect"
-            f"&prodversion={version}&acceptformat=crx3&x=id%3D{self.ext_id}%26uc"
-        )
-        reply = self.net.get(QNetworkRequest(QUrl(url)))
-        reply.finished.connect(lambda: self.downloaded(reply))
-
-    def downloaded(self, reply):
-        data = bytes(reply.readAll())
-        reply.deleteLater()
-        if reply.error() != QNetworkReply.NetworkError.NoError or data[:4] != b"Cr24":
-            self.reset_button("Не скачалось, ещё раз?")
-            return
-        tmp_dir = Path(tempfile.mkdtemp(prefix="aveor_crx_"))
-        try:
-            path = tmp_dir / "store.crx"
-            path.write_bytes(data)
-            zip_path = crx_to_zip(path)
-            if not confirm_chrome_extension_install(self.window, zip_path):
-                self.reset_button("Отменено")
-                return
-            self.manager.installExtension(str(zip_path))
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-
-    def installed(self, info):
-        if info is not None and info.isInstalled():
-            self.button.setText("Установлено ✓")
-            QTimer.singleShot(500, lambda: enable_extensions(self.window.profile))
-        else:
-            self.reset_button("Не установилось, ещё раз?")

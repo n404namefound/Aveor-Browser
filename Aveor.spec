@@ -77,7 +77,14 @@ a = Analysis(
     hookspath=[str(cef_hook_dir)],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["tests", "tkinter"],
+    excludes=[
+        "tests",
+        "tkinter",
+        "PySide6.QtWebEngineCore",
+        "PySide6.QtWebEngineWidgets",
+        "PySide6.QtWebEngineQuick",
+        "PySide6.QtWebChannel",
+    ],
     noarchive=False,
     optimize=0,
 )

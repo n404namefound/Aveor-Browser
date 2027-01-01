@@ -92,6 +92,7 @@ BUILTIN_EXTENSIONS = {
   if (!location.hostname.includes('youtube.com')) return;
   let savedState = null;
   setInterval(() => {
+    if (document.hidden) return;
     const skip = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern');
     if (skip) skip.click();
     const adPlaying = document.querySelector('.ad-showing video');
@@ -202,6 +203,10 @@ class AdBlockInterceptor(QObject):
         with self._lock:
             wl = self.whitelist
         return any(h == w or h.endswith("." + w) for w in wl)
+
+    def is_whitelisted_url(self, page_url: str) -> bool:
+        host = (urlparse(page_url).hostname or "").lower()
+        return bool(host) and self._is_whitelisted(host)
 
     def _host_matches_ad(self, host: str) -> bool:
         if host in AD_HOSTS_SET:

@@ -1,16 +1,15 @@
 import json
 import os
+import subprocess
 import sys
 import traceback
+import warnings
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, quote
 
 from PySide6.QtCore import (
-    QCoreApplication,
     QEvent,
-    QFile,
-    QObject,
     QPoint,
     QRectF,
     QSize,
@@ -22,16 +21,6 @@ from PySide6.QtCore import (
     Slot,
 )
 from PySide6.QtGui import QColor, QCursor, QFont, QIcon, QKeySequence, QPainterPath, QPixmap, QRegion, QShortcut
-from PySide6.QtWebChannel import QWebChannel
-from PySide6.QtWebEngineCore import (
-    QWebEngineCertificateError,
-    QWebEnginePage,
-    QWebEnginePermission,
-    QWebEngineProfile,
-    QWebEngineScript,
-    QWebEngineSettings,
-)
-from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication,
@@ -55,7 +44,20 @@ from addons import Addons
 from browser_navigation import BrowserNavigationMixin, is_local_newtab_url, is_local_search_url
 from browser_sessions import BrowserSessionsMixin
 from browser_tabs import BrowserTabsMixin
-from engine import CefProfileAdapter, init_engine, is_engine_initialized, shutdown_engine, start_message_loop_pump
+from engine import (
+    CefProfileAdapter,
+    CefWebPage,
+    CefWebView,
+    EngineFindFlag,
+    EnginePermission,
+    EngineWebAttribute,
+    init_engine,
+    is_engine_incognito,
+    is_engine_initialized,
+    shutdown_engine,
+    start_message_loop_pump,
+)
+from extensions import ScriptSpec
 from config import (
     BrowserConfig,
     apply_pending_profile_reset,
@@ -67,10 +69,20 @@ from downloads_dialog import DownloadsDialog
 from extensions import ExtensionManager
 from history_dialog import HistoryPageWidget
 from i18n import tr, translate_ui_text
-from power_tools import AutomationManager, SiteScheduler, StatsManager
-from security_data import DomainRulesManager, PasswordManager, format_https_origin, normalize_https_origin
+from power_tools import (
+    AutomationManager,
+    get_shared_automation_manager,
+    get_shared_site_scheduler,
+    get_shared_stats_manager,
+)
+from security_data import (
+    format_https_origin,
+    get_shared_domain_rules_manager,
+    get_shared_password_manager,
+    normalize_https_origin,
+)
 from settings_dialog import OnboardingPageWidget, SettingsPageWidget
-from suggestions import HistoryManager, SuggestWorker, get_cached_suggestions
+from suggestions import SuggestWorker, get_cached_suggestions, get_shared_history_manager
 from zenit_search import (
     fetch_zenit_web_results,
     try_eval_math,
@@ -122,6 +134,8 @@ _NEWTAB_RESOLVED = NEWTAB_HTML.resolve()
 _SEARCH_RESOLVED = SEARCH_HTML.resolve()
 _OPEN_WINDOWS: list["BrowserWindow"] = []
 _CLOSED_WINDOWS: list[dict] = []
+_DETACHED_WORKERS: set[QThread] = set()
+_LOCAL_SERVER: QLocalServer | None = None
 
 
 def _session_dirty_path() -> Path:
@@ -229,90 +243,14 @@ class ZenitSearchWorker(QThread):
         self.query = query
 
     def run(self):
+        if self.isInterruptionRequested():
+            return
         try:
             data = fetch_zenit_web_results(self.query)
         except Exception:
             data = {"card": None, "results": []}
-        self.results_ready.emit(self.query, data)
-
-
-_QWEBCHANNEL_JS_CACHE: str | None = None
-
-
-def _get_qwebchannel_js() -> str:
-    global _QWEBCHANNEL_JS_CACHE
-    if _QWEBCHANNEL_JS_CACHE is None:
-        f = QFile(":/qtwebchannel/qwebchannel.js")
-        if f.open(QFile.OpenModeFlag.ReadOnly):
-            _QWEBCHANNEL_JS_CACHE = bytes(f.readAll()).decode("utf-8", errors="replace")
-            f.close()
-        else:
-            _QWEBCHANNEL_JS_CACHE = ""
-    return _QWEBCHANNEL_JS_CACHE
-
-
-class _PasswordBridge(QObject):
-    """QWebChannel bridge exposed ONLY in UserWorld for password form capture."""
-
-    def __init__(self, page: QWebEnginePage, browser_window: "BrowserWindow"):
-        super().__init__(page)
-        self._page = page
-        self._browser_window = browser_window
-
-    @Slot(str, str)
-    def submitPassword(self, username: str, password: str):
-        self._browser_window.on_password_submitted_from_page(self._page, username, password)
-
-
-class BrowserWebPage(QWebEnginePage):
-    """Custom QWebEnginePage handling popups and internal aveor:// actions."""
-
-    def __init__(self, profile: QWebEngineProfile, browser_window: "BrowserWindow"):
-        super().__init__(profile, browser_window)
-        self.browser_window = browser_window
-        self._pw_channel = QWebChannel(self)
-        self._pw_bridge = _PasswordBridge(self, browser_window)
-        self._pw_channel.registerObject("aveorPwBridge", self._pw_bridge)
-        self.setWebChannel(self._pw_channel, QWebEngineScript.ScriptWorldId.UserWorld)
-
-    def _dispatch_aveor_url(self, url: QUrl):
-        if url.scheme() not in ("aveor", "zenith"):
-            return
-        host = url.host()
-        if host == "search" and (is_local_newtab_url(self.url()) or is_local_search_url(self.url())):
-            self.browser_window.handle_search_navigation(QUrl(url), source_page=self)
-        elif host == "newtab" and (is_local_newtab_url(self.url()) or is_local_search_url(self.url())):
-            target = self.browser_window._new_tab_url()
-            QTimer.singleShot(
-                0,
-                lambda p=self, u=target, w=self.browser_window: (
-                    p.setUrl(u) if getattr(w, "_page_still_alive", lambda _x: False)(p) else None
-                ),
-            )
-        elif is_local_newtab_url(self.url()):
-            self.browser_window.handle_aveor_action(url, source_page=self)
-
-    def acceptNavigationRequest(self, url: QUrl, nav_type, is_main_frame: bool) -> bool:
-        if url.scheme() in ("aveor", "zenith"):
-            if is_main_frame:
-                self._dispatch_aveor_url(url)
-            return False
-        return super().acceptNavigationRequest(url, nav_type, is_main_frame)
-
-    def javaScriptConsoleMessage(self, level, message: str, line_number: int, source_id: str):
-        for prefix in ("__AVEOR_SUGGEST__:", "__ZENITH_SUGGEST__:"):
-            if message.startswith(prefix) and is_local_newtab_url(self.url()):
-                payload = message[len(prefix) :]
-                self.browser_window.handle_newtab_suggest(payload, self)
-                return
-        for prefix in ("__AVEOR_NAV__:", "__ZENITH_NAV__:"):
-            if message.startswith(prefix) and (
-                is_local_newtab_url(self.url()) or is_local_search_url(self.url())
-            ):
-                if not source_id or is_local_newtab_url(QUrl(source_id)) or is_local_search_url(QUrl(source_id)):
-                    self._dispatch_aveor_url(QUrl(message[len(prefix) :]))
-                return
-        super().javaScriptConsoleMessage(level, message, line_number, source_id)
+        if not self.isInterruptionRequested():
+            self.results_ready.emit(self.query, data)
 
 
 class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMixin, QMainWindow):
@@ -329,24 +267,23 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
     ):
         super().__init__()
         self.incognito = incognito
-        self.no_sandbox = bool(
-            no_sandbox
-            or os.environ.get("QTWEBENGINE_DISABLE_SANDBOX") == "1"
-            or "--no-sandbox" in os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
-        )
+        self.no_sandbox = bool(no_sandbox)
         self.config = BrowserConfig.load()
         if not is_engine_initialized():
+            if not self.incognito:
+                apply_pending_profile_reset(PROFILE_DIR, ALLOWED_PROFILE_ROOT)
             init_engine(
                 PROFILE_DIR,
                 safe_mode=("--safe-mode" in sys.argv),
                 no_sandbox=self.no_sandbox,
                 proxy=self.config.proxy if self.config.proxy_enabled else "",
                 hardware_acceleration=self.config.hardware_acceleration,
+                incognito=self.incognito,
             )
             start_message_loop_pump()
-        self.history_mgr = HistoryManager()
-        self.password_mgr = PasswordManager()
-        self.domain_rules = DomainRulesManager()
+        self.history_mgr = get_shared_history_manager()
+        self.password_mgr = get_shared_password_manager()
+        self.domain_rules = get_shared_domain_rules_manager()
         self._startup_data_warnings: list[str] = [
             msg
             for msg in (
@@ -358,23 +295,23 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
         ]
         if self._startup_data_warnings:
             QTimer.singleShot(350, self._notify_startup_data_warnings)
-        self.automation_mgr = AutomationManager()
-        self.scheduler = SiteScheduler()
-        self.stats_mgr = StatsManager()
-        self.downloads_dlg = DownloadsDialog(self)
+        self.automation_mgr = get_shared_automation_manager()
+        self.scheduler = get_shared_site_scheduler()
+        self.stats_mgr = get_shared_stats_manager()
+        self.downloads_dlg = DownloadsDialog(self, incognito=self.incognito)
 
-        self._pinned: set[QWebEngineView] = set()
+        self._pinned: set[CefWebView] = set()
         self._closed_tabs: list[str] = []
         self._pane_workspace: dict[TabPaneContainer, str] = {}
         self._pending_tab_urls: dict[TabPaneContainer, QUrl] = {}
-        self._zenit_queries: dict[QWebEnginePage, str] = {}
-        self._zenit_injected_stage: dict[QWebEnginePage, tuple[str, int]] = {}
-        self._zenit_fallback_attempted: set[tuple[QWebEnginePage, str]] = set()
+        self._zenit_queries: dict[CefWebPage, str] = {}
+        self._zenit_injected_stage: dict[CefWebPage, tuple[str, int]] = {}
+        self._zenit_fallback_attempted: set[tuple] = set()
         self._blocked_by_host: dict[str, int] = {}
-        self._pending_permissions: list[tuple[QWebEnginePage, QWebEnginePermission]] = []
-        self._pending_cert_errors: dict[QWebEngineView, QWebEngineCertificateError] = {}
-        self._suppress_fail_urls: dict[QWebEngineView, set[str]] = {}
-        self._blocked_popups: dict[QWebEnginePage, list[QUrl]] = {}
+        self._pending_permissions: list[tuple[CefWebPage, EnginePermission]] = []
+        self._pending_cert_errors: dict[CefWebView, object] = {}
+        self._suppress_fail_urls: dict[CefWebView, set[str]] = {}
+        self._blocked_popups: dict[CefWebPage, list[QUrl]] = {}
         self.current_workspace = self.config.workspaces[0]
         self._ws_buttons: dict[str, QPushButton] = {}
         self._devtools_windows: list[AveorDevToolsWindow] = []
@@ -388,6 +325,8 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
         self._floating_prev_maximized = False
         self._crash_recovery_data: dict | None = None
         self._reset_in_progress = False
+        self._closing = False
+        self._dl_signal_connected = False
         self._manage_session = not incognito
 
         self._applied_font_key: tuple | None = None
@@ -532,7 +471,36 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
             self._sync_viewport_chrome_margins()
         super().changeEvent(event)
 
+    def _detach_or_join_workers(self) -> None:
+        workers = list(self._active_workers) + list(self._search_workers)
+        self._active_workers.clear()
+        self._search_workers.clear()
+        for w in workers:
+            try:
+                w.results_ready.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+            try:
+                w.requestInterruption()
+            except RuntimeError:
+                continue
+            if w.isRunning():
+                w.wait(200)
+            if w.isRunning():
+                # Keep unparented worker alive until its blocking socket call finishes cleanly.
+                if w.parent() is not None:
+                    w.setParent(None)
+                _DETACHED_WORKERS.add(w)
+                w.finished.connect(
+                    lambda tw=w: (_DETACHED_WORKERS.discard(tw), tw.deleteLater())
+                )
+            else:
+                w.deleteLater()
+
     def closeEvent(self, event):
+        self._closing = True
+        if hasattr(self, "addons"):
+            self.addons.cleanup()
         if hasattr(self, "settings_overlay"):
             self.settings_overlay.close_overlay()
         if hasattr(self, "devtools_panel"):
@@ -543,20 +511,19 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
             except RuntimeError:
                 pass
         self._devtools_windows.clear()
-        for w in list(self._active_workers) + list(self._search_workers):
-            try:
-                w.results_ready.disconnect()
-            except (RuntimeError, TypeError):
-                pass
-            if w.isRunning():
-                w.wait(400)
+        self._detach_or_join_workers()
         for view in list(self._pending_cert_errors):
             self._reject_pending_cert(view)
         if not self._reset_in_progress:
-            if hasattr(self, "history_mgr"):
-                self.history_mgr.flush()
-            if hasattr(self, "stats_mgr"):
-                self.stats_mgr.flush()
+            if self._manage_session:
+                if hasattr(self, "history_mgr"):
+                    self.history_mgr.flush()
+                if hasattr(self, "stats_mgr"):
+                    self.stats_mgr.flush()
+            if self._suggest_timer.isActive():
+                self._suggest_timer.stop()
+            if self._scheduler_timer.isActive():
+                self._scheduler_timer.stop()
             if self._notes_timer.isActive():
                 self._notes_timer.stop()
                 self.config.save()
@@ -574,6 +541,24 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
                         del _CLOSED_WINDOWS[0]
             if self._manage_session and self.config.restore_session:
                 self._save_current_session()
+        else:
+            self._suggest_timer.stop()
+            self._scheduler_timer.stop()
+            self._notes_timer.stop()
+            self._session_debounce_timer.stop()
+            self._autosave_timer.stop()
+        if self._dl_signal_connected and hasattr(self, "profile") and hasattr(self.profile, "downloadRequested"):
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message=r"Failed to disconnect.*",
+                    category=RuntimeWarning,
+                )
+                try:
+                    self.profile.downloadRequested.disconnect(self._handle_download)
+                except (RuntimeError, TypeError):
+                    pass
+            self._dl_signal_connected = False
         if self in _OPEN_WINDOWS:
             _OPEN_WINDOWS.remove(self)
         if self._manage_session and not self._reset_in_progress:
@@ -582,6 +567,10 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
                     _session_dirty_path().unlink(missing_ok=True)
                 except OSError:
                     pass
+        if hasattr(self, "side_drawer") and hasattr(self.side_drawer, "panel_web"):
+            pw = self.side_drawer.panel_web
+            if hasattr(pw, "_close_cef_browser"):
+                pw._close_cef_browser()
         if hasattr(self, "stack"):
             for i in range(self.stack.count()):
                 pane = self.stack.widget(i)
@@ -605,28 +594,33 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
 
     def _setup_profile(self):
         if not self.incognito:
-            apply_pending_profile_reset(PROFILE_DIR, ALLOWED_PROFILE_ROOT)
             PROFILE_DIR.mkdir(parents=True, exist_ok=True)
         self.profile = CefProfileAdapter(PROFILE_DIR, incognito=self.incognito)
+        self.profile._domain_rules = getattr(self, "domain_rules", None)
+        self.profile.downloadRequested.connect(self._handle_download)
+        self._dl_signal_connected = True
         self._apply_web_settings()
 
     def _apply_web_settings(self):
         settings = self.profile.settings()
-        settings.setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, True)
-        settings.setAttribute(QWebEngineSettings.WebAttribute.LocalStorageEnabled, not self.incognito)
-        settings.setAttribute(QWebEngineSettings.WebAttribute.FullScreenSupportEnabled, True)
-        settings.setAttribute(QWebEngineSettings.WebAttribute.DnsPrefetchEnabled, True)
-        settings.setAttribute(QWebEngineSettings.WebAttribute.BackForwardCacheEnabled, True)
-        settings.setAttribute(QWebEngineSettings.WebAttribute.HyperlinkAuditingEnabled, False)
-        use_gpu = bool(self.config.hardware_acceleration and self.config.performance_mode != "eco")
-        settings.setAttribute(QWebEngineSettings.WebAttribute.WebGLEnabled, use_gpu)
-        settings.setAttribute(QWebEngineSettings.WebAttribute.Accelerated2dCanvasEnabled, use_gpu)
+        settings.setAttribute(EngineWebAttribute.JavascriptEnabled, True)
         settings.setAttribute(
-            QWebEngineSettings.WebAttribute.ScrollAnimatorEnabled,
+            EngineWebAttribute.LocalStorageEnabled,
+            True if is_engine_incognito() else not self.incognito,
+        )
+        settings.setAttribute(EngineWebAttribute.FullScreenSupportEnabled, True)
+        settings.setAttribute(EngineWebAttribute.DnsPrefetchEnabled, True)
+        settings.setAttribute(EngineWebAttribute.BackForwardCacheEnabled, True)
+        settings.setAttribute(EngineWebAttribute.HyperlinkAuditingEnabled, False)
+        use_gpu = bool(self.config.hardware_acceleration and self.config.performance_mode != "eco")
+        settings.setAttribute(EngineWebAttribute.WebGLEnabled, use_gpu)
+        settings.setAttribute(EngineWebAttribute.Accelerated2dCanvasEnabled, use_gpu)
+        settings.setAttribute(
+            EngineWebAttribute.ScrollAnimatorEnabled,
             self.config.smooth_scrolling,
         )
         settings.setAttribute(
-            QWebEngineSettings.WebAttribute.PlaybackRequiresUserGesture,
+            EngineWebAttribute.PlaybackRequiresUserGesture,
             not self.config.autoplay,
         )
 
@@ -831,8 +825,8 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
         self.nav_row.setSpacing(4)
 
         self.btn_sidebar = self._make_icon_btn("Панель вкладок (Ctrl+B)", self._toggle_sidebar)
-        self.btn_back = self._make_icon_btn("Назад (Alt+Left)", lambda: self.current_view().back())
-        self.btn_forward = self._make_icon_btn("Вперёд (Alt+Right)", lambda: self.current_view().forward())
+        self.btn_back = self._make_icon_btn("Назад (Alt+Left)", lambda: self.current_view().back() if self.current_view() is not None else None)
+        self.btn_forward = self._make_icon_btn("Вперёд (Alt+Right)", lambda: self.current_view().forward() if self.current_view() is not None else None)
         self.btn_reload = self._make_icon_btn("Обновить (F5)", self._reload_or_stop)
         self.btn_home = self._make_icon_btn("Домой", self._go_home)
 
@@ -1170,10 +1164,10 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
         QShortcut(QKeySequence("Ctrl+J"), self, self._open_downloads)
         QShortcut(QKeySequence("Ctrl+Shift+P"), self, self._toggle_always_on_top)
         QShortcut(QKeySequence("Ctrl+Shift+M"), self, self._toggle_mini_player)
-        QShortcut(QKeySequence("F5"), self, lambda: self.current_view().reload())
-        QShortcut(QKeySequence("Ctrl+R"), self, lambda: self.current_view().reload())
-        QShortcut(QKeySequence("Alt+Left"), self, lambda: self.current_view().back())
-        QShortcut(QKeySequence("Alt+Right"), self, lambda: self.current_view().forward())
+        QShortcut(QKeySequence("F5"), self, lambda: self.current_view().reload() if self.current_view() is not None else None)
+        QShortcut(QKeySequence("Ctrl+R"), self, lambda: self.current_view().reload() if self.current_view() is not None else None)
+        QShortcut(QKeySequence("Alt+Left"), self, lambda: self.current_view().back() if self.current_view() is not None else None)
+        QShortcut(QKeySequence("Alt+Right"), self, lambda: self.current_view().forward() if self.current_view() is not None else None)
         QShortcut(QKeySequence("F11"), self, self._toggle_fullscreen)
         QShortcut(QKeySequence("F12"), self, self.open_devtools)
         QShortcut(QKeySequence("Ctrl+Shift+I"), self, self.open_devtools)
@@ -1254,9 +1248,29 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
         pos = self.btn_menu.mapToGlobal(QPoint(-210, self.btn_menu.height() + 6))
         menu.exec(pos)
 
+    def _launch_incognito_subprocess(self) -> bool:
+        try:
+            if getattr(sys, "frozen", False):
+                cmd = [sys.executable, "--incognito"]
+            else:
+                cmd = [sys.executable, str(Path(__file__).resolve()), "--incognito"]
+            if self.no_sandbox:
+                cmd.append("--no-sandbox")
+            if "--safe-mode" in sys.argv:
+                cmd.append("--safe-mode")
+            subprocess.Popen(cmd, close_fds=True)
+            return True
+        except Exception:
+            return False
+
     def _open_new_window(self, incognito: bool = False):
-        win = BrowserWindow(incognito=incognito)
+        if incognito and is_engine_initialized() and not is_engine_incognito():
+            if self._launch_incognito_subprocess():
+                return None
+        win = BrowserWindow(incognito=incognito, no_sandbox=self.no_sandbox)
+        win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         win.show()
+        return win
 
     def toggle_reader_mode(self):
         v = self.current_view()
@@ -1280,11 +1294,37 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
         v = self.current_view()
         if v is None:
             return
-        pixmap = v.grab()
+        for popup_attr in ("site_shield_popup", "ext_popover", "suggest_popup", "toast"):
+            pop = getattr(self, popup_attr, None)
+            if pop is not None and pop.isVisible():
+                pop.hide()
+        overlay = getattr(self.web_container, "corner_overlay", None) if hasattr(self, "web_container") else None
+        overlay_was_vis = bool(overlay is not None and overlay.isVisible())
+        if overlay_was_vis and overlay is not None:
+            overlay.hide()
+        QApplication.processEvents()
+        pixmap = None
+        try:
+            cef_b = getattr(v, "_cef_browser", None)
+            if cef_b is not None:
+                try:
+                    hwnd = int(cef_b.GetWindowHandle() or 0)
+                    if hwnd:
+                        screen = QApplication.screenAt(v.mapToGlobal(v.rect().center())) or QApplication.primaryScreen()
+                        if screen is not None:
+                            pixmap = screen.grabWindow(hwnd, 0, 0, max(1, v.width()), max(1, v.height()))
+                except Exception:
+                    pixmap = None
+            if pixmap is None or pixmap.isNull():
+                pixmap = v.grab()
+        finally:
+            if overlay_was_vis and overlay is not None:
+                overlay.show()
+                overlay.raise_()
         QApplication.clipboard().setPixmap(pixmap)
-        shots_dir = Path.home() / "Pictures" / "Zenith Screenshots"
+        shots_dir = Path.home() / "Pictures" / "Aveor Screenshots"
         shots_dir.mkdir(parents=True, exist_ok=True)
-        fname = f"zenith_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+        fname = f"aveor_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:-3]}.png"
         out_path = shots_dir / fname
         pixmap.save(str(out_path), "PNG")
         self._show_toast(f"Скриншот скопирован и сохранён ({fname})", "camera")
@@ -1398,9 +1438,9 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
         v = self.current_view()
         if v is None:
             return
-        flags = QWebEnginePage.FindFlag(0)
+        flags = 0
         if not forward:
-            flags |= QWebEnginePage.FindFlag.FindBackward
+            flags |= int(EngineFindFlag.FindBackward)
         v.findText(text, flags)
 
     def open_devtools(self):
@@ -1528,6 +1568,12 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
             if hasattr(self, "side_drawer"):
                 self.side_drawer.panel_web.page().setBackgroundColor(bg_col)
                 self.side_drawer.update_theme(cfg.theme_mode, cfg.accent_color)
+            if hasattr(self, "downloads_dlg"):
+                self.downloads_dlg.page_widget.set_theme(cfg.theme_mode, cfg.accent_color)
+            if hasattr(self, "settings_overlay") and isinstance(
+                self.settings_overlay.content_widget, HistoryPageWidget
+            ):
+                self.settings_overlay.content_widget.set_theme(cfg.theme_mode, cfg.accent_color)
 
             self.h_tab_strip.update_theme(cfg.theme_mode, cfg.accent_color)
             if hasattr(self, "viewport_splitter") and isinstance(self.viewport_splitter, M3Splitter):
@@ -1567,14 +1613,7 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
             self.sidebar.setVisible(is_vertical and cfg.sidebar_visible and not self._mini_player)
             self.h_tab_strip.setVisible(not is_vertical)
             self.lbl_zen_title.setVisible(False)
-            self.btn_new_tab_top.setVisible(False)
             self.btn_sidebar.setVisible(False)
-            self.btn_home.setVisible(not is_vertical)
-            self.btn_split.setVisible(not is_vertical)
-            self.btn_palette.setVisible(not is_vertical)
-            self.btn_shot.setVisible(not is_vertical)
-            self.btn_drawer.setVisible(not is_vertical)
-            self.btn_settings.setVisible(not self._mini_player)
             self.top_bar_divider.setVisible(is_vertical)
             self.bookmarks_bar.setVisible(cfg.show_bookmarks_bar and not self._mini_player)
 
@@ -1746,6 +1785,9 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
             if hasattr(self, "addons"):
                 self.addons.forget_page(view.page())
             self._zenit_injected_stage.pop(view.page(), None)
+            self._zenit_fallback_attempted = {
+                k for k in self._zenit_fallback_attempted if not (isinstance(k, tuple) and k and k[0] is view.page())
+            }
         self.stack.removeWidget(pane)
         self.h_tab_strip.remove_tab(index)
         self.v_tab_list.takeItem(index)
@@ -2270,11 +2312,17 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
             and self.settings_overlay.current_kind == "history"
             and isinstance(self.settings_overlay.content_widget, HistoryPageWidget)
         ):
+            self.settings_overlay.content_widget.set_theme(self.config.theme_mode, self.config.accent_color)
             self.settings_overlay.content_widget.refresh()
             self.settings_overlay.raise_()
             return
         lang = getattr(self.config, "language", "ru")
-        widget = HistoryPageWidget(self.history_mgr, self.settings_overlay.card)
+        widget = HistoryPageWidget(
+            self.history_mgr,
+            self.settings_overlay.card,
+            theme_mode=self.config.theme_mode,
+            accent_color=self.config.accent_color,
+        )
         self._translate_widget_tree(widget, lang)
         widget.open_url.connect(
             lambda u: (self.settings_overlay.close_overlay(), self.add_new_tab(QUrl(u), switch=True))
@@ -2295,6 +2343,7 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
             return
         lang = getattr(self.config, "language", "ru")
         widget = self.downloads_dlg.page_widget
+        widget.set_theme(self.config.theme_mode, self.config.accent_color)
         if self.downloads_dlg.layout() is not None:
             self.downloads_dlg.layout().removeWidget(widget)
         self._translate_widget_tree(widget, lang)
@@ -2319,7 +2368,7 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
         whitelisted = any(
             clean_host == w.lower().removeprefix("www.")
             or clean_host.endswith("." + w.lower().removeprefix("www."))
-            for w in self.config.adblock_whitelist
+            for w in self._effective_adblock_whitelist()
         ) if clean_host else False
 
         perms = self.profile.listPermissionsForOrigin(url) if not url.isLocalFile() else []
@@ -2341,7 +2390,7 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
         self.site_shield_popup.move(pos)
         self.site_shield_popup.show()
 
-    def _reset_site_permission(self, perm: QWebEnginePermission):
+    def _reset_site_permission(self, perm: EnginePermission):
         if perm.isValid():
             perm.reset()
         self.site_shield_popup.hide()
@@ -2358,9 +2407,11 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
             self.config.adblock_whitelist.append(clean)
             self._show_toast(f"AdBlock отключён на {clean}", "shield")
         self.config.save()
-        self.ext_manager.apply(self.config.enabled_extensions, self.config.adblock_whitelist)
+        self.ext_manager.apply(self.config.enabled_extensions, self._effective_adblock_whitelist())
         self.site_shield_popup.hide()
-        self.current_view().reload()
+        v = self.current_view()
+        if v is not None:
+            v.reload()
 
     def _translate_widget_tree(self, root_widget: QWidget, lang: str):
         for w in root_widget.findChildren(QWidget):
@@ -2399,7 +2450,7 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
         elif not enabled and ext_id in self.config.enabled_extensions:
             self.config.enabled_extensions.remove(ext_id)
         self.config.save()
-        self.ext_manager.apply(self.config.enabled_extensions, self.config.adblock_whitelist)
+        self.ext_manager.apply(self.config.enabled_extensions, self._effective_adblock_whitelist())
         self._show_toast("Расширения обновлены (перезагрузите страницу)", "puzzle")
 
     def _toggle_current_bookmark(self):
@@ -2480,7 +2531,7 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
             )
         menu.exec(self.btn_passwords.mapToGlobal(QPoint(0, self.btn_passwords.height())))
 
-    def _fill_credentials_on_view(self, view: QWebEngineView, expected_origin: str, username: str, password: str):
+    def _fill_credentials_on_view(self, view: CefWebView, expected_origin: str, username: str, password: str):
         if view is None or view.url().scheme().lower() != "https":
             return
         if normalize_https_origin(view.url().toString()) != normalize_https_origin(expected_origin):
@@ -2505,7 +2556,7 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
     if (userField) setVal(userField, {u_json});
   }});
 }})();"""
-        view.page().runJavaScript(js, QWebEngineScript.ScriptWorldId.UserWorld)
+        view.page().runJavaScript(js, ScriptSpec.ScriptWorldId.UserWorld)
 
     def _focus_url_bar(self):
         self.url_bar.setFocus()
@@ -2612,7 +2663,8 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
     def _spawn_suggest_worker(self, query: str, engine: str, callback):
         if self.incognito:
             return
-        worker = SuggestWorker(query, engine, self)
+        # Keep worker unparented so closing BrowserWindow never destroys a live QThread.
+        worker = SuggestWorker(query, engine, None)
         self._active_workers.append(worker)
         worker.results_ready.connect(callback)
         worker.finished.connect(
@@ -2670,7 +2722,7 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
                 break
         return items
 
-    def _page_still_alive(self, page: QWebEnginePage) -> bool:
+    def _page_still_alive(self, page: CefWebPage) -> bool:
         for i in range(self.stack.count()):
             pane = self.stack.widget(i)
             if isinstance(pane, TabPaneContainer):
@@ -2680,7 +2732,7 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
                     return True
         return False
 
-    def handle_newtab_suggest(self, payload_json: str, page: QWebEnginePage):
+    def handle_newtab_suggest(self, payload_json: str, page: CefWebPage):
         try:
             data = json.loads(payload_json)
         except json.JSONDecodeError:
@@ -2783,7 +2835,7 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
     @Slot(str, str)
     def _on_request_blocked(self, site_key: str, req_host: str):
         self._blocked_by_host[site_key] = self._blocked_by_host.get(site_key, 0) + 1
-        if hasattr(self, "stats_mgr"):
+        if not self.incognito and hasattr(self, "stats_mgr"):
             self.stats_mgr.record_blocked(1)
         self._refresh_shield_counter_safe()
 
@@ -2793,7 +2845,7 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
             url = v.url()
             self._update_security_pill("" if url.isLocalFile() else url.scheme())
 
-    def handle_search_navigation(self, url: QUrl, source_page: QWebEnginePage | None = None):
+    def handle_search_navigation(self, url: QUrl, source_page: CefWebPage | None = None):
         if source_page is None:
             view = self.current_view()
             source_page = view.page() if view is not None else None
@@ -2811,7 +2863,7 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
             lambda p=source_page, t=target: p.setUrl(t) if self._page_still_alive(p) else None,
         )
 
-    def _handle_search_command(self, query: str, source_page: QWebEnginePage | None = None) -> bool:
+    def _handle_search_command(self, query: str, source_page: CefWebPage | None = None) -> bool:
         cmd = (query or "").strip().lower()
         if cmd not in ("404", "matrix", "flip", "disco", "shut fuck up", "antigravity", "poli"):
             return False
@@ -2908,17 +2960,17 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
                     base.append(dom.lstrip("*."))
         return base
 
-    def _apply_domain_rule_to_view(self, view: QWebEngineView):
+    def _apply_domain_rule_to_view(self, view: CefWebView):
         if not hasattr(self, "domain_rules") or view is None:
             return
         host = view.url().host()
         rule = self.domain_rules.match(host)
         page = view.page()
         if rule is None:
-            page.settings().setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, True)
+            page.settings().setAttribute(EngineWebAttribute.JavascriptEnabled, True)
             return
         page.settings().setAttribute(
-            QWebEngineSettings.WebAttribute.JavascriptEnabled,
+            EngineWebAttribute.JavascriptEnabled,
             bool(rule.get("js_enabled", True)),
         )
         zoom = float(rule.get("zoom", 1.0))
@@ -2929,11 +2981,25 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
         dark_mode = rule.get("dark_mode", "default")
         if dark_mode == "force":
             page.runJavaScript(
-                "document.documentElement.style.filter='invert(0.92) hue-rotate(180deg)';"
-                "document.documentElement.style.background='#111';"
+                "(function(){"
+                "if(document.getElementById('aveor-domain-dark'))return;"
+                "const s=document.createElement('style');s.id='aveor-domain-dark';"
+                "s.textContent='html{filter:invert(0.92) hue-rotate(180deg)!important;background:#101218!important;}"
+                "img,video,picture,canvas,svg,iframe,[style*=\"background-image\"]{filter:invert(1) hue-rotate(180deg)!important;}';"
+                "(document.head||document.documentElement).appendChild(s);"
+                "})();"
             )
         elif dark_mode == "off":
-            page.runJavaScript("document.documentElement.style.filter='';")
+            page.runJavaScript(
+                "(function(){"
+                "['aveor-force-dark','aveor-domain-dark'].forEach(id=>{const el=document.getElementById(id);if(el)el.remove();});"
+                "document.documentElement.style.filter='';"
+                "})();"
+            )
+        else:
+            page.runJavaScript(
+                "(function(){const el=document.getElementById('aveor-domain-dark');if(el)el.remove();})();"
+            )
 
     def _dispatch_aveor_url(self, url: QUrl, source_page):
         if url.scheme() not in ("aveor", "zenith"):
@@ -2964,7 +3030,7 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
                 self._dispatch_aveor_url(QUrl(message[len(prefix) :]), source_page)
                 return
 
-    def _inject_password_helper(self, view: QWebEngineView):
+    def _inject_password_helper(self, view: CefWebView):
         if (
             self.incognito
             or not getattr(self.config, "password_autofill", True)
@@ -2974,26 +3040,33 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
             return
         if view.url().scheme().lower() != "https":
             return
-        hook_js = """
-(function() {
+        pw_token = view.page().arm_password_helper()
+        if not pw_token:
+            return
+        tok_js = json.dumps(pw_token)
+        hook_js = f"""
+(function() {{
   if (window.__aveorPwHooked) return;
   window.__aveorPwHooked = true;
-  document.addEventListener('submit', function(ev) {
-    if (location.protocol !== 'https:') return;
+  const __submitFn = typeof window.__aveor_pw_submit === 'function' ? window.__aveor_pw_submit : null;
+  try {{ delete window.__aveor_pw_submit; }} catch (_e) {{ window.__aveor_pw_submit = undefined; }}
+  if (!__submitFn) return;
+  document.addEventListener('submit', function(ev) {{
+    if (!ev || !ev.isTrusted || location.protocol !== 'https:') return;
     const form = ev.target;
     if (!form || !form.querySelector) return;
     const pw = form.querySelector('input[type="password"]');
     if (!pw || !pw.value) return;
     const userField = form.querySelector('input[type="email"],input[type="text"],input[name*="user" i],input[name*="login" i],input[name*="mail" i]');
     const u = userField ? (userField.value || '').trim() : '';
-    if (!u || typeof window.__aveor_pw_submit !== 'function') return;
-    window.__aveor_pw_submit(u, pw.value);
-  }, true);
-})();
+    if (!u) return;
+    __submitFn({tok_js}, u, pw.value);
+  }}, true);
+}})();
 """
         view.page().runJavaScript(hook_js)
 
-    def on_password_submitted_from_page(self, source_page: QWebEnginePage, username: str, password: str):
+    def on_password_submitted_from_page(self, source_page: CefWebPage, username: str, password: str):
         if self.incognito or not hasattr(self, "password_banner") or source_page is None:
             return
         origin_key = normalize_https_origin(source_page.url().toString())
@@ -3008,10 +3081,11 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
         for existing in self.password_mgr.match_origin(canon_origin):
             if existing.get("username") == user and existing.get("password") == pw:
                 return
-        self._pending_pw_origin = canon_origin
-        self.password_banner.show_prompt(dom, user, pw, self.config.theme_mode, self.config.accent_color)
+        self.password_banner.show_prompt(
+            dom, user, pw, self.config.theme_mode, self.config.accent_color, origin=canon_origin
+        )
 
-    def on_password_submitted(self, raw_json: str, source_page: QWebEnginePage):
+    def on_password_submitted(self, raw_json: str, source_page: CefWebPage):
         if self.incognito or not hasattr(self, "password_banner") or source_page is None:
             return
         try:
@@ -3024,8 +3098,7 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
 
     def _save_submitted_password(self, domain: str, username: str, password: str):
         try:
-            origin = getattr(self, "_pending_pw_origin", "")
-            self._pending_pw_origin = ""
+            origin = getattr(self.password_banner, "_origin", "")
             self.password_mgr.add_or_update(domain, username, password, origin=origin)
             self._update_password_button()
             self._show_toast(f"Пароль для {domain} сохранён", "lock")
@@ -3156,11 +3229,12 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
                 ):
                     if win_w is not None:
                         self.nav_row.addWidget(win_w)
+        is_mini = bool(getattr(self, "_mini_player", False))
         for key, widget in btn_map.items():
             if widget is not None:
-                widget.setVisible(key in enabled)
+                widget.setVisible((key in enabled) and not is_mini)
 
-    def _update_nav_buttons(self, view: QWebEngineView):
+    def _update_nav_buttons(self, view: CefWebView):
         history = view.history()
         self.btn_back.setEnabled(history.canGoBack())
         self.btn_forward.setEnabled(history.canGoForward())
@@ -3184,7 +3258,10 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
         self._sync_viewport_chrome_margins()
 
     def _handle_download(self, download):
-        suggested = download.suggestedFileName()
+        raw_name = (download.suggestedFileName() or "download").replace("\\", "/")
+        suggested = Path(raw_name).name.strip(". ") or "download"
+        if suggested in (".", ".."):
+            suggested = "download"
         downloads_dir = str(Path.home() / "Downloads" / suggested)
         path, _ = QFileDialog.getSaveFileName(self, "Сохранить файл", downloads_dir)
         if path:
@@ -3201,41 +3278,112 @@ class BrowserWindow(BrowserSessionsMixin, BrowserTabsMixin, BrowserNavigationMix
 INSTANCE_NAME = "aveor-browser-" + os.environ.get("USERNAME", "user")
 
 
+def _resolve_ipc_target_window(fallback: "BrowserWindow | None" = None) -> "BrowserWindow | None":
+    active = QApplication.activeWindow()
+    if (
+        isinstance(active, BrowserWindow)
+        and not active.incognito
+        and not getattr(active, "_closing", False)
+        and active in _OPEN_WINDOWS
+    ):
+        return active
+    for win in reversed(_OPEN_WINDOWS):
+        if not win.incognito and not getattr(win, "_closing", False):
+            return win
+    if (
+        fallback is not None
+        and not fallback.incognito
+        and not getattr(fallback, "_closing", False)
+        and fallback.isVisible()
+    ):
+        return fallback
+    return None
+
+
+def _drain_detached_workers(timeout_ms: int = 2500) -> None:
+    for w in list(_DETACHED_WORKERS):
+        try:
+            w.requestInterruption()
+            if w.isRunning():
+                w.wait(timeout_ms)
+        except RuntimeError:
+            pass
+        _DETACHED_WORKERS.discard(w)
+
+
 def send_to_running(url: str) -> bool:
     """Передать ссылку уже запущенному браузеру."""
     sock = QLocalSocket()
     sock.connectToServer(INSTANCE_NAME)
-    if not sock.waitForConnected(150):
+    if not sock.waitForConnected(250):
         return False
-    sock.write((url + "\n").encode("utf-8"))
+    payload = ((url or "").strip() + "\n").encode("utf-8")
+    sock.write(payload)
     sock.waitForBytesWritten(800)
+    sock.flush()
     sock.disconnectFromServer()
+    if sock.state() != QLocalSocket.LocalSocketState.UnconnectedState:
+        sock.waitForDisconnected(500)
     return True
 
 
-def listen_for_links(window: "BrowserWindow") -> QLocalServer:
-    server = QLocalServer(window)
+def listen_for_links(window: "BrowserWindow | None" = None) -> QLocalServer:
+    global _LOCAL_SERVER
+    parent = QApplication.instance()
+    server = QLocalServer(parent)
     server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+    _LOCAL_SERVER = server
 
     def accept():
-        sock = server.nextPendingConnection()
+        while True:
+            sock = server.nextPendingConnection()
+            if sock is None:
+                break
 
-        def read():
-            if not sock.canReadLine():
-                return
-            url = bytes(sock.readLine()).decode("utf-8", "ignore").strip()
-            if url:
-                parsed = QUrl.fromUserInput(url)
-                if parsed.isValid() and parsed.scheme().lower() in ("http", "https", "file"):
-                    window.add_new_tab(parsed, label="Вкладка")
-            if window.isMinimized():
-                window.showNormal()
-            window.raise_()
-            window.activateWindow()
+            buf = bytearray()
 
-        sock.readyRead.connect(read)
-        sock.disconnected.connect(sock.deleteLater)
-        read()
+            def _dispatch_line(raw_line: str) -> None:
+                url = raw_line.strip()
+                if len(url) > 8192:
+                    return
+                target = _resolve_ipc_target_window(window)
+                parsed = QUrl.fromUserInput(url) if url else QUrl()
+                valid_url = (
+                    parsed
+                    if url and parsed.isValid() and parsed.scheme().lower() in ("http", "https", "file")
+                    else None
+                )
+                if target is None:
+                    no_sb = getattr(window, "no_sandbox", False) if window is not None else False
+                    target = BrowserWindow(
+                        start_url=valid_url.toString() if valid_url is not None else None,
+                        incognito=False,
+                        no_sandbox=no_sb,
+                    )
+                    target.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+                    target.show()
+                elif valid_url is not None:
+                    target.add_new_tab(valid_url, label="Вкладка")
+                if target.isMinimized():
+                    target.showNormal()
+                target.raise_()
+                target.activateWindow()
+
+            def _consume(flush_all: bool = False, s=sock, b=buf):
+                b.extend(bytes(s.readAll()))
+                while b"\n" in b:
+                    idx = b.index(b"\n")
+                    line = bytes(b[:idx]).decode("utf-8", "ignore")
+                    del b[: idx + 1]
+                    _dispatch_line(line)
+                if flush_all and b:
+                    line = bytes(b).decode("utf-8", "ignore")
+                    b.clear()
+                    _dispatch_line(line)
+
+            sock.readyRead.connect(_consume)
+            sock.disconnected.connect(lambda fn=_consume, s=sock: (fn(flush_all=True), s.deleteLater()))
+            _consume(flush_all=False)
 
     server.newConnection.connect(accept)
     QLocalServer.removeServer(INSTANCE_NAME)
@@ -3299,35 +3447,42 @@ def _parse_startup_args(argv: list[str]) -> tuple[list[str], bool, bool]:
     return cli_args, safe_mode, force_no_sandbox
 
 
+def _parse_incognito_flag(argv: list[str]) -> bool:
+    args = argv[1:]
+    if "--untrusted-args" in args:
+        return "--incognito" in args[: args.index("--untrusted-args")]
+    return "--incognito" in args
+
+
 def main():
+    global _LOCAL_SERVER
     cli_args, safe_mode, force_no_sandbox = _parse_startup_args(sys.argv)
+    incognito_mode = _parse_incognito_flag(sys.argv)
 
     app_config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     pending_marker = app_config.DATA_DIR / ".startup_pending"
-    if pending_marker.exists() and not safe_mode:
+    if not incognito_mode and pending_marker.exists() and not safe_mode:
         safe_mode = True
         _append_startup_log("Detected previous unclean startup; switching to software safe mode.")
 
-    _append_startup_log(f"Startup mode: {'safe mode' if safe_mode else 'normal'}")
+    _append_startup_log(
+        f"Startup mode: {'incognito ' if incognito_mode else ''}{'safe mode' if safe_mode else 'normal'}"
+    )
 
-    is_first = BrowserConfig.is_first_run()
+    is_first = False if incognito_mode else BrowserConfig.is_first_run()
     cfg = BrowserConfig.load()
 
     if safe_mode:
         os.environ["QT_OPENGL"] = "software"
-    if force_no_sandbox:
-        os.environ["QTWEBENGINE_DISABLE_SANDBOX"] = "1"
-
-    os.environ.setdefault(
-        "QTWEBENGINE_CHROMIUM_FLAGS",
-        _build_chromium_flags(cfg, safe_mode=safe_mode, no_sandbox=force_no_sandbox),
-    )
-    QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
 
     app = QApplication(sys.argv[:1])
     app.setApplicationName("Aveor Browser")
-    if send_to_running(cli_args[0] if cli_args else ""):
+    if not incognito_mode and send_to_running(cli_args[0] if cli_args else ""):
         return
+
+    # Delete pending profile directory strictly BEFORE CEF initializes and locks files.
+    if not incognito_mode:
+        apply_pending_profile_reset(PROFILE_DIR, ALLOWED_PROFILE_ROOT)
 
     init_engine(
         PROFILE_DIR,
@@ -3335,6 +3490,7 @@ def main():
         no_sandbox=force_no_sandbox,
         proxy=cfg.proxy if cfg.proxy_enabled else "",
         hardware_acceleration=cfg.hardware_acceleration,
+        incognito=incognito_mode,
     )
     start_message_loop_pump()
 
@@ -3357,24 +3513,31 @@ def main():
     if not app_ico.isNull():
         app.setWindowIcon(app_ico)
     app.setFont(QFont(load_app_font(), cfg.font_size))
-    apply_pending_profile_reset(PROFILE_DIR, ALLOWED_PROFILE_ROOT)
 
-    try:
-        pending_marker.write_text("starting", encoding="utf-8")
-    except OSError:
-        pass
+    if not incognito_mode:
+        try:
+            pending_marker.write_text("starting", encoding="utf-8")
+        except OSError:
+            pass
 
     start_url = cli_args[0] if cli_args else None
     window = BrowserWindow(
         start_url=start_url,
-        first_run=(start_url is None and is_first),
+        incognito=incognito_mode,
+        first_run=(not incognito_mode and start_url is None and is_first),
         no_sandbox=force_no_sandbox,
     )
     window.show()
-    QTimer.singleShot(2500, lambda: pending_marker.unlink(missing_ok=True))
-    listen_for_links(window)
+    if not incognito_mode:
+        QTimer.singleShot(2500, lambda: pending_marker.unlink(missing_ok=True))
+        listen_for_links(window)
     rc = app.exec()
-    pending_marker.unlink(missing_ok=True)
+    if _LOCAL_SERVER is not None:
+        _LOCAL_SERVER.close()
+        _LOCAL_SERVER = None
+    _drain_detached_workers()
+    if not incognito_mode:
+        pending_marker.unlink(missing_ok=True)
     shutdown_engine()
     sys.exit(rc)
 

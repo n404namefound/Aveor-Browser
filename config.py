@@ -1,14 +1,120 @@
 import json
 import os
+import re
+import base64
+import binascii
 import shutil
 import sys
 import tempfile
+import threading
+import urllib.error
+import urllib.request
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 LAST_CONFIG_LOAD_ERROR: str = ""
+_PROXY_LOCK = threading.Lock()
+_RUNTIME_PROXY_ENABLED: bool = False
+_RUNTIME_PROXY: str = ""
+
+
+def set_runtime_proxy(enabled: bool, proxy: str) -> None:
+    """Store active proxy settings in memory for background network helpers."""
+    global _RUNTIME_PROXY_ENABLED, _RUNTIME_PROXY
+    with _PROXY_LOCK:
+        _RUNTIME_PROXY_ENABLED = bool(enabled)
+        _RUNTIME_PROXY = (proxy or "").strip()
+
+
+def get_runtime_proxy() -> str:
+    """Return active proxy URL string when proxy_enabled is True, else empty string."""
+    with _PROXY_LOCK:
+        if not _RUNTIME_PROXY_ENABLED or not _RUNTIME_PROXY:
+            return ""
+        return _RUNTIME_PROXY
+
+
+def urlopen_with_proxy(req_or_url, timeout: float = 8.0):
+    """Open URL with configured proxy (or fail closed if SOCKS is configured for urllib)."""
+    proxy = get_runtime_proxy()
+    if not proxy:
+        return urllib.request.urlopen(req_or_url, timeout=timeout)
+    proxy_url = proxy if "://" in proxy else f"http://{proxy}"
+    scheme = urlsplit(proxy_url).scheme.lower()
+    if scheme not in ("http", "https"):
+        raise urllib.error.URLError(f"Unsupported urllib proxy scheme: {scheme}")
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+    )
+    return opener.open(req_or_url, timeout=timeout)
+_HEX_3_OR_6_RE = re.compile(r"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+_HEX_COLOR_RE = re.compile(r"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+_ALLOWED_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")
+
+
+def _sanitize_hex_color(value: Any, fallback: str = "#d8c8fa", allow_empty: bool = False) -> str:
+    raw = str(value or "").strip()
+    if not raw and allow_empty:
+        return ""
+    if not _HEX_3_OR_6_RE.match(raw):
+        return "" if allow_empty else fallback
+    h = raw[1:]
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    return f"#{h.lower()}"
+
+
+def _sanitize_http_url(value: Any) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() in ("http", "https") and parsed.netloc:
+        return raw
+    return ""
+
+
+_DATA_IMAGE_RE = re.compile(
+    r"^data:image/(png|jpe?g|webp|bmp|gif);base64,([A-Za-z0-9+/=]+)$",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_wallpaper_ref(value: Any) -> str:
+    raw = str(value or "").strip().replace("\r", "").replace("\n", "")
+    if not raw or any(ch in raw for ch in ('"', "`", "{", "}", "<", ">", "(", ")", "\\")):
+        return ""
+    low = raw.lower()
+    if low.startswith("data:image/"):
+        m = _DATA_IMAGE_RE.match(raw)
+        if not m:
+            return ""
+        b64_part = m.group(2)
+        if len(b64_part) > 16 * 1024 * 1024:
+            return ""
+        try:
+            decoded = base64.b64decode(b64_part, validate=True)
+        except (binascii.Error, ValueError):
+            return ""
+        return raw if decoded else ""
+    if ";" in raw or "'" in raw and not low.startswith("file://"):
+        return ""
+    if low.startswith(("http://", "https://")):
+        return raw if _sanitize_http_url(raw) else ""
+    if low.startswith("file://"):
+        try:
+            parsed = urlsplit(raw)
+        except ValueError:
+            return ""
+        path_lower = unquote(parsed.path or "").lower()
+        return raw if path_lower.endswith(_ALLOWED_IMAGE_EXTS) else ""
+    return ""
 
 
 def atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -161,7 +267,6 @@ class BrowserConfig:
             "forward",
             "reload",
             "home",
-            "bookmarks_bar",
             "downloads",
             "extensions",
             "settings",
@@ -228,6 +333,16 @@ class BrowserConfig:
             merged["tab_layout"] = defaults["tab_layout"]
         if merged["theme_mode"] not in ("dark", "light"):
             merged["theme_mode"] = defaults["theme_mode"]
+        merged["accent_color"] = _sanitize_hex_color(
+            merged.get("accent_color"),
+            fallback=defaults["accent_color"],
+            allow_empty=False,
+        )
+        merged["home_url"] = _sanitize_http_url(merged.get("home_url"))
+        merged["side_panel_url"] = _sanitize_http_url(merged.get("side_panel_url"))
+        bg_col_raw = str(merged.get("newtab_bg_color") or "").strip()
+        merged["newtab_bg_color"] = bg_col_raw if _HEX_COLOR_RE.match(bg_col_raw) else ""
+        merged["newtab_bg_image"] = _sanitize_wallpaper_ref(merged.get("newtab_bg_image"))
         if merged["shape_style"] not in ("expressive", "balanced", "sharp"):
             merged["shape_style"] = defaults["shape_style"]
         if merged["density"] not in ("comfortable", "compact"):
@@ -262,11 +377,14 @@ class BrowserConfig:
         if not isinstance(merged["bookmarks"], list):
             merged["bookmarks"] = defaults["bookmarks"]
         else:
-            merged["bookmarks"] = [
-                {"title": str(b.get("title", "")), "url": str(b.get("url", ""))}
-                for b in merged["bookmarks"]
-                if isinstance(b, dict) and isinstance(b.get("url"), str)
-            ]
+            clean_bms: list[dict[str, str]] = []
+            for b in merged["bookmarks"]:
+                if not isinstance(b, dict) or not isinstance(b.get("url"), str):
+                    continue
+                safe_url = _sanitize_http_url(b.get("url"))
+                if safe_url:
+                    clean_bms.append({"title": str(b.get("title", "")), "url": safe_url})
+            merged["bookmarks"] = clean_bms
         if not isinstance(merged["enabled_extensions"], list):
             merged["enabled_extensions"] = defaults["enabled_extensions"]
         else:
@@ -336,10 +454,13 @@ class BrowserConfig:
             merged.update(font_size=12, sidebar_width=220, density="compact", ui_version=3)
         else:
             merged["ui_version"] = 3
-        return cls(**merged)
+        cfg = cls(**merged)
+        set_runtime_proxy(cfg.proxy_enabled, cfg.proxy)
+        return cfg
 
     def save(self, path: Path | None = None) -> None:
         target = path if path is not None else CONFIG_PATH
+        set_runtime_proxy(self.proxy_enabled, self.proxy)
         atomic_write_text(
             target,
             json.dumps(asdict(self), ensure_ascii=False, indent=2),
@@ -374,38 +495,93 @@ def schedule_profile_reset(profile_dir: Path, allowed_root: Path | None = None) 
     """Create a pending profile reset marker inside the allowed project/data root."""
     root = (allowed_root or DATA_DIR).resolve()
     try:
+        if profile_dir.is_symlink():
+            return False
         target = profile_dir.resolve()
     except (OSError, ValueError):
         return False
     if target == root or not target.is_relative_to(root):
         return False
     marker = target.parent / PROFILE_RESET_MARKER_NAME
+    if marker.is_symlink():
+        return False
     try:
         marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(str(target), encoding="utf-8")
+        atomic_write_text(marker, str(target), encoding="utf-8")
         return True
     except OSError:
         return False
 
 
 def apply_pending_profile_reset(profile_dir: Path, allowed_root: Path | None = None) -> bool:
-    """Delete locked profile directory before creating QWebEngineProfile, strictly inside allowed_root."""
+    """Delete profile directory before CEF init, strictly inside allowed_root."""
+    import logging
+    import stat
+
     root = (allowed_root or DATA_DIR).resolve()
     try:
         target = profile_dir.resolve()
     except (OSError, ValueError):
         return False
     marker = target.parent / PROFILE_RESET_MARKER_NAME
+    if marker.is_symlink():
+        try:
+            marker.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
     if not marker.exists():
         return False
-    if target == root or not target.is_relative_to(root):
-        marker.unlink(missing_ok=True)
+    if profile_dir.is_symlink() or target == root or not target.is_relative_to(root):
+        try:
+            marker.unlink(missing_ok=True)
+        except OSError:
+            pass
         return False
+    try:
+        marker_raw = marker.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return False
+    if marker_raw:
+        try:
+            marker_target = Path(marker_raw).resolve()
+        except (OSError, ValueError):
+            marker.unlink(missing_ok=True)
+            return False
+        if marker_target == root or not marker_target.is_relative_to(root) or marker_target != target:
+            try:
+                marker.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+
+    errors: list[tuple[str, BaseException]] = []
+
+    def _handle_rm_error(func, path_str: str, exc_info):
+        try:
+            os.chmod(path_str, stat.S_IWRITE | stat.S_IREAD)
+            func(path_str)
+        except Exception as exc:
+            errors.append((path_str, exc))
+
     if target.exists():
-        shutil.rmtree(target, ignore_errors=True)
-    if not target.exists():
+        try:
+            shutil.rmtree(target, onerror=_handle_rm_error)
+        except OSError as exc:
+            errors.append((str(target), exc))
+    if target.exists() or errors:
+        logging.getLogger("aveor.config").warning(
+            "Pending profile reset incomplete for %s (%d error(s)); keeping marker.",
+            target,
+            len(errors),
+        )
+        return False
+    try:
         marker.unlink(missing_ok=True)
-    return True
+    except OSError as exc:
+        logging.getLogger("aveor.config").warning("Failed to remove profile reset marker %s: %s", marker, exc)
+        return False
+    return not target.exists() and not marker.exists()
 
 
 def save_custom_wallpaper(source: str | Path | bytes, ext: str = ".png") -> str:
@@ -413,15 +589,17 @@ def save_custom_wallpaper(source: str | Path | bytes, ext: str = ".png") -> str:
     wp_dir = DATA_DIR / "wallpapers"
     wp_dir.mkdir(parents=True, exist_ok=True)
     if isinstance(source, (bytes, bytearray)):
-        suffix = ext if str(ext).startswith(".") else f".{ext}"
-        dest = wp_dir / f"custom_wallpaper{suffix.lower()}"
-        dest.write_bytes(bytes(source))
+        suffix = (ext if str(ext).startswith(".") else f".{ext}").lower()
+        if suffix not in _ALLOWED_IMAGE_EXTS:
+            suffix = ".png"
+        dest = wp_dir / f"custom_wallpaper{suffix}"
+        atomic_write_bytes(dest, bytes(source))
         return dest.as_uri()
     src_path = Path(source)
     suffix = src_path.suffix.lower() or ".png"
-    if suffix not in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"):
+    if suffix not in _ALLOWED_IMAGE_EXTS:
         suffix = ".png"
     dest = wp_dir / f"custom_wallpaper{suffix}"
     if src_path.resolve() != dest.resolve():
-        shutil.copy2(src_path, dest)
+        atomic_write_bytes(dest, src_path.read_bytes())
     return dest.as_uri()

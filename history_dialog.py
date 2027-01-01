@@ -24,11 +24,25 @@ class HistoryPageWidget(QWidget):
 
     open_url = Signal(str)
 
-    def __init__(self, history_mgr: HistoryManager, parent=None):
+    def __init__(
+        self,
+        history_mgr: HistoryManager,
+        parent=None,
+        theme_mode: str = "dark",
+        accent_color: str = "#d8c8fa",
+    ):
         super().__init__(parent)
         self.setObjectName("InternalPageHost")
         self.history_mgr = history_mgr
+        self._theme_mode = theme_mode
+        self._accent_color = accent_color
         self._build_ui()
+        self.refresh()
+
+    def set_theme(self, mode: str, accent: str):
+        self._theme_mode = mode
+        self._accent_color = accent
+        apply_m3_scrollbars(self.list_widget, mode, accent)
         self.refresh()
 
     def _build_ui(self):
@@ -107,7 +121,7 @@ class HistoryPageWidget(QWidget):
 
     def _populate(self, query: str):
         self.list_widget.clear()
-        p = build_m3_palette("dark", "#d8c8fa")
+        p = build_m3_palette(self._theme_mode, self._accent_color)
         icon = load_m3_icon("history", p["primary"], 15)
         for entry in self.history_mgr.match(query, limit=200):
             title = str(entry.get("title", "Страница"))[:56]

@@ -1,5 +1,6 @@
 """Встроенный быстрый поисковик Zenit для браузера Aveor."""
 import ast
+from concurrent.futures import ThreadPoolExecutor
 import html
 import json
 import math
@@ -9,6 +10,9 @@ import urllib.request
 import defusedxml.ElementTree as ET
 from typing import Any
 from urllib.parse import quote_plus
+
+import config as app_config
+from theme import build_m3_palette
 
 _TAG_RE = re.compile(r"<[^>]+>")
 _HEX_COLOR_RE = re.compile(r"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
@@ -71,7 +75,7 @@ def try_eval_math(query: str) -> str | None:
     q = query.strip().rstrip("=").strip()
     if not q or len(q) > 80:
         return None
-    normalized = q.replace("×", "*").replace("÷", "/").replace(",", ".")
+    normalized = re.sub(r"(?<=\d),(?=\d)", ".", q).replace("×", "*").replace("÷", "/")
     if not re.search(r"[+\-*/%^()]|\bsqrt\b|\bsin\b|\bcos\b|\blog\b", normalized):
         return None
     if normalized.replace(".", "", 1).isdigit():
@@ -116,7 +120,7 @@ def _fetch_bytes(url: str, timeout: float = 3.0) -> bytes:
         url,
         headers={"User-Agent": "AveorBrowser/1.0 (+https://aveor.local)"},
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with app_config.urlopen_with_proxy(req, timeout=timeout) as resp:
         return resp.read()
 
 
@@ -249,16 +253,36 @@ def fetch_zenit_web_results(query: str) -> dict[str, Any]:
     seen_urls: set[str] = set()
     card: dict[str, str] | None = None
 
-    try:
-        for item in _fetch_bing_rss(q, limit=6):
+    def _safe_bing() -> list[dict[str, str]]:
+        try:
+            return _fetch_bing_rss(q, limit=6)
+        except Exception:
+            return []
+
+    def _safe_ddg() -> dict[str, Any]:
+        try:
+            return _fetch_duckduckgo_ia(q)
+        except Exception:
+            return {}
+
+    def _safe_wiki(lang: str) -> list[dict[str, str]]:
+        try:
+            return _fetch_wikipedia(q, lang=lang, limit=6)
+        except Exception:
+            return []
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f_bing = pool.submit(_safe_bing)
+        f_ddg = pool.submit(_safe_ddg)
+        f_wiki_ru = pool.submit(_safe_wiki, "ru")
+        f_wiki_en = pool.submit(_safe_wiki, "en")
+
+        for item in f_bing.result():
             if item["url"] not in seen_urls:
                 seen_urls.add(item["url"])
                 results.append(item)
-    except Exception:
-        pass
 
-    try:
-        ddg = _fetch_duckduckgo_ia(q)
+        ddg = f_ddg.result()
         if ddg.get("abstract"):
             card = {
                 "title": ddg["heading"] or q,
@@ -270,12 +294,8 @@ def fetch_zenit_web_results(query: str) -> dict[str, Any]:
             if item["url"] not in seen_urls:
                 seen_urls.add(item["url"])
                 results.append(item)
-    except Exception:
-        pass
 
-    for lang in ("ru", "en"):
-        try:
-            wiki = _fetch_wikipedia(q, lang=lang, limit=6)
+        for wiki in (f_wiki_ru.result(), f_wiki_en.result()):
             for item in wiki:
                 if item["url"] not in seen_urls:
                     seen_urls.add(item["url"])
@@ -289,8 +309,6 @@ def fetch_zenit_web_results(query: str) -> dict[str, Any]:
                 }
             if len(results) >= 8:
                 break
-        except Exception:
-            continue
 
     return {"card": card, "results": results[:12]}
 
@@ -414,6 +432,7 @@ def build_zenit_google_page_js(
 ) -> str:
     """Build CSP-safe isolated-world Zenit Search page powered by live Google answers."""
     is_dark = mode != "light"
+    pal = build_m3_palette(mode, accent)
     palette = (
         {
             "bg": "#171719",
@@ -425,8 +444,8 @@ def build_zenit_google_page_js(
             "text": "#f1f0f3",
             "muted": "#bab9c2",
             "accent": accent,
-            "onAccent": "#29203a",
-            "accentSoft": "#343043" if accent.lower() == "#d8c8fa" else "rgba(216,200,250,0.18)",
+            "onAccent": pal["on_primary"],
+            "accentSoft": "#343043" if accent.lower() == "#d8c8fa" else pal["primary_container"],
         }
         if is_dark
         else {
@@ -439,8 +458,8 @@ def build_zenit_google_page_js(
             "text": "#141720",
             "muted": "#52586a",
             "accent": accent,
-            "onAccent": "#ffffff",
-            "accentSoft": "rgba(99,102,241,0.12)",
+            "onAccent": pal["on_primary"],
+            "accentSoft": pal["primary_container"],
         }
     )
     cfg = json.dumps(
@@ -818,7 +837,40 @@ def build_zenit_google_page_js(
       }}
     }}
 
-    for (const h3 of document.querySelectorAll('#rso h3, #search h3')) {{
+    let headings = Array.from(document.querySelectorAll('#rso h3, #search h3, #botstuff h3, main h3'));
+    if (!headings.length) {{
+      headings = Array.from(
+        document.querySelectorAll(
+          '#rso a[href^="http"] [role="heading"], #search a[href^="http"] [role="heading"], main a[href^="http"] [role="heading"], main [role="heading"]'
+        )
+      );
+    }}
+    if (!headings.length) {{
+      const linkBlocks = document.querySelectorAll('#rso a[href^="http"], #search a[href^="http"], main a[href^="http"]');
+      for (const a of linkBlocks) {{
+        try {{
+          const u = new URL(a.href);
+          if (u.hostname.endsWith('google.com') && u.pathname.startsWith('/search')) continue;
+        }} catch (_e) {{ continue; }}
+        const title = cleanNodeText(a);
+        if (!title || title.length < 6 || looksLikeCode(title) || skipHeads.has(title.toLowerCase())) continue;
+        if (seen.has(title + '|' + a.href)) continue;
+        seen.add(title + '|' + a.href);
+        const box = a.closest('.MjjYud, .g, [data-hveid], [data-rpos], article, section') || a.parentElement;
+        const citeEl = box ? box.querySelector('cite') : null;
+        const hostLabel = cleanHostLabel(a.href, cleanNodeText(citeEl));
+        let snip = '';
+        if (box) {{
+          for (const el of box.querySelectorAll('.VwiC3b, [data-sncf], .IsZvec, p, span')) {{
+            const t = cleanNodeText(el);
+            if (t.length > 24 && !t.includes(title) && !looksLikeCode(t)) {{ snip = t.slice(0, 240); break; }}
+          }}
+        }}
+        items.push({{ title, url: a.href, host: hostLabel, snip }});
+        if (items.length >= 16) break;
+      }}
+    }}
+    for (const h3 of headings) {{
       const title = cleanNodeText(h3);
       if (!title || looksLikeCode(title)) continue;
       if (skipHeads.has(title.toLowerCase())) {{
@@ -832,7 +884,7 @@ def build_zenit_google_page_js(
         }}
         continue;
       }}
-      const a = h3.closest('a') || h3.parentElement?.querySelector('a');
+      const a = h3.closest('a') || h3.parentElement?.querySelector('a') || h3.closest('.MjjYud, .g, [data-hveid], article')?.querySelector('a[href^="http"]');
       if (!a || !a.href || !a.href.startsWith('http')) continue;
       if (seen.has(title + '|' + a.href)) continue;
       seen.add(title + '|' + a.href);
@@ -878,11 +930,26 @@ def build_zenit_google_page_js(
     }};
   }}
 
-  function renderZenitPage() {{
+  function renderZenitPage(forceRedraw) {{
     const g = extractGoogleAnswers();
     const forceRaw = !!window.__AVEOR_ZENIT_FORCE_RAW__ || isVisualTab;
     const useCards = !forceRaw && (g.items.length > 0 || document.readyState !== 'complete');
     document.documentElement.setAttribute('data-zenit-cards', useCards ? '1' : '0');
+
+    const sig = JSON.stringify({{
+      q: liveQuery,
+      u: useCards,
+      f: forceRaw,
+      c: g.calcText,
+      s: g.summaryText,
+      p: g.prevUrl,
+      n: g.nextUrl,
+      it: g.items.map(x => [x.title, x.url, x.snip]),
+    }});
+    if (!forceRedraw && window.__AVEOR_ZENIT_RENDER_SIG__ === sig && document.getElementById('aveor-zenit-page')) {{
+      return;
+    }}
+    window.__AVEOR_ZENIT_RENDER_SIG__ = sig;
 
     let page = document.getElementById('aveor-zenit-page');
     if (!page) {{
@@ -955,7 +1022,7 @@ def build_zenit_google_page_js(
       tog.textContent = useCards ? 'Оригинал Google' : 'Вид Zenit';
       tog.onclick = () => {{
         window.__AVEOR_ZENIT_FORCE_RAW__ = !window.__AVEOR_ZENIT_FORCE_RAW__;
-        renderZenitPage();
+        renderZenitPage(true);
       }};
       row.appendChild(tog);
     }}
@@ -1117,22 +1184,27 @@ def build_zenit_google_page_js(
     if (wasFocused) inp.focus();
   }}
 
-  renderZenitPage();
+  renderZenitPage(true);
 
   if (!window.__AVEOR_ZENIT_OBS__) {{
     let deb = null;
     const schedule = () => {{
       if (deb) clearTimeout(deb);
       deb = setTimeout(() => {{
-        renderZenitPage();
+        renderZenitPage(false);
       }}, 140);
     }};
-    const obs = new MutationObserver(() => {{
-      const rso = document.getElementById('rso');
-      if (rso && rso.querySelector('h3')) schedule();
+    const obs = new MutationObserver((mutations) => {{
+      const pageEl = document.getElementById('aveor-zenit-page');
+      const hasExternal = mutations.some((m) => !pageEl || !pageEl.contains(m.target));
+      if (!hasExternal) return;
+      if (document.querySelector('#rso h3, #search h3, main h3, main [role="heading"]') || document.readyState === 'complete') {{
+        schedule();
+      }}
     }});
     obs.observe(document.body, {{ childList: true, subtree: true }});
     window.__AVEOR_ZENIT_OBS__ = obs;
+    setTimeout(schedule, 1200);
   }}
   return true;
 }})();

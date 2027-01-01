@@ -12,12 +12,6 @@ from urllib.parse import parse_qs
 
 from PySide6.QtCore import QEventLoop, QMimeData, Qt, QTimer, QUrl
 from PySide6.QtTest import QTest
-from PySide6.QtWebEngineCore import (
-    QWebEngineCertificateError,
-    QWebEngineLoadingInfo,
-    QWebEnginePage,
-    QWebEnginePermission,
-)
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -29,9 +23,17 @@ import suggestions
 import zenit_search
 from browser import BrowserWindow
 from engine import (
+    CefCertificateError,
+    CefDownloadRequest,
     CefProfileAdapter,
     CefWebPage,
     CefWebView,
+    DownloadState,
+    EngineDestinationType,
+    EngineErrorDomain,
+    EngineLoadStatus,
+    EnginePermission,
+    EngineRenderProcessTerminationStatus,
     init_engine,
     is_engine_initialized,
     start_message_loop_pump,
@@ -387,7 +389,7 @@ class BrowserTests(unittest.TestCase):
 
         perm = MagicMock()
         perm.origin.return_value = QUrl("https://perm-test.example/")
-        perm.permissionType.return_value = QWebEnginePermission.PermissionType.Notifications
+        perm.permissionType.return_value = EnginePermission.PermissionType.Notifications
         w._on_permission_requested(v.page(), perm)
         self.assertFalse(w.permission_banner.isHidden())
         w.permission_banner.btn_allow.click()
@@ -396,7 +398,7 @@ class BrowserTests(unittest.TestCase):
 
         perm2 = MagicMock()
         perm2.origin.return_value = QUrl("https://perm-deny.example/")
-        perm2.permissionType.return_value = QWebEnginePermission.PermissionType.Notifications
+        perm2.permissionType.return_value = EnginePermission.PermissionType.Notifications
         w._on_permission_requested(v.page(), perm2)
         self.assertFalse(w.permission_banner.isHidden())
         w.permission_banner.btn_deny.click()
@@ -411,13 +413,13 @@ class BrowserTests(unittest.TestCase):
 
         # Normal exit must not show crash screen
         w._on_render_process_terminated(
-            QWebEnginePage.RenderProcessTerminationStatus.NormalTerminationStatus, 0, v
+            EngineRenderProcessTerminationStatus.NormalTerminationStatus, 0, v
         )
         self.assertFalse(pane.is_crashed(v))
 
         # Crash exit shows crash screen and reload clears it
         w._on_render_process_terminated(
-            QWebEnginePage.RenderProcessTerminationStatus.CrashedTerminationStatus, 11, v
+            EngineRenderProcessTerminationStatus.CrashedTerminationStatus, 11, v
         )
         self.assertTrue(pane.is_crashed(v))
         pane.pri_crash.btn_reload.click()
@@ -452,7 +454,7 @@ class BrowserTests(unittest.TestCase):
         cert_main.isOverridable.return_value = True
         cert_main.url.return_value = QUrl("https://bad-cert.example/")
         cert_main.description.return_value = "Недоверенный сертификат"
-        cert_main.type.return_value = QWebEngineCertificateError.Type.CertificateAuthorityInvalid
+        cert_main.type.return_value = CefCertificateError.Type.CertificateAuthorityInvalid
         w._on_certificate_error(cert_main, v)
         cert_main.defer.assert_called_once()
         cert_main.acceptCertificate.assert_not_called()
@@ -761,8 +763,10 @@ class BrowserTests(unittest.TestCase):
         dt_win = w._devtools_windows[0]
         from widgets import build_devtools_theme_js
         dt_js = build_devtools_theme_js("dark", "#d8c8fa")
+        dt_pal = build_m3_palette("dark", "#d8c8fa")
         self.assertIn("--sys-color-cdt-base-container", dt_js)
-        self.assertIn("#171719", dt_js)
+        self.assertIn(dt_pal["surface"], dt_js)
+        self.assertIn(dt_pal["primary"], dt_js)
         w._dock_devtools_window(dt_win)
         APP.processEvents()
         self.assertFalse(w.devtools_panel.isHidden())
@@ -1149,7 +1153,7 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(BrowserWindow._extract_sorry_query(sorry_url), "aveor test")
 
         fake_429 = MagicMock()
-        fake_429.errorDomain.return_value = QWebEngineLoadingInfo.ErrorDomain.HttpStatusCodeDomain
+        fake_429.errorDomain.return_value = EngineErrorDomain.HttpStatusCodeDomain
         fake_429.errorCode.return_value = 429
         t_429, _, is_cert_429 = BrowserWindow._describe_loading_error(fake_429)
         self.assertIn("429", t_429)
@@ -1177,10 +1181,10 @@ class BrowserTests(unittest.TestCase):
         captured: list[QUrl] = []
         with patch.object(v, "setUrl", side_effect=lambda u: captured.append(QUrl(u))):
             info1 = MagicMock()
-            info1.status.return_value = QWebEngineLoadingInfo.LoadStatus.LoadFailedStatus
+            info1.status.return_value = EngineLoadStatus.LoadFailedStatus
             info1.url.return_value = sorry_url
             info1.isDownload.return_value = False
-            info1.errorDomain.return_value = QWebEngineLoadingInfo.ErrorDomain.HttpStatusCodeDomain
+            info1.errorDomain.return_value = EngineErrorDomain.HttpStatusCodeDomain
             info1.errorCode.return_value = 429
             info1.errorString.return_value = "HTTP 429"
             w._on_loading_changed(info1, v)
@@ -1189,10 +1193,10 @@ class BrowserTests(unittest.TestCase):
             self.assertEqual(captured[0].host(), "duckduckgo.com")
 
             info2 = MagicMock()
-            info2.status.return_value = QWebEngineLoadingInfo.LoadStatus.LoadFailedStatus
+            info2.status.return_value = EngineLoadStatus.LoadFailedStatus
             info2.url.return_value = captured[0]
             info2.isDownload.return_value = False
-            info2.errorDomain.return_value = QWebEngineLoadingInfo.ErrorDomain.ConnectionErrorDomain
+            info2.errorDomain.return_value = EngineErrorDomain.ConnectionErrorDomain
             info2.errorCode.return_value = -106
             info2.errorString.return_value = "ERR_INTERNET_DISCONNECTED"
             w._on_loading_changed(info2, v)
@@ -1298,7 +1302,7 @@ class BrowserTests(unittest.TestCase):
         w.config.permission_defaults["notifications"] = "deny"
         perm = MagicMock()
         perm.isValid.return_value = True
-        perm.permissionType.return_value = QWebEnginePermission.PermissionType.Notifications
+        perm.permissionType.return_value = EnginePermission.PermissionType.Notifications
         w._on_permission_requested(v.page(), perm)
         perm.deny.assert_called_once()
         self.assertTrue(w.permission_banner.isHidden())
@@ -2011,6 +2015,1445 @@ class BrowserTests(unittest.TestCase):
         toast.show_toast("Saved", "sparkles", "dark", "#d8c8fa", duration_ms=100, action_text="Undo")
         self.assertTrue(toast.btn_action.isVisible())
         toast.close()
+
+    def test_code_review_fixes(self):
+        import time
+        import zipfile
+        import security_data
+        from engine.cef_backend import _CefClientHandler, _NewWindowRequest
+        from settings_dialog import SettingsPageWidget
+
+        td = Path(self._tmp.name)
+
+        def _wait_until(pred, timeout_ms: int = 2000) -> bool:
+            deadline = time.monotonic() + timeout_ms / 1000.0
+            while time.monotonic() < deadline:
+                APP.processEvents()
+                if pred():
+                    return True
+                QTest.qWait(20)
+            APP.processEvents()
+            return bool(pred())
+
+        # 1) profile.downloadRequested wiring + non-HTTP(S) download rejection
+        w = BrowserWindow("about:blank")
+        dl = CefDownloadRequest("file:///etc/passwd", "passwd.txt")
+        with patch.object(
+            browser.QFileDialog,
+            "getSaveFileName",
+            return_value=(str(td / "passwd.txt"), "All (*)"),
+        ):
+            w.profile.downloadRequested.emit(dl)
+        self.assertTrue(_wait_until(lambda: dl._state == DownloadState.DownloadInterrupted))
+        self.assertFalse((td / "passwd.txt").exists())
+
+        # 2) _NewWindowRequest.destination() works with domain popups='allow'
+        v = w.current_view()
+        w.domain_rules.set_rule("popup-ok.example", {"popups": "allow"})
+        before_tabs = w.stack.count()
+        req = _NewWindowRequest(
+            QUrl("https://popup-ok.example/child"),
+            v,
+            destination=EngineDestinationType.InNewTab,
+            user_initiated=False,
+        )
+        with patch.object(v, "url", return_value=QUrl("https://popup-ok.example/parent")):
+            w._on_new_window_requested(req, v)
+        self.assertEqual(w.stack.count(), before_tabs + 1)
+
+        # 3) __aveor_js_res / OnConsoleMessage token verification blocks spoofed results
+        js_results = []
+        v.page()._js_callbacks["42"] = lambda res: js_results.append(res)
+        handler = _CefClientHandler(v)
+        handler.OnConsoleMessage(message='__AVEOR_JS_RES__:wrong-token:42:"pwn"')
+        APP.processEvents()
+        self.assertEqual(js_results, [])
+        self.assertIn("42", v.page()._js_callbacks)
+        handler.OnConsoleMessage(message=f'__AVEOR_JS_RES__:{v.page()._js_token}:42:"ok"')
+        self.assertTrue(_wait_until(lambda: js_results == ["ok"]))
+        self.assertNotIn("42", v.page()._js_callbacks)
+
+        # 4) Closing sole tab of non-default workspace stays in that workspace
+        w.switch_workspace("Работа")
+        self.assertEqual(w.current_workspace, "Работа")
+        w.close_tab(w.stack.currentIndex())
+        self.assertEqual(w.current_workspace, "Работа")
+        ws_tabs = w._workspace_tab_indices("Работа")
+        self.assertEqual(len(ws_tabs), 1)
+
+        # 5) _collect_session_snapshot maps active_index accurately when blank tabs are skipped
+        w_sess = BrowserWindow("about:blank")
+        w_sess.add_new_tab(QUrl("about:blank"), label="Blank2", switch=False)
+        w_sess.add_new_tab(QUrl("https://keep-active.example/"), label="Keep", switch=True)
+        self.assertEqual(w_sess.stack.currentIndex(), 2)
+        snap = w_sess._collect_session_snapshot()
+        self.assertEqual(len(snap["tabs"]), 1)
+        self.assertEqual(snap["tabs"][0]["url"], "https://keep-active.example/")
+        self.assertEqual(snap["active_index"], 0)
+        w_sess.close()
+
+        # 6) Incognito cookie isolation & side panel profile binding
+        w_inc = BrowserWindow("about:blank", incognito=True)
+        self.assertTrue(w_inc.profile.isOffTheRecord())
+        self.assertIs(w_inc.side_drawer.panel_web.page().profile(), w_inc.profile)
+        inc_handler = _CefClientHandler(w_inc.current_view())
+        self.assertFalse(inc_handler.CanSendCookie())
+        self.assertFalse(inc_handler.CanSaveCookie())
+        self.assertTrue(handler.CanSendCookie())
+        self.assertTrue(handler.CanSaveCookie())
+        w_inc.close()
+
+        # 7) Config sanitization & safe wallpaper extension
+        sane = BrowserConfig.sanitize_raw(
+            {
+                "accent_color": "red; background:url(x)",
+                "home_url": "javascript:alert(1)",
+                "side_panel_url": "data:text/html,<script>1</script>",
+                "newtab_bg_color": "invalid",
+                "newtab_bg_image": "file:///C:/secret.txt",
+                "bookmarks": [
+                    {"title": "Bad", "url": "javascript:alert(1)"},
+                    {"title": "Good", "url": "https://example.com"},
+                ],
+            }
+        )
+        self.assertEqual(sane["accent_color"], BrowserConfig().accent_color)
+        self.assertEqual(sane["home_url"], "")
+        self.assertEqual(sane["side_panel_url"], BrowserConfig().side_panel_url)
+        self.assertEqual(sane["newtab_bg_color"], "")
+        self.assertEqual(sane["newtab_bg_image"], "")
+        self.assertEqual(len(sane["bookmarks"]), 1)
+        self.assertEqual(sane["bookmarks"][0]["url"], "https://example.com")
+
+        wp_uri = config.save_custom_wallpaper(b"fake-img", ".exe")
+        self.assertTrue(wp_uri.endswith(".png"))
+
+        # 8) PasswordManager URL normalization, import count, & atomic backup rollback
+        pm = security_data.PasswordManager()
+        entry = pm.add_or_update("https://www.sub.example.com:8443/login", "alice", "pw1")
+        self.assertEqual(entry["domain"], "sub.example.com")
+        self.assertEqual(entry["origin"], "https://sub.example.com:8443")
+        self.assertEqual(len(pm.match_origin("https://www.sub.example.com:8443/account")), 1)
+        added = pm.import_entries(
+            [
+                {
+                    "domain": "sub.example.com",
+                    "origin": "https://sub.example.com:8443",
+                    "username": "alice",
+                    "password": "pw1",
+                }
+            ],
+            replace_existing=False,
+        )
+        self.assertEqual(added, 0)
+
+        dr_path = td / "domain_rules.json"
+        dr_path.write_text('{"before.example": {"zoom": 1.2}}', encoding="utf-8")
+        sync_pkg = td / "pw_only.aveor"
+        security_data.export_sync_bundle(sync_pkg, "good-secret")
+        atomic_zip = td / "atomic_test.zip"
+        with zipfile.ZipFile(atomic_zip, "w") as zf:
+            zf.writestr("domain_rules.json", '{"after.example": {"zoom": 0.9}}')
+            zf.writestr("passwords.aveor", sync_pkg.read_bytes())
+        with self.assertRaises(ValueError):
+            security_data.restore_profile_backup_zip(atomic_zip, password="wrong-secret")
+        self.assertIn("before.example", dr_path.read_text(encoding="utf-8"))
+
+        # 9) Zenit pow(2, 3) math evaluation & SettingsPageWidget._install_extension safety
+        self.assertEqual(zenit_search.try_eval_math("pow(2, 3)"), "8")
+        self.assertEqual(zenit_search.try_eval_math("3,5 * 2"), "7")
+
+        ext_dir_missing = td / "fresh_extensions"
+        em = extensions.ExtensionManager(w.profile, extensions_dir=ext_dir_missing)
+        spw = SettingsPageWidget(w.config, em)
+        blocked_src = td / "adblock_lite.js"
+        blocked_src.write_text("alert(1);", encoding="utf-8")
+        good_src = td / "custom_user_helper.js"
+        good_src.write_text("console.log('ok');", encoding="utf-8")
+        with patch("settings_dialog.QMessageBox.warning") as mock_warn:
+            with patch("settings_dialog.QFileDialog.getOpenFileName", return_value=(str(blocked_src), "")):
+                spw._install_extension()
+            mock_warn.assert_called_once()
+        self.assertFalse((ext_dir_missing / "adblock_lite.js").exists())
+        with patch("settings_dialog.QFileDialog.getOpenFileName", return_value=(str(good_src), "")):
+            spw._install_extension()
+        self.assertTrue((ext_dir_missing / "custom_user_helper.js").exists())
+        spw.cleanup()
+        spw.deleteLater()
+        w.close()
+
+    def test_priority1_security_and_isolation(self):
+        import subprocess
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import power_tools
+        import security_data
+        from engine.cef_backend import _CefClientHandler, build_cef_init_settings
+        from settings_dialog import SettingsPageWidget
+
+        td = Path(self._tmp.name)
+
+        # 1) Profile reset path validation, error handling, and order before init_engine
+        outside_dir = Path(tempfile.gettempdir()) / "aveor_should_never_delete"
+        marker_in_td = td / config.PROFILE_RESET_MARKER_NAME
+        marker_in_td.write_text(str(outside_dir), encoding="utf-8")
+        self.assertFalse(apply_pending_profile_reset(td / "profile_data", allowed_root=td))
+        self.assertFalse(marker_in_td.exists())
+
+        prof_dir = td / "locked_prof"
+        (prof_dir / "Cache").mkdir(parents=True, exist_ok=True)
+        locked_file = prof_dir / "Cache" / "data_0"
+        locked_file.write_text("locked", encoding="utf-8")
+        self.assertTrue(config.schedule_profile_reset(prof_dir, allowed_root=td))
+        with patch("config.shutil.rmtree", side_effect=PermissionError("locked by Chromium")):
+            self.assertFalse(apply_pending_profile_reset(prof_dir, allowed_root=td))
+        self.assertTrue(prof_dir.exists())
+        self.assertTrue((prof_dir.parent / config.PROFILE_RESET_MARKER_NAME).exists())
+        self.assertTrue(apply_pending_profile_reset(prof_dir, allowed_root=td))
+        self.assertFalse(prof_dir.exists())
+        self.assertFalse((prof_dir.parent / config.PROFILE_RESET_MARKER_NAME).exists())
+
+        call_order: list[str] = []
+        fake_cfg = config.BrowserConfig()
+        with (
+            patch.object(browser, "apply_pending_profile_reset", side_effect=lambda *a, **k: call_order.append("reset") or True),
+            patch.object(browser, "init_engine", side_effect=lambda *a, **k: call_order.append("init")),
+            patch.object(browser, "start_message_loop_pump"),
+            patch.object(browser, "send_to_running", return_value=False),
+            patch.object(browser, "listen_for_links"),
+            patch.object(browser, "shutdown_engine"),
+            patch.object(browser, "BrowserConfig") as mock_bcfg,
+            patch.object(browser, "QApplication", return_value=APP),
+            patch.object(APP, "exec", return_value=0),
+            patch.object(browser, "BrowserWindow") as mock_bw,
+            patch.object(sys, "argv", ["Aveor.exe"]),
+            patch.object(sys, "exit", side_effect=SystemExit(0)),
+        ):
+            mock_bcfg.is_first_run.return_value = False
+            mock_bcfg.load.return_value = fake_cfg
+            mock_bw.return_value = MagicMock()
+            with self.assertRaises(SystemExit):
+                browser.main()
+        self.assertGreaterEqual(len(call_order), 2)
+        self.assertEqual(call_order[:2], ["reset", "init"])
+
+        # 2) Real CEF JS isolation: no __aveor_js_res global, iframe has no __aveor_pw_submit,
+        #    one-time per-call nonces, remote __AVEOR_NAV__ blocked, navigation clears callbacks
+        class _IsoHandler(BaseHTTPRequestHandler):
+            timeout = 1.0
+
+            def do_GET(self):
+                if self.path == "/child":
+                    body = (
+                        b"<html><body><script>"
+                        b"window.__childHasPw = typeof window.__aveor_pw_submit;"
+                        b"window.__childHasRes = typeof window.__aveor_js_res;"
+                        b"</script>child</body></html>"
+                    )
+                else:
+                    body = (
+                        b"<html><head><title>IsoPage</title></head><body>"
+                        b"<iframe id='sub' src='/child'></iframe>"
+                        b"<script>"
+                        b"window.__mainHasRes = typeof window.__aveor_js_res;"
+                        b"console.info('__AVEOR_NAV__:aveor://settings');"
+                        b"</script></body></html>"
+                    )
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _IsoHandler)
+        srv.daemon_threads = True
+        port = srv.server_port
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            w = BrowserWindow("about:blank")
+            w.show()
+            v = w.current_view()
+            nav_spoofed = []
+            v.page().consoleActionMessage.connect(lambda m: nav_spoofed.append(m))
+
+            lp = QEventLoop()
+            v.loadFinished.connect(lambda _ok: lp.quit() if f":{port}/" in v.url().toString() else None)
+            v.setUrl(QUrl(f"http://127.0.0.1:{port}/"))
+            QTimer.singleShot(5000, lp.quit)
+            lp.exec()
+
+            js_out = []
+            lp2 = QEventLoop()
+            v.page().runJavaScript(
+                "(function(){var f=document.getElementById('sub');return window.__mainHasRes + '|' + (f && f.contentWindow ? f.contentWindow.__childHasPw + '|' + f.contentWindow.__childHasRes : 'none');})()",
+                lambda val: (js_out.append(val), lp2.quit()),
+            )
+            QTimer.singleShot(4000, lp2.quit)
+            lp2.exec()
+            self.assertEqual(js_out, ["undefined|undefined|undefined"])
+            self.assertEqual(nav_spoofed, [])
+
+            # Per-call nonce does NOT accept static _js_token and clears on navigation
+            v.page().runJavaScript("1 + 1", lambda _r: None)
+            rid = str(v.page()._js_seq)
+            self.assertFalse(v.page()._verify_js_token(rid, v.page()._js_token))
+            pending_nav = []
+            v.page()._js_callbacks["999"] = lambda val: pending_nav.append(val)
+            v.load(QUrl("about:blank"))
+            self.assertEqual(v.page()._js_callbacks, {})
+            self.assertEqual(pending_nav, [None])
+
+            # __aveor_pw_submit binding ignores HTTP pages and wrong tokens
+            pw_emitted = []
+            v.page().passwordSubmitted.connect(lambda u, p: pw_emitted.append((u, p)))
+            self.assertEqual(v.page().arm_password_helper(), "")
+            v.page()._handle_native_pw_submit("wrong-tok", "alice", "secret")
+            APP.processEvents()
+            self.assertEqual(pw_emitted, [])
+            w.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 3) Incognito settings & subprocess isolation + in-process fallback hardening
+        inc_settings, inc_switches = build_cef_init_settings(td / "profile_data", incognito=True)
+        self.assertTrue(inc_settings["root_cache_path"])
+        self.assertNotEqual(
+            Path(str(inc_settings["root_cache_path"])).resolve(),
+            (td / "profile_data").resolve(),
+        )
+        self.assertEqual(inc_settings["cache_path"], "")
+        self.assertFalse(inc_settings["persist_session_cookies"])
+        self.assertIn("incognito", inc_switches)
+        self.assertFalse(browser._parse_incognito_flag(["Aveor.exe", "--untrusted-args", "--incognito"]))
+        self.assertTrue(browser._parse_incognito_flag(["Aveor.exe", "--incognito"]))
+
+        # Verify real CEF incognito subprocess writes zero persistent files to cache_dir
+        inc_probe_dir = td / "incognito_zero_disk_probe"
+        inc_probe_dir.mkdir(parents=True, exist_ok=True)
+        probe_script = (
+            "from pathlib import Path\n"
+            "from engine.cef_backend import init_engine, is_engine_incognito, process_engine_events, shutdown_engine\n"
+            "import sys, time\n"
+            "init_engine(Path(sys.argv[1]), no_sandbox=True, incognito=True)\n"
+            "assert is_engine_incognito()\n"
+            "for _ in range(10): process_engine_events(); time.sleep(0.02)\n"
+            "shutdown_engine()\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", probe_script, str(inc_probe_dir)],
+            cwd=str(Path(__file__).resolve().parent),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertEqual(list(inc_probe_dir.iterdir()), [])
+
+        w_norm = BrowserWindow("about:blank")
+        with patch("browser.subprocess.Popen") as mock_popen:
+            w_norm._open_new_window(incognito=True)
+            mock_popen.assert_called_once()
+            cmd_used = mock_popen.call_args.args[0]
+            self.assertIn("--incognito", cmd_used)
+
+        w_inc = BrowserWindow("about:blank", incognito=True)
+        inc_handler = _CefClientHandler(w_inc.current_view())
+        fake_req = MagicMock()
+        fake_req.GetUrl.return_value = "https://example.com/resource"
+        fake_req.GetFirstPartyForCookies.return_value = "https://example.com/"
+        fake_req.GetHeaderMap.return_value = {"Cookie": "session=abc", "Accept": "text/html"}
+        fake_req.GetFlags.return_value = 0
+        inc_handler.OnBeforeResourceLoad(request=fake_req)
+        fake_req.SetHeaderMap.assert_called_once_with({"Accept": "text/html"})
+        self.assertTrue(fake_req.SetFlags.called)
+        w_inc.close()
+
+        # 4) Shared managers synchronize across BrowserWindow instances and SettingsPageWidget
+        w_norm2 = BrowserWindow("about:blank")
+        em2 = extensions.ExtensionManager(w_norm.profile)
+        spw2 = SettingsPageWidget(w_norm.config, em2)
+        self.assertIs(w_norm.password_mgr, w_norm2.password_mgr)
+        self.assertIs(w_norm.password_mgr, spw2.password_mgr)
+        self.assertIs(w_norm.domain_rules, spw2.domain_rules)
+        self.assertIs(w_norm.stats_mgr, spw2.stats_mgr)
+        self.assertIs(w_norm.history_mgr, w_norm2.history_mgr)
+
+        w_norm.password_mgr.add_or_update("site1.example", "u1", "p1")
+        spw2.password_mgr.add_or_update("site2.example", "u2", "p2")
+        reloaded_pw = security_data.PasswordManager()
+        self.assertEqual({e["domain"] for e in reloaded_pw.list_all()}, {"site1.example", "site2.example"})
+
+        w_norm.stats_mgr.record_page("example.org")
+        spw2._reset_stats()
+        w_norm2.close()
+        reloaded_stats = power_tools.StatsManager()
+        self.assertEqual(reloaded_stats.data["pages_loaded"], 0)
+        self.assertEqual(reloaded_stats.data["launches"], 0)
+
+        spw2.cleanup()
+        spw2.deleteLater()
+        w_norm.close()
+
+    def test_priority2_cef_integration(self):
+        import threading
+        import time
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from PySide6.QtCore import QBuffer, QIODevice
+        from PySide6.QtGui import QColor, QPixmap
+        from engine.cef_backend import _VIEWS_BY_BROWSER_ID, _on_global_certificate_error, _record_request_context
+        from settings_dialog import SettingsPageWidget
+
+        td = Path(self._tmp.name)
+
+        def _wait_until(pred, timeout_ms: int = 4000) -> bool:
+            deadline = time.monotonic() + timeout_ms / 1000.0
+            while time.monotonic() < deadline:
+                APP.processEvents()
+                if pred():
+                    return True
+                QTest.qWait(20)
+            APP.processEvents()
+            return bool(pred())
+
+        # Generate real 16x16 PNG bytes for real CEF favicon fetch test
+        pm = QPixmap(16, 16)
+        pm.fill(QColor("#7f5af0"))
+        qbuf = QBuffer()
+        qbuf.open(QIODevice.OpenModeFlag.WriteOnly)
+        pm.save(qbuf, "PNG")
+        png_bytes = bytes(qbuf.data())
+        qbuf.close()
+
+        # 1) Download filename path-traversal sanitization
+        bad_dl = CefDownloadRequest("https://example.com/a/../../evil.exe", suggested_name="../../evil.exe")
+        self.assertEqual(bad_dl.suggestedFileName(), "evil.exe")
+        bad_dl.setDownloadDirectory(str(td / "dl_dir"))
+        bad_dl.setDownloadFileName("../../escape.txt")
+        safe_target = bad_dl._resolve_safe_target()
+        self.assertIsNotNone(safe_target)
+        self.assertEqual(safe_target.parent, (td / "dl_dir").resolve())
+        self.assertEqual(safe_target.name, "escape.txt")
+
+        class _Stage2Handler(BaseHTTPRequestHandler):
+            timeout = 2.0
+
+            def do_GET(self):
+                if self.path == "/login":
+                    self.send_response(200)
+                    self.send_header("Set-Cookie", "aveor_dl_auth=secret123; Path=/")
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(
+                        b"<html><head><title>Login</title><link rel='icon' href='/fav.png'></head>"
+                        b"<body>Logged In <video id='v1'></video></body></html>"
+                    )
+                elif self.path == "/fav.png":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(png_bytes)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(png_bytes)
+                elif self.path == "/protected.bin":
+                    cookie = self.headers.get("Cookie", "")
+                    if "aveor_dl_auth=secret123" not in cookie:
+                        self.send_response(403)
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        self.wfile.write(b"forbidden")
+                        return
+                    payload = b"AUTH_OK_" * 200
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Disposition", 'attachment; filename="../secret_payload.bin"')
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(payload)
+                elif self.path == "/slow":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", "100000")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    try:
+                        self.wfile.write(b"A" * 1024)
+                        self.wfile.flush()
+                        time.sleep(0.35)
+                        self.wfile.write(b"B" * 1024)
+                    except OSError:
+                        pass
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Security-Policy", "require-trusted-types-for 'script'")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(b"<html><body>Hello World</body></html>")
+
+            def log_message(self, *args):
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _Stage2Handler)
+        srv.daemon_threads = True
+        port = srv.server_port
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            w = BrowserWindow("about:blank")
+            w.show()
+            v = w.current_view()
+
+            icons_got = []
+            v.iconChanged.connect(lambda ic: icons_got.append(ic) if not ic.isNull() else None)
+
+            lp = QEventLoop()
+            v.loadFinished.connect(lambda _ok: lp.quit() if f":{port}/login" in v.url().toString() else None)
+            v.setUrl(QUrl(f"http://127.0.0.1:{port}/login"))
+            QTimer.singleShot(5000, lp.quit)
+            lp.exec()
+
+            # Real CEF iconChanged emitted from /fav.png via cef.WebRequest
+            self.assertTrue(_wait_until(lambda: len(icons_got) > 0, timeout_ms=4000))
+
+            # Real CEF cookie-authenticated download via cef.WebRequest
+            dl_dir = td / "dl_dir"
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            auth_states = []
+            progress_hits = []
+            dl_auth = CefDownloadRequest(f"http://127.0.0.1:{port}/protected.bin", "protected.bin", incognito=False)
+            dl_auth.receivedBytesChanged.connect(lambda: progress_hits.append(dl_auth.receivedBytes()))
+            dl_auth.stateChanged.connect(lambda st: auth_states.append(st))
+            dl_auth.setDownloadDirectory(str(dl_dir))
+            dl_auth.accept()
+            self.assertTrue(_wait_until(lambda: DownloadState.DownloadCompleted in auth_states, timeout_ms=5000))
+            self.assertEqual((dl_dir / "protected.bin").read_bytes(), b"AUTH_OK_" * 200)
+            self.assertTrue(progress_hits)
+
+            # Incognito download must NOT send stored cookies (server returns 403 -> Interrupted)
+            inc_states = []
+            dl_inc = CefDownloadRequest(f"http://127.0.0.1:{port}/protected.bin", "protected_inc.bin", incognito=True)
+            dl_inc.stateChanged.connect(lambda st: inc_states.append(st))
+            dl_inc.setDownloadDirectory(str(dl_dir))
+            dl_inc.accept()
+            self.assertTrue(_wait_until(lambda: DownloadState.DownloadInterrupted in inc_states, timeout_ms=5000))
+            self.assertIn("403", dl_inc.errorString())
+            self.assertFalse((dl_dir / "protected_inc.bin").exists())
+
+            # Cancel works on live CEF WebRequest download
+            cancel_states = []
+            dl_cancel = CefDownloadRequest(f"http://127.0.0.1:{port}/slow", "slow.bin", incognito=False)
+            dl_cancel.stateChanged.connect(lambda st: cancel_states.append(st))
+            dl_cancel.setDownloadDirectory(str(dl_dir))
+            dl_cancel.accept()
+            dl_cancel.cancel()
+            self.assertTrue(_wait_until(lambda: DownloadState.DownloadCancelled in cancel_states, timeout_ms=3000))
+            self.assertFalse((dl_dir / "slow.bin").exists())
+
+            # Browser navigation to attachment triggers ERR_ABORTED probe -> profile.downloadRequested
+            detected_dls = []
+            w.profile.downloadRequested.disconnect()
+            w.profile.downloadRequested.connect(lambda req: detected_dls.append(req))
+            v.setUrl(QUrl(f"http://127.0.0.1:{port}/protected.bin"))
+            self.assertTrue(_wait_until(lambda: len(detected_dls) >= 1, timeout_ms=5000))
+            self.assertEqual(detected_dls[0].suggestedFileName(), "secret_payload.bin")
+
+            # Multi-statement JS without eval() + Trusted Types CSP page + findText + setAudioMuted
+            lp_csp = QEventLoop()
+            v.loadFinished.connect(lambda _ok: lp_csp.quit() if f":{port}/csp" in v.url().toString() else None)
+            v.setUrl(QUrl(f"http://127.0.0.1:{port}/csp"))
+            QTimer.singleShot(5000, lp_csp.quit)
+            lp_csp.exec()
+
+            multi_res = []
+            lp_m = QEventLoop()
+            v.page().runJavaScript(
+                "const a = 15;\nconst b = 27;\nlet acc = 0;\nfor (let i = 0; i < 2; i++) { acc += a + b; }\nacc",
+                lambda res: (multi_res.append(res), lp_m.quit()),
+            )
+            QTimer.singleShot(4000, lp_m.quit)
+            lp_m.exec()
+            self.assertEqual(multi_res, [84])
+
+            find_miss = []
+            find_hit = []
+            lp_f = QEventLoop()
+            v.findText("MISSING_TEXT_999", 0, lambda ok: (find_miss.append(ok), lp_f.quit()))
+            QTimer.singleShot(3000, lp_f.quit)
+            lp_f.exec()
+            self.assertEqual(find_miss, [False])
+
+            lp_f2 = QEventLoop()
+            v.findText("Hello World", 0, lambda ok: (find_hit.append(ok), lp_f2.quit()))
+            QTimer.singleShot(3000, lp_f2.quit)
+            lp_f2.exec()
+            self.assertEqual(find_hit, [True])
+
+            v.page().setAudioMuted(True)
+            mute_dyn = []
+            lp_mu = QEventLoop()
+            v.page().runJavaScript(
+                "const vid = document.createElement('video');\n"
+                "document.body.appendChild(vid);\n"
+                "new Promise(r => setTimeout(() => r(vid.muted), 40))",
+                lambda res: lp_mu.quit(),
+            )
+            # Check synchronous existing media + MutationObserver after tick
+            QTimer.singleShot(80, lp_mu.quit)
+            lp_mu.exec()
+            lp_mu2 = QEventLoop()
+            v.page().runJavaScript(
+                "document.querySelector('video').muted",
+                lambda res: (mute_dyn.append(res), lp_mu2.quit()),
+            )
+            QTimer.singleShot(3000, lp_mu2.quit)
+            lp_mu2.exec()
+            self.assertEqual(mute_dyn, [True])
+
+            # setHtml honors baseUrl
+            lp_html = QEventLoop()
+            v.loadFinished.connect(lambda _ok: lp_html.quit() if v.url().toString().startswith("data:text/html") else None)
+            v.setHtml("<html><head></head><body>BaseTest</body></html>", baseUrl=QUrl("https://base-test.example/app/"))
+            QTimer.singleShot(4000, lp_html.quit)
+            lp_html.exec()
+            base_res = []
+            lp_br = QEventLoop()
+            v.page().runJavaScript("document.baseURI", lambda res: (base_res.append(res), lp_br.quit()))
+            QTimer.singleShot(3000, lp_br.quit)
+            lp_br.exec()
+            self.assertEqual(base_res, ["https://base-test.example/app/"])
+
+            # Certificate matching routes via browser_id (not just URL string) and returns True
+            v2 = w.add_new_tab(QUrl(f"http://127.0.0.1:{port}/csp"), switch=False)
+            self.assertTrue(_wait_until(lambda: v2._cef_browser is not None, timeout_ms=4000))
+            bid2 = v2._cef_browser.GetIdentifier()
+            self.assertIn(bid2, _VIEWS_BY_BROWSER_ID)
+            v2_certs = []
+            v2.page().certificateError.connect(lambda e: (v2_certs.append(e), e.rejectCertificate()))
+            _record_request_context("https://shared-cert.example/sub", bid2, False)
+            cb = MagicMock()
+            handled = _on_global_certificate_error(-200, "https://shared-cert.example/sub", callback=cb)
+            self.assertTrue(handled)
+            cb.Cancel.assert_called_once()
+            self.assertEqual(len(v2_certs), 1)
+            self.assertFalse(v2_certs[0].isMainFrame())
+
+            # Unsupported permissions UI explicitly disabled & honest
+            em = extensions.ExtensionManager(w.profile)
+            spw = SettingsPageWidget(w.config, em)
+            self.assertFalse(w.profile.supports_site_permissions())
+            self.assertFalse(spw._perm_default_combos["camera"].isEnabled())
+            spw.cleanup()
+            spw.deleteLater()
+
+            # Non-blocking _close_cef_browser completes quickly (< 250ms)
+            t0 = time.monotonic()
+            v._close_cef_browser()
+            self.assertLess(time.monotonic() - t0, 0.25)
+            w.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_priority3_multiwindow_and_lifecycle(self):
+        import subprocess
+        import time
+        import shiboken6
+        from PySide6.QtCore import Qt
+
+        def _wait_until(pred, timeout_ms: int = 3000) -> bool:
+            deadline = time.monotonic() + timeout_ms / 1000.0
+            while time.monotonic() < deadline:
+                APP.processEvents()
+                if pred():
+                    return True
+                QTest.qWait(20)
+            APP.processEvents()
+            return bool(pred())
+
+        # 1) Secondary window has WA_DeleteOnClose and timers/QThreads clean up cleanly
+        w1 = BrowserWindow("about:blank")
+        w1.show()
+        w2 = w1._open_new_window(incognito=False)
+        self.assertIsNotNone(w2)
+        try:
+            self.assertTrue(w2.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose))
+            self.assertTrue(w1._scheduler_timer.isActive())
+            self.assertTrue(w1.addons._timer.isActive())
+
+            # Slow running QThread worker must not crash when window closes
+            started = []
+
+            def _slow_suggest(q, engine="Google", limit=7):
+                started.append(q)
+                time.sleep(0.45)
+                return ["item1"]
+
+            with patch("suggestions.fetch_search_suggestions", side_effect=_slow_suggest):
+                w1._spawn_suggest_worker("slowquery", "Google", lambda *_a: None)
+                self.assertTrue(_wait_until(lambda: bool(started), timeout_ms=1000))
+                w1.close()
+            self.assertFalse(w1._scheduler_timer.isActive())
+            self.assertFalse(w1._suggest_timer.isActive())
+            self.assertFalse(w1.addons._timer.isActive())
+            browser._drain_detached_workers(timeout_ms=2500)
+
+            # 2) QLocalServer survives deletion of first window and routes cross-process URLs to w2
+            uniq_name = f"aveor-test-ipc-{int(time.time() * 1000)}"
+            with patch.object(browser, "INSTANCE_NAME", uniq_name):
+                w1_ipc = BrowserWindow("about:blank")
+                w1_ipc.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+                w1_ipc.show()
+                srv = browser.listen_for_links(w1_ipc)
+                try:
+                    tabs_before = w2.stack.count()
+                    w1_ipc.close()
+                    APP.processEvents()
+                    self.assertTrue(_wait_until(lambda: not shiboken6.isValid(w1_ipc), timeout_ms=2000))
+                    self.assertTrue(srv.isListening())
+
+                    ipc_script = (
+                        "import browser, sys\n"
+                        "browser.INSTANCE_NAME = sys.argv[1]\n"
+                        "ok = browser.send_to_running(sys.argv[2])\n"
+                        "sys.exit(0 if ok else 1)\n"
+                    )
+                    proc = subprocess.Popen(
+                        [sys.executable, "-c", ipc_script, uniq_name, "https://ipc-after-w1.example/test"],
+                        cwd=str(Path(__file__).resolve().parent),
+                    )
+                    self.assertTrue(_wait_until(lambda: w2.stack.count() == tabs_before + 1, timeout_ms=5000))
+                    self.assertEqual(proc.wait(timeout=5), 0)
+                    last_pane = w2.stack.widget(w2.stack.count() - 1)
+                    self.assertIn("ipc-after-w1.example", last_pane.primary_view.url().toString())
+                finally:
+                    srv.close()
+                    if browser._LOCAL_SERVER is srv:
+                        browser._LOCAL_SERVER = None
+        finally:
+            if shiboken6.isValid(w2):
+                w2.close()
+            self.assertTrue(_wait_until(lambda: not shiboken6.isValid(w2), timeout_ms=2000))
+
+    def test_priority4_logic_and_data(self):
+        import concurrent.futures
+        import threading
+        import urllib.error
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import power_tools
+        from PySide6.QtCore import Qt
+
+        td = Path(self._tmp.name)
+
+        # 1) _effective_adblock_whitelist preserved across toggle/whitelist & StatsManager.record_blocked saves
+        w = BrowserWindow("about:blank")
+        w.show()
+        w.domain_rules.set_rule("rule-allow.example", {"adblock": "allow"})
+        w._toggle_site_whitelist("site-wl.example")
+        self.assertTrue(w.ext_manager.interceptor.is_whitelisted_url("https://rule-allow.example/"))
+        self.assertTrue(w.ext_manager.interceptor.is_whitelisted_url("https://site-wl.example/"))
+        w._on_quick_ext_toggle("dark_reader", True)
+        self.assertTrue(w.ext_manager.interceptor.is_whitelisted_url("https://rule-allow.example/"))
+
+        w.stats_mgr.record_blocked(3)
+        self.assertTrue(w.stats_mgr._dirty)
+        w.stats_mgr.flush()
+        self.assertGreaterEqual(power_tools.StatsManager().data["ads_blocked"], 3)
+
+        # 2) HistoryManager add -> clear stops _save_timer (no resurrection race)
+        hm = suggestions.HistoryManager(td / "race_history.json")
+        hm.add("Race Site", "https://race.example/")
+        self.assertTrue(hm._dirty)
+        self.assertIsNotNone(hm._save_timer)
+        self.assertTrue(hm._save_timer.isActive())
+        hm.clear()
+        self.assertFalse(hm._dirty)
+        self.assertFalse(hm._save_timer.isActive())
+        QTest.qWait(100)
+        APP.processEvents()
+        self.assertFalse((td / "race_history.json").exists())
+
+        # 3) _SUGGEST_CACHE thread safety under concurrent readers/writers
+        def _cache_worker(idx: int):
+            for j in range(15):
+                with patch.object(
+                    suggestions,
+                    "_fetch_opensearch_list",
+                    return_value=[f"sug-{idx}-{j}", "common"],
+                ):
+                    res = suggestions.fetch_search_suggestions(f"q{idx % 4}_{j}", engine="Google")
+                    self.assertTrue(isinstance(res, list))
+                    cached = suggestions.get_cached_suggestions(f"q{idx % 4}_{j}", engine="Google")
+                    if cached is not None:
+                        cached.append("mutated_copy_only")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            futs = [pool.submit(_cache_worker, i) for i in range(6)]
+            for f in futs:
+                f.result()
+
+        # 4) Background urllib requests use configured HTTP proxy & SOCKS fails closed
+        proxy_hits = []
+
+        class _ProxyHandler(BaseHTTPRequestHandler):
+            timeout = 1.0
+
+            def do_GET(self):
+                proxy_hits.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b'["q", ["via_proxy"]]')
+
+            def log_message(self, *args):
+                pass
+
+        psrv = ThreadingHTTPServer(("127.0.0.1", 0), _ProxyHandler)
+        psrv.daemon_threads = True
+        pport = psrv.server_port
+        threading.Thread(target=psrv.serve_forever, daemon=True).start()
+        try:
+            config.set_runtime_proxy(True, f"http://127.0.0.1:{pport}")
+            with config.urlopen_with_proxy("http://suggest.invalid/complete?q=proxycheck", timeout=2.0) as resp:
+                self.assertEqual(resp.read(), b'["q", ["via_proxy"]]')
+            self.assertTrue(any("proxycheck" in hit for hit in proxy_hits))
+
+            config.set_runtime_proxy(True, "socks5://127.0.0.1:9999")
+            with self.assertRaises(urllib.error.URLError):
+                config.urlopen_with_proxy("https://example.com", timeout=0.5)
+        finally:
+            config.set_runtime_proxy(False, "")
+            psrv.shutdown()
+            psrv.server_close()
+
+        # 5) SideDrawer loads saved side_panel_url when switched to web tab despite about:blank default
+        w.side_drawer.panel_url.setText("https://side-panel.example/doc")
+        with patch.object(w.side_drawer, "load_panel_url") as mock_load_panel:
+            w.side_drawer.switch_mode(1)
+            mock_load_panel.assert_called_once_with("https://side-panel.example/doc")
+
+        # 6) Real CEF Split View swap_panes preserves live DOM state without reloading
+        class _SplitHandler(BaseHTTPRequestHandler):
+            timeout = 1.0
+
+            def do_GET(self):
+                body = f"<html><body><h1 id='p'>{self.path}</h1></body></html>".encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        ssrv = ThreadingHTTPServer(("127.0.0.1", 0), _SplitHandler)
+        ssrv.daemon_threads = True
+        sport = ssrv.server_port
+        threading.Thread(target=ssrv.serve_forever, daemon=True).start()
+        try:
+            v_left = w.current_view()
+            lp_l = QEventLoop()
+            v_left.loadFinished.connect(lambda _ok: lp_l.quit() if f":{sport}/left" in v_left.url().toString() else None)
+            v_left.setUrl(QUrl(f"http://127.0.0.1:{sport}/left"))
+            QTimer.singleShot(5000, lp_l.quit)
+            lp_l.exec()
+
+            w.toggle_split_view()
+            pane = w.current_pane()
+            self.assertTrue(pane.is_split())
+            v_right = pane.secondary_view
+            lp_r = QEventLoop()
+            v_right.loadFinished.connect(lambda _ok: lp_r.quit() if f":{sport}/right" in v_right.url().toString() else None)
+            v_right.setUrl(QUrl(f"http://127.0.0.1:{sport}/right"))
+            QTimer.singleShot(5000, lp_r.quit)
+            lp_r.exec()
+
+            lp_s1 = QEventLoop()
+            v_left.page().runJavaScript("window.__marker = 'L1'; true", lambda _r: lp_s1.quit())
+            QTimer.singleShot(3000, lp_s1.quit)
+            lp_s1.exec()
+            lp_s2 = QEventLoop()
+            v_right.page().runJavaScript("window.__marker = 'R2'; true", lambda _r: lp_s2.quit())
+            QTimer.singleShot(3000, lp_s2.quit)
+            lp_s2.exec()
+
+            pane.swap_panes()
+            self.assertIs(pane.primary_view, v_right)
+            self.assertIs(pane.secondary_view, v_left)
+
+            check_l, check_r = [], []
+            lp_c1 = QEventLoop()
+            pane.primary_view.page().runJavaScript("window.__marker", lambda r: (check_l.append(r), lp_c1.quit()))
+            QTimer.singleShot(3000, lp_c1.quit)
+            lp_c1.exec()
+            lp_c2 = QEventLoop()
+            pane.secondary_view.page().runJavaScript("window.__marker", lambda r: (check_r.append(r), lp_c2.quit()))
+            QTimer.singleShot(3000, lp_c2.quit)
+            lp_c2.exec()
+            self.assertEqual(check_l, ["R2"])
+            self.assertEqual(check_r, ["L1"])
+        finally:
+            ssrv.shutdown()
+            ssrv.server_close()
+
+        # 7) Lazy tabs clone_tab / close_tab / _move_tab preserve URL, title, and laziness
+        lazy_v = w.add_new_tab(None, label="LazySaved", switch=False, lazy_url=QUrl("https://lazy.example/keep"))
+        lazy_idx = w._find_pane_index_for_view(lazy_v)
+        lazy_pane = w.stack.widget(lazy_idx)
+        w._move_tab(lazy_idx, 0)
+        new_lazy_idx = w.stack.indexOf(lazy_pane)
+        self.assertEqual(w.h_tab_strip.pills[new_lazy_idx].title_lbl.text(), "LazySaved")
+        self.assertIn(lazy_pane, w._pending_tab_urls)
+
+        cloned_v = w.clone_tab(new_lazy_idx)
+        self.assertIsNotNone(cloned_v)
+        self.assertIn("lazy.example", cloned_v.url().toString())
+
+        cur_lazy_idx = w.stack.indexOf(lazy_pane)
+        w._closed_tabs.clear()
+        w.close_tab(cur_lazy_idx)
+        self.assertIn("https://lazy.example/keep", w._closed_tabs)
+
+        # 8) ToolOverlay sizing in small window, CornerOverlay WA_NativeWindow, take_screenshot popup hiding
+        from PySide6.QtWidgets import QWidget
+        from widgets import ToolOverlay
+
+        tiny_parent = QWidget()
+        tiny_parent.resize(360, 280)
+        tiny_ov = ToolOverlay(tiny_parent)
+        tiny_ov.sync_geometry()
+        self.assertLessEqual(tiny_ov.card.width(), 360)
+        self.assertLessEqual(tiny_ov.card.height(), 280)
+        tiny_parent.deleteLater()
+
+        w.resize(520, 400)
+        w.settings_overlay.sync_geometry()
+        self.assertLessEqual(w.settings_overlay.card.width(), w.settings_overlay.parent().width())
+        self.assertLessEqual(w.settings_overlay.card.height(), w.settings_overlay.parent().height())
+        self.assertTrue(w.web_container.corner_overlay.testAttribute(Qt.WidgetAttribute.WA_NativeWindow))
+
+        fake_home = td / "fake_home"
+        fake_home.mkdir(parents=True, exist_ok=True)
+        w._open_site_shield()
+        self.assertTrue(w.site_shield_popup.isVisible())
+        with patch("browser.Path.home", return_value=fake_home):
+            w.take_screenshot()
+        self.assertFalse(w.site_shield_popup.isVisible())
+        saved_shots = list((fake_home / "Pictures" / "Aveor Screenshots").glob("*.png"))
+        self.assertEqual(len(saved_shots), 1)
+        self.assertGreater(saved_shots[0].stat().st_size, 0)
+
+        w.close()
+
+    def test_priority5_settings_and_defects(self):
+        import base64
+        import struct
+        import zipfile
+        from datetime import datetime
+        import chrome_extensions
+        import power_tools
+        import security_data
+        from settings_dialog import SettingsPageWidget
+
+        td = Path(self._tmp.name)
+
+        # 1) Unhandled exceptions in password/domain-rule slots caught cleanly & dynamic label l10n works
+        w = BrowserWindow("about:blank")
+        em = extensions.ExtensionManager(w.profile)
+        spw = SettingsPageWidget(w.config, em)
+        spw.password_mgr.read_only = True
+        spw.password_mgr.load_error = "Vault locked"
+        spw.edit_pw_domain.setText("locked.example")
+        spw.edit_pw_user.setText("alice")
+        spw.edit_pw_pass.setText("pw")
+        with patch("settings_dialog.QMessageBox.warning") as mock_warn:
+            spw._add_password_entry()
+            mock_warn.assert_called_once()
+        spw.password_mgr.read_only = False
+
+        spw.domain_rules.read_only = True
+        spw.domain_rules.load_error = "Rules locked"
+        spw.edit_rule_domain.setText("locked.example")
+        with patch("settings_dialog.QMessageBox.warning") as mock_warn2:
+            spw._save_domain_rule()
+            mock_warn2.assert_called_once()
+        spw.domain_rules.read_only = False
+
+        spw._clear_cookies()
+        spw._toggle_reveal_passwords()
+        self.assertEqual(spw.lbl_clear_status.text(), "Все cookie-файлы очищены.")
+        self.assertEqual(spw.btn_pw_toggle.text(), "Скрыть пароли")
+        spw.retranslate_ui("en")
+        self.assertEqual(spw.lbl_clear_status.text(), "All cookies cleared.")
+        self.assertEqual(spw.btn_pw_toggle.text(), "Hide passwords")
+        spw.retranslate_ui("ru")
+        self.assertEqual(spw.lbl_clear_status.text(), "Все cookie-файлы очищены.")
+        self.assertEqual(spw.btn_pw_toggle.text(), "Скрыть пароли")
+
+        # 2) inspect_sync_bundle does not create premature backup before user confirms import
+        sync_pkg = td / "preview_only.aveor"
+        security_data.export_sync_bundle(sync_pkg, "pass123")
+        backups_dir = td / "backups"
+        summary = security_data.inspect_sync_bundle(sync_pkg, "pass123")
+        self.assertIn("domain_rules_count", summary)
+        self.assertFalse(backups_dir.exists() and list(backups_dir.iterdir()))
+
+        # 3) _sanitize_wallpaper_ref validates base64 data:image and allows safe file:// apostrophe
+        valid_png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n\x00\x00").decode("ascii")
+        self.assertNotEqual(config._sanitize_wallpaper_ref(f"data:image/png;base64,{valid_png_b64}"), "")
+        self.assertEqual(config._sanitize_wallpaper_ref("data:image/png,not-base64"), "")
+        self.assertEqual(config._sanitize_wallpaper_ref("data:image/png;base64,!!!invalid!!!"), "")
+        self.assertNotEqual(config._sanitize_wallpaper_ref("file:///C:/Users/O'Connor/wall.png"), "")
+
+        # 4) CRX header/ZIP validation + root manifest.json priority
+        bad_crx = td / "bad_ver.crx"
+        bad_crx.write_bytes(b"Cr24" + struct.pack("<III", 99, 0, 0) + b"garbage")
+        with self.assertRaises(ValueError):
+            chrome_extensions.crx_to_zip(bad_crx)
+
+        trunc_crx = td / "trunc.crx"
+        trunc_crx.write_bytes(b"Cr24" + struct.pack("<II", 3, 500) + b"short")
+        with self.assertRaises(ValueError):
+            chrome_extensions.crx_to_zip(trunc_crx)
+
+        ext_zip = td / "nested_first.zip"
+        with zipfile.ZipFile(ext_zip, "w") as zf:
+            zf.writestr("vendor/lib/manifest.json", '{"name": "WrongNested", "permissions": ["all"]}')
+            zf.writestr("manifest.json", '{"name": "RootExt", "permissions": ["storage"]}')
+        ext_name, ext_perms, _ = chrome_extensions.read_extension_manifest_permissions(ext_zip)
+        self.assertEqual(ext_name, "RootExt")
+        self.assertEqual(ext_perms, ["storage"])
+
+        # 5) SiteScheduler catch-up after system sleep without firing future-day newly created past times
+        sched = power_tools.SiteScheduler(td / "sleep_sched.json")
+        sched.add_task("https://morning.example", "09:00", "Morning", now=datetime(2026, 12, 28, 8, 0))
+        sched.add_task("https://already-past.example", "10:00", "LaterAdded", now=datetime(2026, 12, 28, 14, 0))
+        due_after_wake = sched.due_tasks(now=datetime(2026, 12, 28, 15, 30))
+        self.assertEqual([t["url"] for t in due_after_wake], ["https://morning.example"])
+        # Next day both are due after 10:00
+        due_next_day = sched.due_tasks(now=datetime(2026, 12, 29, 10, 15))
+        self.assertEqual(
+            {t["url"] for t in due_next_day},
+            {"https://morning.example", "https://already-past.example"},
+        )
+
+        # 6) Real CEF Zenit resilience when Google omits #rso and h3 (uses role="heading" inside <main>)
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class _AltGoogleHandler(BaseHTTPRequestHandler):
+            timeout = 1.0
+
+            def do_GET(self):
+                body = (
+                    b"<html><body><main>"
+                    b"<div class='alt-res'><a href='https://resilient.example/article'>"
+                    b"<div role='heading'>Resilient Google Heading</div></a>"
+                    b"<span>Detailed resilient search snippet exceeding minimum snippet threshold length cleanly.</span>"
+                    b"</div></main></body></html>"
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        gsrv = ThreadingHTTPServer(("127.0.0.1", 0), _AltGoogleHandler)
+        gsrv.daemon_threads = True
+        gport = gsrv.server_port
+        threading.Thread(target=gsrv.serve_forever, daemon=True).start()
+        try:
+            w.show()
+            v = w.current_view()
+            lp_h = QEventLoop()
+            v.loadFinished.connect(lambda _ok: lp_h.quit() if f":{gport}/search" in v.url().toString() else None)
+            v.setUrl(QUrl(f"http://127.0.0.1:{gport}/search?q=resilient"))
+            QTimer.singleShot(5000, lp_h.quit)
+            lp_h.exec()
+
+            z_js = zenit_search.build_zenit_google_page_js("resilient", "dark", "#d8c8fa", {"local": [], "engines": []})
+            lp_z = QEventLoop()
+            z_res = []
+            v.page().runJavaScript(z_js, lambda res: (z_res.append(res), lp_z.quit()))
+            QTimer.singleShot(3000, lp_z.quit)
+            lp_z.exec()
+            self.assertEqual(z_res, [True])
+
+            card_titles = []
+            lp_c = QEventLoop()
+            v.page().runJavaScript(
+                "Array.from(document.querySelectorAll('#aveor-zenit-page .zg-title')).map(el => el.textContent)",
+                lambda res: (card_titles.append(res), lp_c.quit()),
+            )
+            QTimer.singleShot(3000, lp_c.quit)
+            lp_c.exec()
+            self.assertEqual(card_titles, [["Resilient Google Heading"]])
+        finally:
+            gsrv.shutdown()
+            gsrv.server_close()
+
+        # 7) Dead QtWebEngine Addons hook removed and config.json toolbar valid
+        self.assertFalse(hasattr(w.addons, "manager"))
+        repo_cfg_path = Path(__file__).resolve().parent / "config.json"
+        if repo_cfg_path.exists():
+            repo_cfg = json.loads(repo_cfg_path.read_text(encoding="utf-8"))
+            self.assertNotIn("bookmarks_bar", repo_cfg.get("toolbar_buttons", []))
+
+        spw.cleanup()
+        spw.deleteLater()
+        w.close()
+
+    def test_priority6_real_cef_e2e_scenarios(self):
+        import subprocess
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import security_data
+
+        td = Path(self._tmp.name)
+
+        # 1) Real CEF 2-subprocess profile reset: Subprocess 1 runs CEF locking prof_dir and schedules reset;
+        #    Subprocess 2 deletes prof_dir BEFORE init_engine() and verifies stale marker/file gone.
+        prof_dir = td / "subproc_prof"
+        child1 = (
+            "from pathlib import Path\n"
+            "import config, sys, time\n"
+            "from engine.cef_backend import init_engine, process_engine_events, shutdown_engine\n"
+            "root = Path(sys.argv[1]); prof = Path(sys.argv[2])\n"
+            "init_engine(prof, no_sandbox=True)\n"
+            "for _ in range(10): process_engine_events(); time.sleep(0.02)\n"
+            "(prof / 'stale_marker.txt').write_text('old-data', encoding='utf-8')\n"
+            "assert config.schedule_profile_reset(prof, allowed_root=root)\n"
+            "shutdown_engine()\n"
+        )
+        p1 = subprocess.run(
+            [sys.executable, "-c", child1, str(td), str(prof_dir)],
+            cwd=str(Path(__file__).resolve().parent),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(p1.returncode, 0, msg=p1.stderr)
+        self.assertTrue((prof_dir / "stale_marker.txt").exists())
+
+        child2 = (
+            "from pathlib import Path\n"
+            "import config, sys, time\n"
+            "from engine.cef_backend import init_engine, process_engine_events, shutdown_engine\n"
+            "root = Path(sys.argv[1]); prof = Path(sys.argv[2])\n"
+            "ok = config.apply_pending_profile_reset(prof, allowed_root=root)\n"
+            "assert ok, 'apply_pending_profile_reset failed before CEF init'\n"
+            "assert not prof.exists(), 'stale profile dir still existed before CEF init'\n"
+            "init_engine(prof, no_sandbox=True)\n"
+            "for _ in range(8): process_engine_events(); time.sleep(0.02)\n"
+            "assert not (prof / 'stale_marker.txt').exists()\n"
+            "shutdown_engine()\n"
+        )
+        p2 = subprocess.run(
+            [sys.executable, "-c", child2, str(td), str(prof_dir)],
+            cwd=str(Path(__file__).resolve().parent),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(p2.returncode, 0, msg=p2.stderr)
+        self.assertFalse((prof_dir.parent / config.PROFILE_RESET_MARKER_NAME).exists())
+
+        # 2) Real CEF subprocess incognito isolation across HTTP Cookie + localStorage
+        seen_cookies: list[str] = []
+
+        class _IncogIsoHandler(BaseHTTPRequestHandler):
+            timeout = 1.0
+
+            def do_GET(self):
+                seen_cookies.append(self.headers.get("Cookie", ""))
+                if self.path == "/set":
+                    self.send_response(200)
+                    self.send_header("Set-Cookie", "incog_secret=xyz; Path=/")
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(
+                        b"<html><body><script>"
+                        b"localStorage.setItem('inc_k','secret_val');"
+                        b"document.title='SET_OK:' + document.cookie + '|' + localStorage.getItem('inc_k');"
+                        b"</script></body></html>"
+                    )
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(
+                        b"<html><body><script>"
+                        b"document.title='CHECK:' + document.cookie + '|' + String(localStorage.getItem('inc_k'));"
+                        b"</script></body></html>"
+                    )
+
+            def log_message(self, *args):
+                pass
+
+        isrv = ThreadingHTTPServer(("127.0.0.1", 0), _IncogIsoHandler)
+        isrv.daemon_threads = True
+        iport = isrv.server_port
+        threading.Thread(target=isrv.serve_forever, daemon=True).start()
+        try:
+            inc_script = (
+                "import sys, time\n"
+                "from pathlib import Path\n"
+                "from PySide6.QtWidgets import QApplication\n"
+                "from PySide6.QtCore import QEventLoop, QTimer, QUrl\n"
+                "from engine.cef_backend import init_engine, start_message_loop_pump, shutdown_engine, CefWebView, CefProfileAdapter\n"
+                "app = QApplication([])\n"
+                "init_engine(Path(sys.argv[1]), no_sandbox=True, incognito=True)\n"
+                "start_message_loop_pump()\n"
+                "v = CefWebView(); v.page().setProfile(CefProfileAdapter(Path(sys.argv[1]), incognito=True))\n"
+                "v.resize(300, 200); v.show()\n"
+                "app.processEvents()\n"
+                "lp = QEventLoop(); v.loadFinished.connect(lambda _ok: lp.quit() if sys.argv[2].split('://')[1] in v.url().toString() else None)\n"
+                "v.setUrl(QUrl(sys.argv[2]))\n"
+                "QTimer.singleShot(15000, lp.quit); lp.exec()\n"
+                "res = []; lp2 = QEventLoop()\n"
+                "v.page().runJavaScript('document.title', lambda r: (res.append(r), lp2.quit()))\n"
+                "QTimer.singleShot(5000, lp2.quit); lp2.exec()\n"
+                "print('RESULT=' + str(res[0] if res else ''))\n"
+                "v.close(); shutdown_engine()\n"
+            )
+            inc_dir = td / "inc_run_cache"
+            inc_dir.mkdir(parents=True, exist_ok=True)
+            r1 = subprocess.run(
+                [sys.executable, "-c", inc_script, str(inc_dir), f"http://127.0.0.1:{iport}/set"],
+                cwd=str(Path(__file__).resolve().parent),
+                capture_output=True,
+                text=True,
+                timeout=35,
+            )
+            self.assertEqual(r1.returncode, 0, msg=r1.stderr)
+            self.assertIn("RESULT=SET_OK:incog_secret=xyz|secret_val", r1.stdout)
+            self.assertEqual(list(inc_dir.iterdir()), [])
+
+            # Second fresh incognito subprocess sees zero persisted cookies or localStorage
+            r2 = subprocess.run(
+                [sys.executable, "-c", inc_script, str(inc_dir), f"http://127.0.0.1:{iport}/check"],
+                cwd=str(Path(__file__).resolve().parent),
+                capture_output=True,
+                text=True,
+                timeout=35,
+            )
+            self.assertEqual(r2.returncode, 0, msg=r2.stderr)
+            self.assertIn("RESULT=CHECK:|null", r2.stdout)
+        finally:
+            isrv.shutdown()
+            isrv.server_close()
+
+        # 3) End-to-end password save via page submission prompt + shared manager reload
+        w = BrowserWindow("about:blank")
+        w2 = BrowserWindow("about:blank")
+        try:
+            mock_https_page = MagicMock()
+            mock_https_page.url.return_value = QUrl("https://vault-e2e.example:8443/login")
+            w.on_password_submitted_from_page(mock_https_page, "bob@example.com", "S3cret!")
+            self.assertFalse(w.password_banner.isHidden())
+            w.password_banner.btn_save.click()
+            self.assertTrue(w.password_banner.isHidden())
+            found = security_data.PasswordManager().match_origin("https://vault-e2e.example:8443")
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0]["username"], "bob@example.com")
+            self.assertEqual(len(w2.password_mgr.match_origin("https://vault-e2e.example:8443")), 1)
+        finally:
+            w2.close()
+            w.close()
+
+    def test_review_fixes(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import power_tools
+        import security_data
+        from settings_dialog import SettingsPageWidget
+        from widgets import DraggableTabListWidget, ZenTabRow
+
+        td = Path(self._tmp.name)
+
+        # 1) _parse_version handles prerelease tags properly
+        self.assertLess(power_tools._parse_version("1.2.0-beta.1"), power_tools._parse_version("1.2.0"))
+        self.assertGreater(power_tools._parse_version("1.2.0"), power_tools._parse_version("1.1.1"))
+
+        w = BrowserWindow("about:blank")
+        try:
+            # 2) _move_tab preserves ZenTabRow.label text on lazy tabs and cleans old widget
+            lazy_v = w.add_new_tab(None, label="LazyVertical", switch=False, lazy_url=QUrl("https://lazy-v.example/"))
+            lazy_idx = w._find_pane_index_for_view(lazy_v)
+            w._move_tab(lazy_idx, 0)
+            moved_row_w = w.v_tab_list.itemWidget(w.v_tab_list.item(0))
+            self.assertIsInstance(moved_row_w, ZenTabRow)
+            self.assertEqual(moved_row_w.label.text(), "LazyVertical")
+
+            # 3) _on_load_started and _on_load_finished clear ErrorOverlayWidget
+            pane = w.current_pane()
+            v = w.current_view()
+            pane.show_error(v, "Err", "Desc", "Tech", "https://fail.example/", False, False, False, "dark", "#d8c8fa")
+            self.assertTrue(pane.is_error_shown(v))
+            w._on_load_started(v)
+            self.assertFalse(pane.is_error_shown(v))
+
+            pane.show_error(v, "Err", "Desc", "Tech", "https://fail.example/", False, False, False, "dark", "#d8c8fa")
+            w._on_load_finished(True, v)
+            self.assertFalse(pane.is_error_shown(v))
+
+            # 4) Google /sorry/index in _on_load_finished triggers DuckDuckGo fallback
+            sorry_url = QUrl("https://www.google.com/sorry/index?continue=https%3A%2F%2Fwww.google.com%2Fsearch%3Fq%3Dpython")
+            with patch.object(v, "url", return_value=sorry_url), patch.object(v, "setUrl") as mock_set_url:
+                w._on_load_finished(True, v)
+                mock_set_url.assert_called_once()
+                self.assertIn("duckduckgo.com", mock_set_url.call_args.args[0].toString())
+
+            # 5) UI Builder DnD uses DraggableTabListWidget and preserves ToggleSwitch; Cancel rolls back _live_preview
+            orig_accent = w.config.accent_color
+            spw = SettingsPageWidget(w.config, w.ext_manager, w, dialog_mode=True)
+            self.assertIsInstance(spw.tb_order_list, DraggableTabListWidget)
+            first_key = spw.tb_order_list.item(0).data(Qt.ItemDataRole.UserRole)
+            spw._move_toolbar_row_to(0, 2)
+            self.assertEqual(spw.tb_order_list.item(2).data(Qt.ItemDataRole.UserRole), first_key)
+            self.assertTrue(isinstance(spw._current_toolbar_buttons(), list))
+
+            # Simulate preview then cancel (cleanup without save) -> reverts config
+            idx_other = 1 if spw.combo_accent.currentIndex() == 0 else 0
+            spw.combo_accent.setCurrentIndex(idx_other)
+            spw._live_preview()
+            self.assertNotEqual(w.config.accent_color, orig_accent)
+            spw.cleanup()
+            spw.deleteLater()
+            self.assertEqual(w.config.accent_color, orig_accent)
+
+            # 6) _import_sync_pkg and _import_backup_zip reload BrowserConfig into memory & UI
+            imported_cfg = BrowserConfig(
+                accent_color="#38bdf8",
+                theme_mode="light",
+                workspaces=["Основное", "SyncedWS"],
+                bookmarks=[{"title": "SyncedBM", "url": "https://synced.example/"}],
+                setup_completed=True,
+            )
+            imported_cfg.save()
+            sync_file = td / "reload_test.aveor"
+            zip_file = td / "reload_backup.zip"
+            security_data.export_sync_bundle(sync_file, "sync-pass")
+            security_data.create_profile_backup_zip(zip_file)
+            BrowserConfig(accent_color="#d8c8fa", theme_mode="dark", setup_completed=True).save()
+            w.config = BrowserConfig.load()
+            spw2 = SettingsPageWidget(w.config, w.ext_manager, w, dialog_mode=True)
+            import_opts = {
+                "include_extensions": False,
+                "include_proxy": False,
+                "include_allow_permissions": False,
+                "include_domain_rules": True,
+                "replace_passwords": False,
+            }
+            with (
+                patch("settings_dialog.QFileDialog.getOpenFileName", return_value=(str(sync_file), "")),
+                patch("settings_dialog._confirm_import_dialog", return_value=import_opts),
+            ):
+                spw2.edit_sync_pass.setText("sync-pass")
+                spw2._import_sync_pkg()
+            self.assertIn("SyncedWS", w.config.workspaces)
+            self.assertTrue(any(b.get("url") == "https://synced.example/" for b in w.config.bookmarks))
+
+            with (
+                patch("settings_dialog.QFileDialog.getOpenFileName", return_value=(str(zip_file), "")),
+                patch("settings_dialog._confirm_import_dialog", return_value=import_opts),
+            ):
+                spw2._import_backup_zip()
+            self.assertEqual(w.config.accent_color, "#38bdf8")
+            self.assertEqual(spw2.combo_accent.currentData(), "#38bdf8")
+            spw2._emit_if_alive(spw2._update_check_done, {"ok": True})
+            spw2.cleanup()
+            spw2.deleteLater()
+
+            # 7) Zenit Google SERP MutationObserver does not self-trigger infinitely
+            class _SerpHandler(BaseHTTPRequestHandler):
+                timeout = 1.0
+
+                def do_GET(self):
+                    body = (
+                        b"<html><body><div id='rso'>"
+                        b"<div class='g'><a href='https://example.org/a'><h3>Result A</h3></a>"
+                        b"<div class='VwiC3b'>Snippet for result A exceeding minimal length cleanly.</div></div>"
+                        b"</div></body></html>"
+                    )
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *args):
+                    pass
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), _SerpHandler)
+            srv.daemon_threads = True
+            port = srv.server_port
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                w.show()
+                lp = QEventLoop()
+                v.loadFinished.connect(lambda _ok: lp.quit() if f":{port}/search" in v.url().toString() else None)
+                v.setUrl(QUrl(f"http://127.0.0.1:{port}/search?q=test"))
+                QTimer.singleShot(5000, lp.quit)
+                lp.exec()
+
+                js = zenit_search.build_zenit_google_page_js("test", "dark", "#d8c8fa", {"local": [], "engines": []})
+                lp_j = QEventLoop()
+                v.page().runJavaScript(
+                    "window.__renderCalls = 0;"
+                    "const _origPrepend = Element.prototype.prepend;"
+                    + js,
+                    lambda _r: lp_j.quit(),
+                )
+                QTimer.singleShot(3000, lp_j.quit)
+                lp_j.exec()
+
+                # Attach an external observer on #aveor-zenit-page; if renderZenitPage loops, children mutate repeatedly
+                lp_m = QEventLoop()
+                v.page().runJavaScript(
+                    "window.__selfMut = 0;"
+                    "const p = document.getElementById('aveor-zenit-page');"
+                    "new MutationObserver(() => { window.__selfMut++; }).observe(p, { childList: true });"
+                    "true",
+                    lambda _r: lp_m.quit(),
+                )
+                QTimer.singleShot(2000, lp_m.quit)
+                lp_m.exec()
+                QTest.qWait(450)
+                APP.processEvents()
+                mut_count = []
+                lp_c = QEventLoop()
+                v.page().runJavaScript("window.__selfMut", lambda res: (mut_count.append(res), lp_c.quit()))
+                QTimer.singleShot(2000, lp_c.quit)
+                lp_c.exec()
+                self.assertEqual(mut_count, [0])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # 8) CEF download probe ignores superseded navigations and tracks redirects
+            v._active_nav_url = "https://new-target.example/"
+            v._last_browsed_url = "https://old-aborted.example/"
+            v._user_stopped = False
+            with patch.object(v, "_probe_aborted_download") as mock_probe:
+                v._on_cef_load_error(-3, "ERR_ABORTED", "https://old-aborted.example/")
+                mock_probe.assert_not_called()
+                v._handler.OnResourceRedirect(browser=None, frame=MagicMock(IsMain=lambda: True), new_url="https://cdn.example/file.zip")
+                v._on_cef_load_error(-3, "ERR_ABORTED", "https://cdn.example/file.zip")
+                mock_probe.assert_called_once_with("https://cdn.example/file.zip")
+        finally:
+            w.close()
 
 
 if __name__ == "__main__":

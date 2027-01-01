@@ -1,15 +1,15 @@
+import copy
 import json
 import os
 import shutil
 import threading
-from dataclasses import fields as dc_fields
+from dataclasses import asdict, fields as dc_fields
 from pathlib import Path
+import shiboken6
 
 from PySide6.QtCore import QBuffer, QEvent, QIODevice, QObject, QSize, Qt, QUrl, Signal
 from PySide6.QtGui import QPixmap
-from PySide6.QtWebEngineCore import QWebEnginePermission
 from PySide6.QtWidgets import (
-    QAbstractItemView,
     QApplication,
     QCheckBox,
     QColorDialog,
@@ -46,24 +46,26 @@ from config import (
     save_custom_wallpaper,
 )
 from chrome_extensions import ChromeExtensionsCard
+from engine import EnginePermission
 from extensions import ExtensionManager
-from i18n import tr, translate_ui_text
+from i18n import tr, translate_dynamic_status, translate_ui_text
 from power_tools import (
     APP_VERSION,
-    AutomationManager,
-    SiteScheduler,
-    StatsManager,
     check_github_updates,
     download_update_asset,
     format_changelog,
+    get_shared_automation_manager,
+    get_shared_site_scheduler,
+    get_shared_stats_manager,
     run_diagnostics,
 )
 import register_windows
 from security_data import (
-    DomainRulesManager,
-    PasswordManager,
+    BUILTIN_EXTENSION_FILES,
     create_profile_backup_zip,
     export_sync_bundle,
+    get_shared_domain_rules_manager,
+    get_shared_password_manager,
     import_sync_bundle,
     inspect_profile_backup_zip,
     inspect_sync_bundle,
@@ -71,6 +73,7 @@ from security_data import (
 )
 from theme import THEME_PRESETS, build_m3_palette, build_stylesheet, load_m3_icon, load_m3_pixmap
 from widgets import (
+    DraggableTabListWidget,
     M3ScrollBar,
     M3SwitchRow,
     ToggleSwitch,
@@ -679,15 +682,19 @@ class SettingsPageWidget(QWidget):
         self.config = config
         self.ext_manager = ext_manager
         self._dialog_mode = dialog_mode
+        self._initial_config_snapshot = copy.deepcopy(asdict(config))
+        self._saved = False
+        self._previewed = False
+        self._disposed = False
         self._ext_checks: dict[str, M3SwitchRow] = {}
         self._perm_default_combos: dict[str, QComboBox] = {}
         self._toolbar_checks: dict[str, M3SwitchRow] = {}
         self._pw_revealed = False
-        self.password_mgr = PasswordManager()
-        self.domain_rules = DomainRulesManager()
-        self.automation_mgr = AutomationManager()
-        self.scheduler = SiteScheduler()
-        self.stats_mgr = StatsManager()
+        self.password_mgr = get_shared_password_manager()
+        self.domain_rules = get_shared_domain_rules_manager()
+        self.automation_mgr = get_shared_automation_manager()
+        self.scheduler = get_shared_site_scheduler()
+        self.stats_mgr = get_shared_stats_manager()
         self._cache_clearing_with_cookies = False
         self._custom_bg_color = config.newtab_bg_color
         self._custom_bg_image = config.newtab_bg_image
@@ -699,6 +706,15 @@ class SettingsPageWidget(QWidget):
             self.ext_manager.profile.clearHttpCacheCompleted.connect(self._on_http_cache_cleared)
 
     def cleanup(self):
+        self._disposed = True
+        if self._previewed and not self._saved:
+            known = {f.name for f in dc_fields(BrowserConfig)}
+            for k, v in self._initial_config_snapshot.items():
+                if k in known:
+                    setattr(self.config, k, copy.deepcopy(v))
+            self._previewed = False
+            if shiboken6.isValid(self):
+                self.config_applied.emit(self.config)
         if self.ext_manager is None:
             return
         try:
@@ -1192,12 +1208,23 @@ class SettingsPageWidget(QWidget):
             return f"Свой цвет: {self._custom_bg_color}"
         return "Используется встроенная атмосфера"
 
+    def _current_lang(self) -> str:
+        if hasattr(self, "combo_language"):
+            return (self.combo_language.currentData() or getattr(self.config, "language", "ru") or "ru")
+        return getattr(self.config, "language", "ru") or "ru"
+
+    def _set_dynamic_text(self, widget, ru_text: str) -> None:
+        if widget is None:
+            return
+        widget.setProperty("_ru_text", ru_text)
+        widget.setText(translate_dynamic_status(ru_text, self._current_lang()))
+
     def _sync_bg_status_labels(self):
         txt = self._describe_custom_bg()
         if hasattr(self, "lbl_bg_status"):
-            self.lbl_bg_status.setText(txt)
+            self._set_dynamic_text(self.lbl_bg_status, txt)
         if hasattr(self, "lbl_builder_bg_status"):
-            self.lbl_builder_bg_status.setText(txt)
+            self._set_dynamic_text(self.lbl_builder_bg_status, txt)
 
     def _pick_newtab_bg_color(self):
         c = QColorDialog.getColor(parent=self, title="Цвет фона новой вкладки")
@@ -1235,16 +1262,17 @@ class SettingsPageWidget(QWidget):
                 self._live_preview()
                 return
         text = (cb.text() or "").strip()
-        if text.startswith(("http://", "https://", "file://", "data:image/")):
-            self._custom_bg_image = text
+        sanitized = app_config._sanitize_wallpaper_ref(text)
+        if sanitized:
+            self._custom_bg_image = sanitized
             self._custom_bg_color = ""
             if hasattr(self, "edit_wp_url"):
-                self.edit_wp_url.setText(text)
+                self.edit_wp_url.setText(sanitized)
             self._sync_bg_status_labels()
             self._sync_ui_builder_preview()
             self._live_preview()
             return
-        QMessageBox.information(self, "Обои из буфера", "В буфере обмена нет изображения или ссылки на картинку.")
+        QMessageBox.information(self, "Обои из буфера", "В буфере обмена нет изображения или корректной ссылки на картинку.")
 
     def _apply_wallpaper_url(self):
         if not hasattr(self, "edit_wp_url"):
@@ -1252,10 +1280,11 @@ class SettingsPageWidget(QWidget):
         url = self.edit_wp_url.text().strip()
         if not url:
             return
-        if not url.startswith(("http://", "https://", "file://", "data:image/")):
-            QMessageBox.warning(self, "Неверная ссылка", "Укажите ссылку вида https://... или file:///...")
+        sanitized = app_config._sanitize_wallpaper_ref(url)
+        if not sanitized:
+            QMessageBox.warning(self, "Неверная ссылка", "Укажите безопасную ссылку вида https://... или data:image/...")
             return
-        self._custom_bg_image = url
+        self._custom_bg_image = sanitized
         self._custom_bg_color = ""
         self._sync_bg_status_labels()
         self._sync_ui_builder_preview()
@@ -1456,11 +1485,17 @@ class SettingsPageWidget(QWidget):
         self.config.save()
         self.proxy_changed.emit()
         if self.config.proxy_enabled and self.config.proxy:
-            self.lbl_proxy_status.setText("Настройка прокси применена (для полной изоляции WebEngine рекомендуется перезапуск).")
+            self._set_dynamic_text(
+                self.lbl_proxy_status,
+                "Настройка прокси сохранена (для применения в CEF требуется перезапуск браузера).",
+            )
         elif self.config.proxy_enabled and not self.config.proxy:
-            self.lbl_proxy_status.setText("Укажите корректный адрес прокси вида http://host:port.")
+            self._set_dynamic_text(
+                self.lbl_proxy_status,
+                "Укажите корректный адрес прокси вида http://host:port.",
+            )
         else:
-            self.lbl_proxy_status.setText("Прокси отключён.")
+            self._set_dynamic_text(self.lbl_proxy_status, "Прокси отключён.")
 
     def _build_extensions_tab(self) -> QWidget:
         page = QWidget()
@@ -1480,7 +1515,7 @@ class SettingsPageWidget(QWidget):
         btn_install.clicked.connect(self._install_extension)
         btn_folder = QPushButton("Открыть папку extensions")
         btn_folder.setObjectName("EssentialTile")
-        btn_folder.clicked.connect(lambda: os.startfile(str(self.ext_manager.extensions_dir)))
+        btn_folder.clicked.connect(self._open_extensions_folder)
         row_btns.addWidget(btn_install)
         row_btns.addWidget(btn_folder)
         row_btns.addStretch(1)
@@ -1529,14 +1564,21 @@ class SettingsPageWidget(QWidget):
 
         perm_btns = QHBoxLayout()
         perm_btns.setSpacing(6)
+        supports_perms = (
+            self.ext_manager is None
+            or getattr(self.ext_manager.profile, "supports_site_permissions", lambda: True)()
+        )
         btn_perm_toggle = QPushButton("Переключить")
         btn_perm_toggle.setObjectName("TonalButton")
+        btn_perm_toggle.setEnabled(supports_perms)
         btn_perm_toggle.clicked.connect(self._toggle_selected_permission)
         btn_perm_reset = QPushButton("Сбросить")
         btn_perm_reset.setObjectName("EssentialTile")
+        btn_perm_reset.setEnabled(supports_perms)
         btn_perm_reset.clicked.connect(self._reset_selected_permission)
         btn_perm_clear = QPushButton("Очистить все")
         btn_perm_clear.setObjectName("DangerButton")
+        btn_perm_clear.setEnabled(supports_perms)
         btn_perm_clear.clicked.connect(self._clear_all_permissions)
         perm_btns.addWidget(btn_perm_toggle)
         perm_btns.addWidget(btn_perm_reset)
@@ -1608,6 +1650,10 @@ class SettingsPageWidget(QWidget):
             ("clipboard", "Буфер обмена"),
         ]
         cur_defaults = getattr(self.config, "permission_defaults", {}) or {}
+        supports_perms = (
+            self.ext_manager is None
+            or getattr(self.ext_manager.profile, "supports_site_permissions", lambda: True)()
+        )
         for row_i, (pkey, plabel) in enumerate(perm_names):
             lbl = QLabel(plabel, pol_card)
             combo = QComboBox(pol_card)
@@ -1618,10 +1664,19 @@ class SettingsPageWidget(QWidget):
             idx = combo.findData(cur_val)
             if idx >= 0:
                 combo.setCurrentIndex(idx)
+            combo.setEnabled(supports_perms)
             self._perm_default_combos[pkey] = combo
             pol_grid.addWidget(lbl, row_i // 2, (row_i % 2) * 2)
             pol_grid.addWidget(combo, row_i // 2, (row_i % 2) * 2 + 1)
         pol_lay.addLayout(pol_grid)
+        if not supports_perms:
+            pol_note = QLabel(
+                "Политики разрешений сайтов не поддерживаются API cefpython3 147 и управляются Chromium.",
+                pol_card,
+            )
+            pol_note.setObjectName("MutedText")
+            pol_note.setWordWrap(True)
+            pol_lay.addWidget(pol_note)
         lay.addWidget(pol_card)
 
         lay.addStretch(1)
@@ -1985,13 +2040,21 @@ class SettingsPageWidget(QWidget):
         lay.addStretch(1)
         return page
 
+    def _emit_if_alive(self, signal, *args) -> None:
+        if self._disposed or not shiboken6.isValid(self):
+            return
+        try:
+            signal.emit(*args)
+        except RuntimeError:
+            pass
+
     def _start_update_check(self):
         is_en = (self.combo_language.currentData() if hasattr(self, "combo_language") else "ru") == "en"
         self.btn_check_upd.setEnabled(False)
         self.btn_download_upd.setVisible(False)
         self.lbl_update_status.setText("Checking GitHub Releases…" if is_en else "Проверка обновлений на GitHub…")
         threading.Thread(
-            target=lambda: self._update_check_done.emit(check_github_updates()),
+            target=lambda: self._emit_if_alive(self._update_check_done, check_github_updates()),
             daemon=True,
         ).start()
 
@@ -2037,9 +2100,9 @@ class SettingsPageWidget(QWidget):
                     expected_size=int(manifest.get("size") or 0),
                     expected_filename=str(manifest.get("filename") or ""),
                 )
-                self._update_download_done.emit(str(path), "")
+                self._emit_if_alive(self._update_download_done, str(path), "")
             except Exception as exc:
-                self._update_download_done.emit("", str(exc))
+                self._emit_if_alive(self._update_download_done, "", str(exc))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -2148,16 +2211,14 @@ class SettingsPageWidget(QWidget):
             "menu": "Главное меню",
         }
 
-        self.tb_order_list = QListWidget(tb_card)
+        self.tb_order_list = DraggableTabListWidget(tb_card)
         self.tb_order_list.setObjectName("ZenTabList")
         self.tb_order_list.setSpacing(2)
         self.tb_order_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.tb_order_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.tb_order_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
-        self.tb_order_list.setDefaultDropAction(Qt.DropAction.MoveAction)
         self._populate_toolbar_order_list(getattr(self.config, "toolbar_buttons", list(self._toolbar_btn_labels.keys())))
         self.tb_order_list.setFixedHeight(max(220, self.tb_order_list.count() * 42 + 8))
-        self.tb_order_list.model().rowsMoved.connect(lambda *_: self._on_ui_builder_changed())
+        self.tb_order_list.tab_move_requested.connect(self._move_toolbar_row_to)
         t_lay.addWidget(self.tb_order_list)
         lay.addWidget(tb_card)
 
@@ -2220,17 +2281,23 @@ class SettingsPageWidget(QWidget):
     def _register_default_browser(self):
         try:
             register_windows.register()
-            self.lbl_reg_status.setText("Зарегистрировано в HKCU. Выберите Aveor в Параметрах Windows.")
+            self._set_dynamic_text(
+                self.lbl_reg_status,
+                "Зарегистрировано в HKCU. Выберите Aveor в Параметрах Windows.",
+            )
             os.startfile("ms-settings:defaultapps")
         except Exception as exc:
-            self.lbl_reg_status.setText(f"Ошибка регистрации: {exc}")
+            self._set_dynamic_text(self.lbl_reg_status, f"Ошибка регистрации: {exc}")
 
     def _unregister_default_browser(self):
         try:
             register_windows.remove()
-            self.lbl_reg_status.setText("Запись Aveor удалена из реестра пользователя.")
+            self._set_dynamic_text(
+                self.lbl_reg_status,
+                "Запись Aveor удалена из реестра пользователя.",
+            )
         except Exception as exc:
-            self.lbl_reg_status.setText(f"Ошибка: {exc}")
+            self._set_dynamic_text(self.lbl_reg_status, f"Ошибка: {exc}")
 
     def _apply_preset(self, mode: str, accent: str):
         cur_mode = self.combo_theme.currentData()
@@ -2298,6 +2365,12 @@ class SettingsPageWidget(QWidget):
             self._ext_checks[ext.ext_id] = chk
             self._ext_list_lay.addWidget(chk)
 
+    def _open_extensions_folder(self):
+        if self.ext_manager is None:
+            return
+        self.ext_manager.extensions_dir.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(self.ext_manager.extensions_dir))
+
     def _install_extension(self):
         if self.ext_manager is None:
             return
@@ -2306,34 +2379,61 @@ class SettingsPageWidget(QWidget):
         )
         if not path:
             return
-        src = Path(path)
+        self._install_extension_from_path(Path(path))
+
+    def _install_extension_from_path(self, src: Path) -> bool:
+        if self.ext_manager is None:
+            return False
+        if not src.name.endswith(".js") or src.name in BUILTIN_EXTENSION_FILES:
+            QMessageBox.warning(
+                self,
+                "Установка расширения",
+                f"Нельзя перезаписать встроенный или неподдерживаемый файл: {src.name}",
+            )
+            return False
+        self.ext_manager.extensions_dir.mkdir(parents=True, exist_ok=True)
         dst = self.ext_manager.extensions_dir / src.name
-        shutil.copy2(src, dst)
+        if src.resolve() != dst.resolve():
+            shutil.copy2(src, dst)
         ext_id = dst.stem.replace(".user", "")
         if ext_id not in self.config.enabled_extensions:
             self.config.enabled_extensions.append(ext_id)
         self._refresh_extensions_list()
+        return True
 
     def _refresh_permissions_list(self):
         self.perm_list.clear()
         perms = (
             [
                 p for p in self.ext_manager.profile.listAllPermissions()
-                if p.state() in (QWebEnginePermission.State.Granted, QWebEnginePermission.State.Denied)
+                if getattr(p.state(), "name", "") in ("Granted", "Denied")
             ]
             if self.ext_manager is not None
             else []
         )
         if not perms:
             lang = self.combo_language.currentData() if hasattr(self, "combo_language") else getattr(self.config, "language", "ru")
-            empty = QListWidgetItem(translate_ui_text("Сохранённых разрешений сайтов пока нет.", lang))
+            supports_perms = (
+                self.ext_manager is None
+                or getattr(self.ext_manager.profile, "supports_site_permissions", lambda: True)()
+            )
+            msg = (
+                "Сохранённых разрешений сайтов пока нет."
+                if supports_perms
+                else "Не поддерживается текущей версией движка cefpython3 147 (нет PermissionHandler)."
+            )
+            empty = QListWidgetItem(translate_ui_text(msg, lang))
             empty.setFlags(Qt.ItemFlag.NoItemFlags)
             self.perm_list.addItem(empty)
             return
         for perm in perms:
             origin = perm.origin().host() or perm.origin().toString()
             ptype = permission_type_label(perm.permissionType())
-            status = "Разрешено" if perm.state() == QWebEnginePermission.State.Granted else "Запрещено"
+            is_granted = (
+                perm.state() == EnginePermission.State.Granted
+                or getattr(perm.state(), "name", "") == "Granted"
+            )
+            status = "Разрешено" if is_granted else "Запрещено"
             item = QListWidgetItem(f"{origin}  •  {ptype}  —  {status}")
             item.setData(Qt.ItemDataRole.UserRole, perm)
             self.perm_list.addItem(item)
@@ -2344,9 +2444,13 @@ class SettingsPageWidget(QWidget):
         if item is None:
             return
         perm = item.data(Qt.ItemDataRole.UserRole)
-        if not isinstance(perm, QWebEnginePermission) or not perm.isValid():
+        if perm is None or not hasattr(perm, "isValid") or not perm.isValid():
             return
-        if perm.state() == QWebEnginePermission.State.Granted:
+        is_granted = (
+            perm.state() == EnginePermission.State.Granted
+            or getattr(perm.state(), "name", "") == "Granted"
+        )
+        if is_granted:
             perm.deny()
         else:
             perm.grant()
@@ -2359,7 +2463,7 @@ class SettingsPageWidget(QWidget):
         if item is None:
             return
         perm = item.data(Qt.ItemDataRole.UserRole)
-        if isinstance(perm, QWebEnginePermission) and perm.isValid():
+        if perm is not None and hasattr(perm, "isValid") and perm.isValid():
             perm.reset()
             self._refresh_permissions_list()
 
@@ -2375,13 +2479,13 @@ class SettingsPageWidget(QWidget):
         if self.ext_manager is None:
             return
         self.ext_manager.profile.cookieStore().deleteAllCookies()
-        self.lbl_clear_status.setText("Все cookie-файлы очищены.")
+        self._set_dynamic_text(self.lbl_clear_status, "Все cookie-файлы очищены.")
 
     def _clear_cache(self):
         if self.ext_manager is None:
             return
         self._cache_clearing_with_cookies = False
-        self.lbl_clear_status.setText("Очистка HTTP-кэша…")
+        self._set_dynamic_text(self.lbl_clear_status, "Очистка HTTP-кэша…")
         self.ext_manager.profile.clearHttpCache()
 
     def _clear_cookies_and_cache(self):
@@ -2389,14 +2493,27 @@ class SettingsPageWidget(QWidget):
             return
         self._cache_clearing_with_cookies = True
         self.ext_manager.profile.cookieStore().deleteAllCookies()
-        self.lbl_clear_status.setText("Очистка cookie и HTTP-кэша…")
+        self._set_dynamic_text(self.lbl_clear_status, "Очистка cookie и HTTP-кэша…")
         self.ext_manager.profile.clearHttpCache()
 
     def _on_http_cache_cleared(self):
+        partial = bool(
+            self.ext_manager is not None and getattr(self.ext_manager.profile, "last_cache_clear_partial", False)
+        )
         if self._cache_clearing_with_cookies:
-            self.lbl_clear_status.setText("Cookie-файлы и HTTP-кэш очищены.")
+            self._set_dynamic_text(
+                self.lbl_clear_status,
+                "Cookie-файлы очищены; открытый HTTP-кэш Chromium будет сброшен после перезапуска."
+                if partial
+                else "Cookie-файлы и HTTP-кэш очищены.",
+            )
         else:
-            self.lbl_clear_status.setText("HTTP-кэш очищен.")
+            self._set_dynamic_text(
+                self.lbl_clear_status,
+                "Открытый HTTP-кэш Chromium нельзя полностью очистить на лету в cefpython3 — перезапустите браузер."
+                if partial
+                else "HTTP-кэш очищен.",
+            )
 
     def _confirm_factory_reset(self):
         reply = QMessageBox.question(
@@ -2408,6 +2525,8 @@ class SettingsPageWidget(QWidget):
             QMessageBox.StandardButton.No,
         )
         if reply == QMessageBox.StandardButton.Yes:
+            self._saved = True
+            self._previewed = False
             self.factory_reset_requested.emit()
             if self._dialog_mode:
                 self.close_requested.emit()
@@ -2425,7 +2544,10 @@ class SettingsPageWidget(QWidget):
 
     def _toggle_reveal_passwords(self):
         self._pw_revealed = not self._pw_revealed
-        self.btn_pw_toggle.setText("Скрыть пароли" if self._pw_revealed else "Показать пароли")
+        self._set_dynamic_text(
+            self.btn_pw_toggle,
+            "Скрыть пароли" if self._pw_revealed else "Показать пароли",
+        )
         self._refresh_passwords_list()
 
     def _add_password_entry(self):
@@ -2434,7 +2556,11 @@ class SettingsPageWidget(QWidget):
         pw = self.edit_pw_pass.text()
         if not dom or not user or not pw:
             return
-        self.password_mgr.add_or_update(dom, user, pw)
+        try:
+            self.password_mgr.add_or_update(dom, user, pw)
+        except (ValueError, RuntimeError, OSError) as exc:
+            QMessageBox.warning(self, "Менеджер паролей", str(exc))
+            return
         self.edit_pw_domain.clear()
         self.edit_pw_user.clear()
         self.edit_pw_pass.clear()
@@ -2455,8 +2581,11 @@ class SettingsPageWidget(QWidget):
         if item is None:
             return
         eid = item.data(Qt.ItemDataRole.UserRole)
-        if self.password_mgr.delete(eid):
-            self._refresh_passwords_list()
+        try:
+            if self.password_mgr.delete(eid):
+                self._refresh_passwords_list()
+        except (RuntimeError, OSError) as exc:
+            QMessageBox.warning(self, "Менеджер паролей", str(exc))
 
     def _refresh_domain_rules_list(self):
         if not hasattr(self, "rules_list"):
@@ -2476,16 +2605,20 @@ class SettingsPageWidget(QWidget):
         dom = self.edit_rule_domain.text().strip()
         if not dom:
             return
-        self.domain_rules.set_rule(
-            dom,
-            {
-                "adblock": self.combo_rule_adblock.currentData(),
-                "dark_mode": self.combo_rule_dark.currentData(),
-                "popups": self.combo_rule_popups.currentData(),
-                "zoom": self.spin_rule_zoom.value() / 100.0,
-                "js_enabled": self.chk_rule_js.isChecked(),
-            },
-        )
+        try:
+            self.domain_rules.set_rule(
+                dom,
+                {
+                    "adblock": self.combo_rule_adblock.currentData(),
+                    "dark_mode": self.combo_rule_dark.currentData(),
+                    "popups": self.combo_rule_popups.currentData(),
+                    "zoom": self.spin_rule_zoom.value() / 100.0,
+                    "js_enabled": self.chk_rule_js.isChecked(),
+                },
+            )
+        except (ValueError, RuntimeError, OSError) as exc:
+            QMessageBox.warning(self, "Правила доменов", str(exc))
+            return
         self.edit_rule_domain.clear()
         self._refresh_domain_rules_list()
 
@@ -2494,15 +2627,18 @@ class SettingsPageWidget(QWidget):
         if item is None:
             return
         dom = item.data(Qt.ItemDataRole.UserRole)
-        if self.domain_rules.delete_rule(dom):
-            self._refresh_domain_rules_list()
+        try:
+            if self.domain_rules.delete_rule(dom):
+                self._refresh_domain_rules_list()
+        except (RuntimeError, OSError) as exc:
+            QMessageBox.warning(self, "Правила доменов", str(exc))
 
     def _export_backup_zip(self):
         path, _ = QFileDialog.getSaveFileName(self, "Сохранить резервную копию", "aveor_backup.zip", "ZIP (*.zip)")
         if not path:
             return
         pw = ""
-        if PasswordManager().list_all():
+        if self.password_mgr.list_all():
             pw, ok = QInputDialog.getText(
                 self,
                 "Пароль для резервной копии",
@@ -2511,11 +2647,18 @@ class SettingsPageWidget(QWidget):
             )
             if not ok or not pw:
                 if hasattr(self, "lbl_sync_status"):
-                    self.lbl_sync_status.setText("Экспорт отменён: нужен пароль для защиты паролей.")
+                    self._set_dynamic_text(
+                        self.lbl_sync_status,
+                        "Экспорт отменён: нужен пароль для защиты паролей.",
+                    )
                 return
-        create_profile_backup_zip(Path(path), password=pw)
-        if hasattr(self, "lbl_sync_status"):
-            self.lbl_sync_status.setText(f"Резервная копия сохранена: {Path(path).name}")
+        try:
+            create_profile_backup_zip(Path(path), password=pw)
+            if hasattr(self, "lbl_sync_status"):
+                self._set_dynamic_text(self.lbl_sync_status, f"Резервная копия сохранена: {Path(path).name}")
+        except Exception as exc:
+            if hasattr(self, "lbl_sync_status"):
+                self._set_dynamic_text(self.lbl_sync_status, f"Ошибка экспорта: {exc}")
 
     def _import_backup_zip(self):
         path, _ = QFileDialog.getOpenFileName(self, "Выбрать резервную копию", "", "ZIP (*.zip)")
@@ -2525,7 +2668,7 @@ class SettingsPageWidget(QWidget):
             summary = inspect_profile_backup_zip(Path(path))
         except Exception as exc:
             if hasattr(self, "lbl_sync_status"):
-                self.lbl_sync_status.setText(f"Ошибка чтения архива: {exc}")
+                self._set_dynamic_text(self.lbl_sync_status, f"Ошибка чтения архива: {exc}")
             return
         opts = _confirm_import_dialog(self, "Подтверждение восстановления из ZIP", summary)
         if opts is None:
@@ -2551,28 +2694,32 @@ class SettingsPageWidget(QWidget):
             )
         except Exception as exc:
             if hasattr(self, "lbl_sync_status"):
-                self.lbl_sync_status.setText(f"Ошибка восстановления: {exc}")
+                self._set_dynamic_text(self.lbl_sync_status, f"Ошибка восстановления: {exc}")
             return
+        self._reload_config_into_ui()
         self._refresh_passwords_list()
         self._refresh_domain_rules_list()
         if hasattr(self, "lbl_sync_status"):
-            self.lbl_sync_status.setText(f"Восстановлено файлов: {len(restored)}")
+            self._set_dynamic_text(self.lbl_sync_status, f"Восстановлено файлов: {len(restored)}")
 
     def _export_sync_pkg(self):
         pw = self.edit_sync_pass.text()
         if not pw:
-            self.lbl_sync_status.setText("Введите парольную фразу для шифрования.")
+            self._set_dynamic_text(self.lbl_sync_status, "Введите парольную фразу для шифрования.")
             return
         path, _ = QFileDialog.getSaveFileName(self, "Экспорт пакета синхронизации", "aveor_sync.aveor", "Aveor Sync (*.aveor)")
         if not path:
             return
-        export_sync_bundle(Path(path), pw)
-        self.lbl_sync_status.setText(f"Пакет синхронизации экспортирован: {Path(path).name}")
+        try:
+            export_sync_bundle(Path(path), pw)
+            self._set_dynamic_text(self.lbl_sync_status, f"Пакет синхронизации экспортирован: {Path(path).name}")
+        except Exception as exc:
+            self._set_dynamic_text(self.lbl_sync_status, f"Ошибка экспорта: {exc}")
 
     def _import_sync_pkg(self):
         pw = self.edit_sync_pass.text()
         if not pw:
-            self.lbl_sync_status.setText("Введите парольную фразу для расшифровки.")
+            self._set_dynamic_text(self.lbl_sync_status, "Введите парольную фразу для расшифровки.")
             return
         path, _ = QFileDialog.getOpenFileName(self, "Импорт пакета синхронизации", "", "Aveor Sync (*.aveor)")
         if not path:
@@ -2592,13 +2739,18 @@ class SettingsPageWidget(QWidget):
                 include_domain_rules=opts["include_domain_rules"],
                 replace_passwords=opts["replace_passwords"],
             )
+            self._reload_config_into_ui()
             self._refresh_passwords_list()
             self._refresh_domain_rules_list()
+            is_en = self._current_lang().lower().startswith("en")
+            self.lbl_sync_status.setProperty("_ru_text", f"Импортировано: паролей — {res['passwords']}, правил доменов — {res['domain_rules']}.")
             self.lbl_sync_status.setText(
-                f"Импортировано: паролей — {res['passwords']}, правил доменов — {res['domain_rules']}."
+                f"Imported: passwords — {res['passwords']}, domain rules — {res['domain_rules']}."
+                if is_en
+                else f"Импортировано: паролей — {res['passwords']}, правил доменов — {res['domain_rules']}."
             )
         except Exception as exc:
-            self.lbl_sync_status.setText(f"Ошибка импорта: {exc}")
+            self._set_dynamic_text(self.lbl_sync_status, f"Ошибка импорта: {exc}")
 
     def _refresh_macros_list(self):
         if not hasattr(self, "macro_list"):
@@ -2660,8 +2812,8 @@ class SettingsPageWidget(QWidget):
             self.edit_sched_url.clear()
             self.edit_sched_time.clear()
             self._refresh_sched_list()
-        except ValueError:
-            pass
+        except ValueError as e:
+            QMessageBox.warning(self, "Планировщик", str(e) or "Укажите корректный URL и время ЧЧ:ММ.")
 
     def _delete_sched_task(self):
         item = self.sched_list.currentItem()
@@ -2766,15 +2918,15 @@ class SettingsPageWidget(QWidget):
                 res.append(k)
         return res
 
-    def _move_toolbar_row(self, delta: int):
-        row = self.tb_order_list.currentRow()
-        new_row = row + delta
-        if row < 0 or not (0 <= new_row < self.tb_order_list.count()):
+    def _move_toolbar_row_to(self, from_idx: int, to_idx: int):
+        count = self.tb_order_list.count()
+        if from_idx == to_idx or not (0 <= from_idx < count) or not (0 <= to_idx < count):
             return
-        cur_order = [self.tb_order_list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.tb_order_list.count())]
+        cur_order = [self.tb_order_list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(count)]
         switches = getattr(self, "_tb_switches", {})
         checked_set = {k for k, sw in switches.items() if sw.isChecked()}
-        cur_order[row], cur_order[new_row] = cur_order[new_row], cur_order[row]
+        moved_key = cur_order.pop(from_idx)
+        cur_order.insert(to_idx, moved_key)
         self._tb_switches = {}
         self.tb_order_list.clear()
         for k in cur_order:
@@ -2783,8 +2935,12 @@ class SettingsPageWidget(QWidget):
             item.setSizeHint(QSize(0, 38))
             self.tb_order_list.addItem(item)
             self.tb_order_list.setItemWidget(item, self._make_tb_row_widget(k, k in checked_set))
-        self.tb_order_list.setCurrentRow(new_row)
+        self.tb_order_list.setCurrentRow(to_idx)
         self._on_ui_builder_changed()
+
+    def _move_toolbar_row(self, delta: int):
+        row = self.tb_order_list.currentRow()
+        self._move_toolbar_row_to(row, row + delta)
 
     def _apply_ui_preset(self, preset_id: str):
         if preset_id == "minimal":
@@ -2910,7 +3066,7 @@ class SettingsPageWidget(QWidget):
                         if orig:
                             w.setProperty("_ru_text", orig)
                     if orig:
-                        translated = translate_ui_text(orig, lang)
+                        translated = translate_dynamic_status(orig, lang) if w.objectName() == "MutedText" or w is getattr(self, "btn_pw_toggle", None) else translate_ui_text(orig, lang)
                         if translated != w.text():
                             w.setText(translated)
                 elif isinstance(w, QComboBox):
@@ -2955,12 +3111,164 @@ class SettingsPageWidget(QWidget):
         if hasattr(self, "perm_list"):
             self._refresh_permissions_list()
 
+    def _sync_controls_from_config(self):
+        """Synchronize all UI widgets from self.config without triggering intermediate previews."""
+        cfg = self.config
+
+        def _set_checked(widget, val: bool):
+            if widget is None:
+                return
+            widget.blockSignals(True)
+            try:
+                widget.setChecked(bool(val))
+            finally:
+                widget.blockSignals(False)
+
+        def _set_spin(widget, val: int):
+            if widget is None:
+                return
+            widget.blockSignals(True)
+            try:
+                widget.setValue(int(val))
+            finally:
+                widget.blockSignals(False)
+
+        if hasattr(self, "combo_theme"):
+            self._set_combo_data(self.combo_theme, cfg.theme_mode)
+        if hasattr(self, "combo_accent"):
+            idx = self.combo_accent.findData(cfg.accent_color)
+            if idx < 0:
+                self.combo_accent.blockSignals(True)
+                try:
+                    self.combo_accent.addItem(f"Свой ({cfg.accent_color})", cfg.accent_color)
+                    self.combo_accent.setCurrentIndex(self.combo_accent.count() - 1)
+                finally:
+                    self.combo_accent.blockSignals(False)
+            else:
+                self._set_combo_data(self.combo_accent, cfg.accent_color)
+        if hasattr(self, "combo_shape"):
+            self._set_combo_data(self.combo_shape, cfg.shape_style)
+        if hasattr(self, "combo_density"):
+            self._set_combo_data(self.combo_density, cfg.density)
+        if hasattr(self, "spin_font"):
+            _set_spin(self.spin_font, cfg.font_size)
+        if hasattr(self, "combo_layout"):
+            self._set_combo_data(self.combo_layout, cfg.tab_layout)
+        if hasattr(self, "spin_sidebar"):
+            _set_spin(self.spin_sidebar, cfg.sidebar_width)
+        for attr, val in (
+            ("chk_compact", cfg.sidebar_compact),
+            ("chk_bookmarks_bar", cfg.show_bookmarks_bar),
+            ("chk_restore", cfg.restore_session),
+            ("chk_newtab", cfg.use_custom_newtab),
+            ("chk_show_clock", cfg.newtab_show_clock),
+            ("chk_show_links", cfg.newtab_show_bookmarks),
+            ("chk_hw_accel", cfg.hardware_acceleration),
+            ("chk_animations", cfg.animations_enabled),
+            ("chk_autoplay", cfg.autoplay),
+            ("chk_smooth", cfg.smooth_scrolling),
+            ("chk_proxy_enabled", cfg.proxy_enabled),
+            ("chk_pw_autofill", getattr(cfg, "password_autofill", True)),
+        ):
+            _set_checked(getattr(self, attr, None), val)
+
+        if hasattr(self, "combo_wallpaper"):
+            self._set_combo_data(self.combo_wallpaper, cfg.newtab_wallpaper)
+        self._custom_bg_color = cfg.newtab_bg_color
+        self._custom_bg_image = cfg.newtab_bg_image
+        if hasattr(self, "edit_wp_url"):
+            self.edit_wp_url.setText(self._custom_bg_image if self._custom_bg_image.startswith("http") else "")
+        if hasattr(self, "slider_bg_dim"):
+            _set_spin(self.slider_bg_dim, getattr(cfg, "newtab_bg_dim", 28))
+            if hasattr(self, "lbl_bg_dim_val"):
+                self.lbl_bg_dim_val.setText(f"{self.slider_bg_dim.value()}%")
+        if hasattr(self, "slider_bg_blur"):
+            _set_spin(self.slider_bg_blur, getattr(cfg, "newtab_bg_blur", 0))
+            if hasattr(self, "lbl_bg_blur_val"):
+                self.lbl_bg_blur_val.setText(f"{self.slider_bg_blur.value()} px")
+        if hasattr(self, "combo_bg_fit"):
+            self._set_combo_data(self.combo_bg_fit, getattr(cfg, "newtab_bg_fit", "cover"))
+        self._sync_bg_status_labels()
+
+        if hasattr(self, "edit_home"):
+            self.edit_home.setText(cfg.home_url)
+        if hasattr(self, "combo_search"):
+            s_idx = self.combo_search.findText(cfg.search_engine)
+            if s_idx >= 0:
+                self.combo_search.blockSignals(True)
+                try:
+                    self.combo_search.setCurrentIndex(s_idx)
+                finally:
+                    self.combo_search.blockSignals(False)
+        if hasattr(self, "combo_zenit_backend"):
+            self._set_combo_data(self.combo_zenit_backend, cfg.zenit_backend)
+        if hasattr(self, "combo_perf"):
+            self._set_combo_data(self.combo_perf, cfg.performance_mode)
+        if hasattr(self, "combo_sleep"):
+            idx_s = self.combo_sleep.findData(cfg.tab_sleep_seconds)
+            if idx_s >= 0:
+                self.combo_sleep.blockSignals(True)
+                try:
+                    self.combo_sleep.setCurrentIndex(idx_s)
+                finally:
+                    self.combo_sleep.blockSignals(False)
+        if hasattr(self, "edit_proxy"):
+            self.edit_proxy.setText(cfg.proxy)
+        for eid, chk in self._ext_checks.items():
+            _set_checked(chk, eid in cfg.enabled_extensions)
+        if hasattr(self, "ws_list"):
+            self.ws_list.clear()
+            for ws_name in cfg.workspaces:
+                self.ws_list.addItem(ws_name)
+            if self.ws_list.count() > 0:
+                self.ws_list.setCurrentRow(0)
+            _sync_ws_delete_button(self.ws_list, self.btn_del_ws)
+        if hasattr(self, "bm_list"):
+            self.bm_list.clear()
+            for bm in cfg.bookmarks:
+                item = QListWidgetItem(f"{bm.get('title', 'Link')}  —  {bm.get('url', '')}")
+                item.setData(Qt.ItemDataRole.UserRole, dict(bm))
+                self.bm_list.addItem(item)
+        if hasattr(self, "wl_list"):
+            self.wl_list.clear()
+            for d in cfg.adblock_whitelist:
+                self.wl_list.addItem(d)
+        perm_defaults = getattr(cfg, "permission_defaults", {}) or {}
+        for pkey, combo in self._perm_default_combos.items():
+            self._set_combo_data(combo, perm_defaults.get(pkey, "ask"))
+        if hasattr(self, "combo_language"):
+            self._set_combo_data(self.combo_language, cfg.language)
+        if hasattr(self, "combo_sidebar_pos"):
+            self._set_combo_data(self.combo_sidebar_pos, cfg.sidebar_position)
+        if hasattr(self, "tb_order_list"):
+            self._populate_toolbar_order_list(cfg.toolbar_buttons)
+        self._last_preview_key = self._visual_state_key()
+
     def _export_settings_json(self):
         self._collect_into_config()
         path, _ = QFileDialog.getSaveFileName(self, "Экспорт настроек", "aveor_settings.json", "JSON (*.json)")
         if not path:
             return
-        Path(path).write_text(json.dumps(self.config.__dict__, ensure_ascii=False, indent=2), encoding="utf-8")
+        app_config.atomic_write_text(
+            Path(path),
+            json.dumps(asdict(self.config), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    def _reload_config_into_ui(self, loaded: BrowserConfig | None = None):
+        fresh = loaded if loaded is not None else BrowserConfig.load()
+        known = {f.name for f in dc_fields(BrowserConfig)}
+        for k in known:
+            setattr(self.config, k, copy.deepcopy(getattr(fresh, k)))
+        self._initial_config_snapshot = copy.deepcopy(asdict(self.config))
+        self._saved = True
+        self._previewed = False
+        self._sync_controls_from_config()
+        self._refresh_extensions_list()
+        self.retranslate_ui(self.config.language)
+        self._sync_m3_controls_theme(self.config.theme_mode, self.config.accent_color)
+        self._sync_ui_builder_preview()
+        self.config_applied.emit(self.config)
 
     def _import_settings_json(self):
         path, _ = QFileDialog.getOpenFileName(self, "Импорт настроек", "", "JSON (*.json)")
@@ -2969,8 +3277,10 @@ class SettingsPageWidget(QWidget):
         try:
             raw = json.loads(Path(path).read_text(encoding="utf-8"))
         except Exception:
+            QMessageBox.warning(self, "Импорт настроек", "Не удалось прочитать JSON-файл настроек.")
             return
         if not isinstance(raw, dict):
+            QMessageBox.warning(self, "Импорт настроек", "Неверный формат файла настроек.")
             return
         sanitized = BrowserConfig.sanitize_raw(raw, base=self.config)
         perms = sanitized.get("permission_defaults") or {}
@@ -2999,23 +3309,7 @@ class SettingsPageWidget(QWidget):
             if k in known:
                 setattr(self.config, k, v)
         self.config.save()
-        if hasattr(self, "combo_language"):
-            idx = self.combo_language.findData(self.config.language)
-            if idx >= 0:
-                self.combo_language.blockSignals(True)
-                self.combo_language.setCurrentIndex(idx)
-                self.combo_language.blockSignals(False)
-        if hasattr(self, "combo_sidebar_pos"):
-            idx = self.combo_sidebar_pos.findData(self.config.sidebar_position)
-            if idx >= 0:
-                self.combo_sidebar_pos.blockSignals(True)
-                self.combo_sidebar_pos.setCurrentIndex(idx)
-                self.combo_sidebar_pos.blockSignals(False)
-        if hasattr(self, "tb_order_list"):
-            self._populate_toolbar_order_list(self.config.toolbar_buttons)
-        self.retranslate_ui(self.config.language)
-        self._sync_ui_builder_preview()
-        self.config_applied.emit(self.config)
+        self._reload_config_into_ui(self.config)
 
     def _remove_whitelist_domain(self):
         row = self.wl_list.currentRow()
@@ -3130,6 +3424,7 @@ class SettingsPageWidget(QWidget):
         if v_key == getattr(self, "_last_preview_key", None):
             return
         self._last_preview_key = v_key
+        self._previewed = True
         self._collect_into_config()
         self._sync_m3_controls_theme(self.config.theme_mode, self.config.accent_color)
         self.config_applied.emit(self.config)
@@ -3137,6 +3432,9 @@ class SettingsPageWidget(QWidget):
     def _apply_and_save(self):
         self._collect_into_config()
         self._last_preview_key = self._visual_state_key()
+        self._saved = True
+        self._previewed = False
+        self._initial_config_snapshot = copy.deepcopy(asdict(self.config))
         self._sync_m3_controls_theme(self.config.theme_mode, self.config.accent_color)
         self.config.save()
         self.config_applied.emit(self.config)

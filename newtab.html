@@ -806,7 +806,8 @@
       const val = (raw || "").trim();
       if (!val) return;
       if (val.startsWith("http://") || val.startsWith("https://") || (val.includes(".") && !val.includes(" "))) {
-        location.href = val.startsWith("http") ? val : "https://" + val;
+        const hasScheme = val.startsWith("http://") || val.startsWith("https://");
+        location.href = hasScheme ? val : "https://" + val;
       } else {
         const base = ENGINE_URLS[state.searchEngine] || ENGINE_URLS.Zenit;
         const target = base + encodeURIComponent(val);

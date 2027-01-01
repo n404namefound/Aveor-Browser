@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 from typing import Any
+import weakref
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -74,11 +75,18 @@ class DownloadRow(QWidget):
         self.btn_open.setVisible(saved_meta is not None and file_path.exists())
         self.btn_open.clicked.connect(self._open_file)
 
+        self.btn_cancel = QPushButton("Отмена", self)
+        self.btn_cancel.setObjectName("EssentialTile")
+        self.btn_cancel.setVisible(download is not None and saved_meta is None)
+        if download is not None and hasattr(download, "cancel"):
+            self.btn_cancel.clicked.connect(download.cancel)
+
         self.btn_folder = QPushButton("Папка", self)
         self.btn_folder.setObjectName("EssentialTile")
         self.btn_folder.clicked.connect(self._open_folder)
 
         top.addLayout(info, 1)
+        top.addWidget(self.btn_cancel)
         top.addWidget(self.btn_open)
         top.addWidget(self.btn_folder)
         lay.addLayout(top)
@@ -115,6 +123,12 @@ class DownloadRow(QWidget):
             self.lbl_status.setText(f"Скачано {_fmt_size(recv)}")
 
     def _update_state(self, state):
+        if state in (
+            DownloadState.DownloadCompleted,
+            DownloadState.DownloadCancelled,
+            DownloadState.DownloadInterrupted,
+        ):
+            self.btn_cancel.setVisible(False)
         if state == DownloadState.DownloadCompleted:
             total = self.download.totalBytes() if self.download else 0
             self.bar.setValue(100)
@@ -126,19 +140,44 @@ class DownloadRow(QWidget):
             self.lbl_status.setText("Отменено")
         elif state == DownloadState.DownloadInterrupted:
             self.bar.setVisible(False)
-            self.lbl_status.setText("Ошибка загрузки")
+            err = ""
+            if self.download is not None and hasattr(self.download, "errorString"):
+                err = str(self.download.errorString() or "").strip()
+            self.lbl_status.setText(f"Ошибка загрузки ({err})" if err else "Ошибка загрузки")
         if self._on_state_change is not None:
             self._on_state_change(self.file_path, self.lbl_status.text())
+
+
+_LIVE_DOWNLOAD_PAGES: weakref.WeakSet["DownloadsPageWidget"] = weakref.WeakSet()
+
+
+def _dl_key(path: Path) -> str:
+    try:
+        return str(path.resolve())
+    except (OSError, ValueError):
+        return str(path)
 
 
 class DownloadsPageWidget(QWidget):
     """In-browser persistent downloads manager page (Ctrl+J)."""
 
-    def __init__(self, parent=None, storage_path: Path | None = None):
+    def __init__(
+        self,
+        parent=None,
+        storage_path: Path | None = None,
+        theme_mode: str = "dark",
+        accent_color: str = "#d8c8fa",
+        incognito: bool = False,
+    ):
         super().__init__(parent)
         self.setObjectName("InternalPageHost")
+        self._incognito = bool(incognito)
         self.storage_path = storage_path if storage_path is not None else app_config.DOWNLOADS_PATH
-        self._records: list[dict[str, Any]] = self._load_records()
+        self._theme_mode = theme_mode
+        self._accent_color = accent_color
+        self._records: list[dict[str, Any]] = [] if self._incognito else self._load_records()
+        if not self._incognito:
+            _LIVE_DOWNLOAD_PAGES.add(self)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(28, 22, 28, 22)
@@ -179,20 +218,27 @@ class DownloadsPageWidget(QWidget):
         es_lay.setContentsMargins(16, 36, 16, 36)
         es_lay.setSpacing(10)
         es_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        p = build_m3_palette("dark", "#d8c8fa")
-        empty_icon = QLabel(self.empty_state)
-        empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        empty_icon.setPixmap(load_m3_pixmap("download", p["on_surface_variant"], 32))
+        p = build_m3_palette(self._theme_mode, self._accent_color)
+        self._empty_icon = QLabel(self.empty_state)
+        self._empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_icon.setPixmap(load_m3_pixmap("download", p["on_surface_variant"], 32))
         self.empty_lbl = QLabel("Загрузок пока нет", self.empty_state)
         self.empty_lbl.setObjectName("MutedText")
         self.empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        es_lay.addWidget(empty_icon)
+        es_lay.addWidget(self._empty_icon)
         es_lay.addWidget(self.empty_lbl)
         c_lay.addWidget(self.empty_state)
         root.addWidget(card, 1)
 
         self._restore_saved()
         self._sync_empty_state()
+
+    def set_theme(self, mode: str, accent: str):
+        self._theme_mode = mode
+        self._accent_color = accent
+        p = build_m3_palette(mode, accent)
+        self._empty_icon.setPixmap(load_m3_pixmap("download", p["on_surface_variant"], 32))
+        apply_m3_scrollbars(self.list_widget, mode, accent)
 
     def _load_records(self) -> list[dict[str, Any]]:
         if not self.storage_path.exists():
@@ -204,12 +250,19 @@ class DownloadsPageWidget(QWidget):
             return []
 
     def _save_records(self):
+        if self._incognito:
+            return
         try:
             app_config.atomic_write_text(
                 self.storage_path,
                 json.dumps(self._records[:100], ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
+            my_key = _dl_key(self.storage_path)
+            for sibling in list(_LIVE_DOWNLOAD_PAGES):
+                if sibling is self or sibling._incognito or _dl_key(sibling.storage_path) != my_key:
+                    continue
+                sibling._records = [dict(r) for r in self._records]
         except OSError:
             pass
 
@@ -266,18 +319,26 @@ class DownloadsPageWidget(QWidget):
         self._save_records()
         self.list_widget.clear()
         self._sync_empty_state()
+        if not self._incognito:
+            my_key = _dl_key(self.storage_path)
+            for sibling in list(_LIVE_DOWNLOAD_PAGES):
+                if sibling is self or sibling._incognito or _dl_key(sibling.storage_path) != my_key:
+                    continue
+                sibling._records.clear()
+                sibling.list_widget.clear()
+                sibling._sync_empty_state()
 
 
 class DownloadsDialog(QDialog):
     """Dialog wrapper kept for API compatibility; browser opens DownloadsPageWidget inside a tab."""
 
-    def __init__(self, parent=None, storage_path: Path | None = None):
+    def __init__(self, parent=None, storage_path: Path | None = None, incognito: bool = False):
         super().__init__(parent)
         self.setWindowTitle("Загрузки — Aveor Browser")
         self.setMinimumSize(560, 420)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        self.page_widget = DownloadsPageWidget(self, storage_path=storage_path)
+        self.page_widget = DownloadsPageWidget(self, storage_path=storage_path, incognito=incognito)
         lay.addWidget(self.page_widget)
         self.storage_path = self.page_widget.storage_path
         self.list_widget = self.page_widget.list_widget

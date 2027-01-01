@@ -29,7 +29,6 @@ from PySide6.QtGui import (
     QRegion,
     QShortcut,
 )
-from PySide6.QtWebEngineCore import QWebEnginePermission
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -191,38 +190,40 @@ def slide_fade_in(widget: QWidget, dy: int = 12, duration_ms: int = 200):
     )
 
 PERMISSION_TYPE_LABELS = {
-    QWebEnginePermission.PermissionType.MediaAudioCapture: "Микрофон",
-    QWebEnginePermission.PermissionType.MediaVideoCapture: "Камера",
-    QWebEnginePermission.PermissionType.MediaAudioVideoCapture: "Камера и микрофон",
-    QWebEnginePermission.PermissionType.Notifications: "Уведомления",
-    QWebEnginePermission.PermissionType.Geolocation: "Геолокация",
-    QWebEnginePermission.PermissionType.DesktopVideoCapture: "Демонстрация экрана",
-    QWebEnginePermission.PermissionType.DesktopAudioVideoCapture: "Демонстрация экрана и звука",
-    QWebEnginePermission.PermissionType.ClipboardReadWrite: "Буфер обмена",
-    QWebEnginePermission.PermissionType.MouseLock: "Захват курсора",
-    QWebEnginePermission.PermissionType.LocalFontsAccess: "Локальные шрифты",
+    "MediaAudioCapture": "Микрофон",
+    "MediaVideoCapture": "Камера",
+    "MediaAudioVideoCapture": "Камера и микрофон",
+    "Notifications": "Уведомления",
+    "Geolocation": "Геолокация",
+    "DesktopVideoCapture": "Демонстрация экрана",
+    "DesktopAudioVideoCapture": "Демонстрация экрана и звука",
+    "ClipboardReadWrite": "Буфер обмена",
+    "MouseLock": "Захват курсора",
+    "LocalFontsAccess": "Локальные шрифты",
 }
 
 PERMISSION_REQUEST_PHRASES = {
-    QWebEnginePermission.PermissionType.MediaAudioCapture: "доступ к микрофону",
-    QWebEnginePermission.PermissionType.MediaVideoCapture: "доступ к камере",
-    QWebEnginePermission.PermissionType.MediaAudioVideoCapture: "доступ к камере и микрофону",
-    QWebEnginePermission.PermissionType.Notifications: "отправку уведомлений",
-    QWebEnginePermission.PermissionType.Geolocation: "данные о геолокации",
-    QWebEnginePermission.PermissionType.DesktopVideoCapture: "трансляцию экрана",
-    QWebEnginePermission.PermissionType.DesktopAudioVideoCapture: "трансляцию экрана и звука",
-    QWebEnginePermission.PermissionType.ClipboardReadWrite: "доступ к буферу обмена",
-    QWebEnginePermission.PermissionType.MouseLock: "захват курсора",
-    QWebEnginePermission.PermissionType.LocalFontsAccess: "доступ к локальным шрифтам",
+    "MediaAudioCapture": "доступ к микрофону",
+    "MediaVideoCapture": "доступ к камере",
+    "MediaAudioVideoCapture": "доступ к камере и микрофону",
+    "Notifications": "отправку уведомлений",
+    "Geolocation": "данные о геолокации",
+    "DesktopVideoCapture": "трансляцию экрана",
+    "DesktopAudioVideoCapture": "трансляцию экрана и звука",
+    "ClipboardReadWrite": "доступ к буферу обмена",
+    "MouseLock": "захват курсора",
+    "LocalFontsAccess": "доступ к локальным шрифтам",
 }
 
 
-def permission_type_label(ptype: QWebEnginePermission.PermissionType) -> str:
-    return PERMISSION_TYPE_LABELS.get(ptype, ptype.name)
+def permission_type_label(ptype) -> str:
+    name = getattr(ptype, "name", str(ptype))
+    return PERMISSION_TYPE_LABELS.get(name, name)
 
 
-def permission_request_phrase(ptype: QWebEnginePermission.PermissionType) -> str:
-    return PERMISSION_REQUEST_PHRASES.get(ptype, permission_type_label(ptype).lower())
+def permission_request_phrase(ptype) -> str:
+    name = getattr(ptype, "name", str(ptype))
+    return PERMISSION_REQUEST_PHRASES.get(name, permission_type_label(ptype).lower())
 
 
 class CornerOverlay(QWidget):
@@ -232,9 +233,14 @@ class CornerOverlay(QWidget):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
         self.radius = 12
         self.shell_color = QColor("#0b0d13")
         self.border_color = QColor(255, 255, 255, 22)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.raise_()
 
     def set_appearance(self, radius: int, shell_hex: str, border_rgba: str) -> None:
         self.radius = max(0, radius)
@@ -1193,6 +1199,7 @@ class TabPaneContainer(QWidget):
     error_home_requested = Signal(object)
     error_proceed_unsafe_requested = Signal(object)
     split_closing = Signal(object)
+    panes_swapped = Signal()
 
     def __init__(self, primary_view: QWidget, parent=None):
         super().__init__(parent)
@@ -1202,6 +1209,7 @@ class TabPaneContainer(QWidget):
         self.internal_kind: str = ""
         self.internal_url: str = ""
         self._active_is_secondary = False
+        self._sec_url_conn = None
         self._theme_mode = "dark"
         self._accent = "#d8c8fa"
 
@@ -1242,7 +1250,7 @@ class TabPaneContainer(QWidget):
         pri_lay.addWidget(self.pri_stack, 1)
         self.splitter.addWidget(self.primary_host)
 
-        self.primary_view.urlChanged.connect(
+        self._pri_url_conn = self.primary_view.urlChanged.connect(
             lambda u: self.lbl_pri_url.setText(u.host() or "Новая вкладка")
         )
 
@@ -1341,13 +1349,19 @@ class TabPaneContainer(QWidget):
 
     def enable_split(self, sec_view: QWidget):
         if self.secondary_view is not None:
+            if self._sec_url_conn is not None:
+                try:
+                    self.disconnect(self._sec_url_conn)
+                except (RuntimeError, TypeError):
+                    pass
+                self._sec_url_conn = None
             self.sec_stack.removeWidget(self.secondary_view)
             self.secondary_view.deleteLater()
         self.secondary_view = sec_view
         self.sec_stack.insertWidget(0, sec_view)
         self.sec_stack.setCurrentWidget(sec_view)
         sec_view.installEventFilter(self)
-        sec_view.urlChanged.connect(
+        self._sec_url_conn = sec_view.urlChanged.connect(
             lambda u: self.lbl_split_url.setText(u.host() or "Новая вкладка")
         )
         self.pri_split_bar.setVisible(True)
@@ -1360,15 +1374,47 @@ class TabPaneContainer(QWidget):
     def swap_panes(self):
         if not self.is_split() or self.secondary_view is None:
             return
-        u1 = self.primary_view.url()
-        u2 = self.secondary_view.url()
-        self.primary_view.setUrl(u2)
-        self.secondary_view.setUrl(u1)
+        was_sec = self._active_is_secondary
+        for conn in (getattr(self, "_pri_url_conn", None), getattr(self, "_sec_url_conn", None)):
+            if conn is not None:
+                try:
+                    self.disconnect(conn)
+                except (RuntimeError, TypeError):
+                    pass
+        v1 = self.primary_view
+        v2 = self.secondary_view
+        self.pri_stack.removeWidget(v1)
+        self.sec_stack.removeWidget(v2)
+        self.pri_stack.insertWidget(0, v2)
+        self.sec_stack.insertWidget(0, v1)
+        self.primary_view = v2
+        self.secondary_view = v1
+        self.pri_stack.setCurrentWidget(v2)
+        self.sec_stack.setCurrentWidget(v1)
+        v2.show()
+        v1.show()
+        self._pri_url_conn = self.primary_view.urlChanged.connect(
+            lambda u: self.lbl_pri_url.setText(u.host() or "Новая вкладка")
+        )
+        self._sec_url_conn = self.secondary_view.urlChanged.connect(
+            lambda u: self.lbl_split_url.setText(u.host() or "Новая вкладка")
+        )
+        self.lbl_pri_url.setText(self.primary_view.url().host() or "Новая вкладка")
+        self.lbl_split_url.setText(self.secondary_view.url().host() or "Новая вкладка")
+        self._active_is_secondary = not was_sec
+        self.panes_swapped.emit()
+        self.active_view_changed.emit(self.active_view())
 
     def close_split(self):
         self._active_is_secondary = False
         self.pri_split_bar.setVisible(False)
         self.secondary_host.setVisible(False)
+        if self._sec_url_conn is not None:
+            try:
+                self.disconnect(self._sec_url_conn)
+            except (RuntimeError, TypeError):
+                pass
+            self._sec_url_conn = None
         if self.secondary_view is not None:
             sec = self.secondary_view
             self.split_closing.emit(sec)
@@ -1605,6 +1651,7 @@ class PasswordSaveBanner(QFrame):
         self._domain = ""
         self._username = ""
         self._password = ""
+        self._origin = ""
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(14, 7, 12, 7)
@@ -1637,10 +1684,11 @@ class PasswordSaveBanner(QFrame):
         self.setVisible(False)
         self.dismiss_clicked.emit()
 
-    def show_prompt(self, domain: str, username: str, password: str, mode: str, accent: str):
+    def show_prompt(self, domain: str, username: str, password: str, mode: str, accent: str, origin: str = ""):
         self._domain = domain
         self._username = username
         self._password = password
+        self._origin = origin
         p = build_m3_palette(mode, accent)
         self.icon_lbl.setPixmap(load_m3_pixmap("lock", p["primary"], 16))
         self.btn_close.setIcon(load_m3_icon("close", p["on_surface_variant"], 12))
@@ -1832,14 +1880,14 @@ class SiteShieldPopup(FloatingPopup):
 
         active_perms = [
             perm for perm in (permissions or [])
-            if perm.state() in (QWebEnginePermission.State.Granted, QWebEnginePermission.State.Denied)
+            if getattr(perm.state(), "name", "") in ("Granted", "Denied")
         ]
         has_perms = bool(active_perms)
         self.perm_sep.setVisible(has_perms)
         self.perm_header.setVisible(has_perms)
         for perm in active_perms:
             row = QHBoxLayout()
-            state_txt = "Разрешено" if perm.state() == QWebEnginePermission.State.Granted else "Запрещено"
+            state_txt = "Разрешено" if getattr(perm.state(), "name", "") == "Granted" else "Запрещено"
             lbl = QLabel(f"{permission_type_label(perm.permissionType())}: {state_txt}", self.card)
             btn_reset = QPushButton("Сбросить", self.card)
             btn_reset.setObjectName("EssentialTile")
@@ -2083,10 +2131,10 @@ class ToolOverlay(QWidget):
         p = self.parent()
         if p is None:
             return
-        pw, ph = p.width(), p.height()
+        pw, ph = max(1, p.width()), max(1, p.height())
         self.setGeometry(0, 0, pw, ph)
-        cw = min(980, max(480, pw - 48))
-        ch = min(680, max(380, ph - 40))
+        cw = min(pw, min(980, max(240, pw - 24)))
+        ch = min(ph, min(680, max(200, ph - 20)))
         self.card.setFixedSize(cw, ch)
 
     def update_theme(self, mode: str, accent: str):
@@ -2243,6 +2291,8 @@ class SideDrawer(QFrame):
         w_lay.addLayout(bar)
 
         self.panel_web = CefWebView(web_page)
+        if profile is not None:
+            self.panel_web.page().setProfile(profile)
         self.panel_web.urlChanged.connect(lambda u: self.panel_url.setText(u.toString()))
         w_lay.addWidget(self.panel_web, 1)
         self.stack.addWidget(web_page)
@@ -2257,7 +2307,8 @@ class SideDrawer(QFrame):
         for b in (self.btn_tab_notes, self.btn_tab_web):
             b.style().unpolish(b)
             b.style().polish(b)
-        if idx == 1 and self.panel_web.url().isEmpty() and self.panel_url.text().strip():
+        u_cur = self.panel_web.url().toString()
+        if idx == 1 and (not u_cur or u_cur == "about:blank") and self.panel_url.text().strip():
             self.load_panel_url(self.panel_url.text())
 
     def load_panel_url(self, url_text: str):
@@ -2391,35 +2442,20 @@ def build_devtools_theme_js(mode: str, accent: str) -> str:
     import json
 
     is_dark = mode != "light"
-    p = (
-        {
-            "shell": "#111113",
-            "surface": "#171719",
-            "card": "#202023",
-            "elevated": "#2c2c31",
-            "border": "#343439",
-            "text": "#f1f0f3",
-            "muted": "#bab9c2",
-            "accent": accent,
-            "onAccent": "#29203a",
-            "tonal": "#343043" if accent.lower() == "#d8c8fa" else "rgba(216,200,250,0.18)",
-            "scheme": "dark",
-        }
-        if is_dark
-        else {
-            "shell": "#eef1f7",
-            "surface": "#f8f9fc",
-            "card": "#ffffff",
-            "elevated": "#eef1f7",
-            "border": "#dde2ee",
-            "text": "#141720",
-            "muted": "#52586a",
-            "accent": accent,
-            "onAccent": "#ffffff",
-            "tonal": "rgba(99,102,241,0.14)",
-            "scheme": "light",
-        }
-    )
+    pal = build_m3_palette(mode, accent)
+    p = {
+        "shell": pal["shell"],
+        "surface": pal["surface"],
+        "card": pal["surface_container"],
+        "elevated": pal["surface_container_high"],
+        "border": pal["outline_variant"],
+        "text": pal["on_surface"],
+        "muted": pal["on_surface_variant"],
+        "accent": pal["primary"],
+        "onAccent": pal["on_primary"],
+        "tonal": pal["primary_container"],
+        "scheme": "dark" if is_dark else "light",
+    }
     font = load_app_font()
     cfg = json.dumps({"p": p, "dark": is_dark, "font": font}, ensure_ascii=False)
     return f"""
@@ -2979,7 +3015,7 @@ class M3PopupDecorator(QObject):
                     prepare_m3_popup(obj)
                 fade_in_widget(obj, 150)
         elif isinstance(obj, QWidget) and obj.metaObject().className() == "QComboBoxPrivateContainer":
-            if etype in (QEvent.Type.Polish, QEvent.Type.Show):
+            if etype == QEvent.Type.Polish:
                 prepare_m3_popup(obj)
                 obj.setAutoFillBackground(False)
                 # Scope strictly to QComboBoxPrivateContainer so child QAbstractItemView keeps its opaque surface
@@ -2987,8 +3023,15 @@ class M3PopupDecorator(QObject):
                 view = obj.findChild(QAbstractItemView)
                 if view is not None:
                     apply_m3_scrollbars(view)
-                if etype == QEvent.Type.Show:
-                    fade_in_widget(obj, 150)
+            elif etype == QEvent.Type.Show:
+                if not obj.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground):
+                    prepare_m3_popup(obj)
+                    obj.setAutoFillBackground(False)
+                    obj.setStyleSheet("QComboBoxPrivateContainer { background: transparent; border: none; }")
+                view = obj.findChild(QAbstractItemView)
+                if view is not None:
+                    apply_m3_scrollbars(view)
+                fade_in_widget(obj, 150)
         return super().eventFilter(obj, event)
 
 

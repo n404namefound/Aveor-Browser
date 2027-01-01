@@ -15,7 +15,8 @@ if getattr(sys, "frozen", False):
     COMMAND = f'"{Path(sys.executable).resolve()}"'
 else:
     PYTHONW = Path(sys.executable).with_name("pythonw.exe")
-    COMMAND = f'"{PYTHONW}" "{BASE / "browser.py"}"'
+    PY_EXE = PYTHONW if PYTHONW.exists() else Path(sys.executable).resolve()
+    COMMAND = f'"{PY_EXE}" "{BASE / "browser.py"}"'
 CLIENT = rf"Software\Clients\StartMenuInternet\{NAME}"
 CLASS = rf"Software\Classes\{PROG_ID}"
 

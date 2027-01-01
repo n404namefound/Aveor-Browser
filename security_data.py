@@ -13,6 +13,7 @@ import struct
 import sys
 from urllib.parse import urlsplit
 import uuid
+import weakref
 import zipfile
 import zlib
 
@@ -242,6 +243,67 @@ def format_https_origin(origin_key: tuple[str, str, int]) -> str:
     return f"{scheme}://{host}" if port == 443 else f"{scheme}://{host}:{port}"
 
 
+_SHARED_PW_MANAGERS: weakref.WeakValueDictionary[str, "PasswordManager"] = weakref.WeakValueDictionary()
+_SHARED_DOMAIN_MANAGERS: weakref.WeakValueDictionary[str, "DomainRulesManager"] = weakref.WeakValueDictionary()
+_LIVE_PW_MANAGERS: weakref.WeakSet["PasswordManager"] = weakref.WeakSet()
+_LIVE_DOMAIN_MANAGERS: weakref.WeakSet["DomainRulesManager"] = weakref.WeakSet()
+
+
+def _resolve_sec_key(path: Path) -> str:
+    try:
+        return str(path.resolve())
+    except (OSError, ValueError):
+        return str(path)
+
+
+def get_shared_password_manager(path: Path | None = None) -> "PasswordManager":
+    target = path if path is not None else app_config.DATA_DIR / "passwords.aveor"
+    key = _resolve_sec_key(target)
+    existing = _SHARED_PW_MANAGERS.get(key)
+    if existing is not None:
+        return existing
+    mgr = PasswordManager(path=path)
+    _SHARED_PW_MANAGERS[key] = mgr
+    return mgr
+
+
+def get_shared_domain_rules_manager(path: Path | None = None) -> "DomainRulesManager":
+    target = path if path is not None else app_config.DATA_DIR / "domain_rules.json"
+    key = _resolve_sec_key(target)
+    existing = _SHARED_DOMAIN_MANAGERS.get(key)
+    if existing is not None:
+        return existing
+    mgr = DomainRulesManager(path=path)
+    _SHARED_DOMAIN_MANAGERS[key] = mgr
+    return mgr
+
+
+def _sync_sibling_pw_managers(source: "PasswordManager") -> None:
+    key = _resolve_sec_key(source.path)
+    for mgr in list(_LIVE_PW_MANAGERS):
+        if mgr is not source and _resolve_sec_key(mgr.path) == key:
+            mgr.load()
+
+
+def _sync_sibling_domain_managers(source: "DomainRulesManager") -> None:
+    key = _resolve_sec_key(source.path)
+    for mgr in list(_LIVE_DOMAIN_MANAGERS):
+        if mgr is not source and _resolve_sec_key(mgr.path) == key:
+            mgr.load()
+
+
+def reload_live_security_managers() -> None:
+    """Reload all live PasswordManager/DomainRulesManager instances after restore/import."""
+    pw_key = _resolve_sec_key(app_config.DATA_DIR / "passwords.aveor")
+    dr_key = _resolve_sec_key(app_config.DATA_DIR / "domain_rules.json")
+    for mgr in list(_LIVE_PW_MANAGERS):
+        if _resolve_sec_key(mgr.path) == pw_key:
+            mgr.load()
+    for mgr in list(_LIVE_DOMAIN_MANAGERS):
+        if _resolve_sec_key(mgr.path) == dr_key:
+            mgr.load()
+
+
 class PasswordManager:
     """Encrypted local password vault stored in DATA_DIR / 'passwords.aveor'."""
 
@@ -250,6 +312,7 @@ class PasswordManager:
         self.entries: list[dict[str, str]] = []
         self.read_only: bool = False
         self.load_error: str = ""
+        _LIVE_PW_MANAGERS.add(self)
         self.load()
 
     @property
@@ -291,6 +354,7 @@ class PasswordManager:
             raise RuntimeError(self.load_error or "Хранилище паролей повреждено — запись заблокирована")
         payload = json.dumps(self.entries, ensure_ascii=False, indent=2).encode("utf-8")
         app_config.atomic_write_bytes(self.path, protect_local_vault(payload))
+        _sync_sibling_pw_managers(self)
 
     def list_all(self) -> list[dict[str, str]]:
         return [dict(e) for e in self.entries]
@@ -325,11 +389,18 @@ class PasswordManager:
         return matched
 
     def add_or_update(self, domain: str, username: str, password: str, origin: str = "") -> dict[str, str]:
-        clean_dom = _normalize_host(domain)
+        raw_dom = (domain or "").strip()
+        raw_origin = (origin or "").strip()
+        if not raw_origin and ("://" in raw_dom or "/" in raw_dom or ":" in raw_dom):
+            probe = raw_dom if "://" in raw_dom else f"https://{raw_dom}"
+            parsed_dom = normalize_https_origin(probe)
+            if parsed_dom is not None:
+                raw_dom = parsed_dom[1]
+                raw_origin = format_https_origin(parsed_dom)
+        clean_dom = _normalize_host(raw_dom)
         user = (username or "").strip()
         if not clean_dom or not user or not password:
             raise ValueError("Домен, логин и пароль обязательны")
-        raw_origin = (origin or "").strip()
         if raw_origin:
             origin_key = normalize_https_origin(raw_origin)
             if origin_key is None:
@@ -377,14 +448,17 @@ class PasswordManager:
                 self.path.unlink()
             except OSError:
                 self.save()
+                return
+        _sync_sibling_pw_managers(self)
 
-    def import_entries(self, items: list[dict[str, str]], merge: bool = True, replace_existing: bool = True):
+    def import_entries(self, items: list[dict[str, str]], merge: bool = True, replace_existing: bool = True) -> int:
         if not merge:
             self.entries = []
         existing_keys = {
             (self._entry_origin_key(e), e.get("username", ""))
             for e in self.entries
         }
+        changed = 0
         for item in items:
             if isinstance(item, dict) and item.get("domain") and item.get("username") and item.get("password"):
                 clean_dom = _normalize_host(item["domain"])
@@ -402,6 +476,8 @@ class PasswordManager:
                     origin,
                 )
                 existing_keys.add(key)
+                changed += 1
+        return changed
 
 
 class DomainRulesManager:
@@ -412,6 +488,7 @@ class DomainRulesManager:
         self.rules: dict[str, dict] = {}
         self.read_only: bool = False
         self.load_error: str = ""
+        _LIVE_DOMAIN_MANAGERS.add(self)
         self.load()
 
     @property
@@ -448,6 +525,7 @@ class DomainRulesManager:
             json.dumps(self.rules, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+        _sync_sibling_domain_managers(self)
 
     @staticmethod
     def _sanitize_rule(raw: dict) -> dict:
@@ -528,7 +606,7 @@ def create_profile_backup_zip(dest_zip: Path, password: str = "") -> Path:
                     zf.write(f, arcname=f.name)
             if pw_path.exists() and pw_path.is_file():
                 if password:
-                    pw_mgr = PasswordManager(pw_path)
+                    pw_mgr = get_shared_password_manager(pw_path)
                     if pw_mgr.read_only:
                         raise RuntimeError(pw_mgr.load_error or "Не удалось прочитать passwords.aveor для бэкапа")
                     payload = json.dumps(pw_mgr.list_all(), ensure_ascii=False, indent=2).encode("utf-8")
@@ -628,11 +706,10 @@ def restore_profile_backup_zip(
     include_domain_rules: bool = True,
     password: str = "",
 ) -> list[str]:
-    """Restore profile files from a backup ZIP safely inside DATA_DIR (zip-slip & size safe)."""
+    """Restore profile files from a backup ZIP safely inside DATA_DIR (zip-slip, size & rollback safe)."""
     data_dir = app_config.DATA_DIR.resolve()
     data_dir.mkdir(parents=True, exist_ok=True)
-    app_config.backup_profile_files()
-    restored: list[str] = []
+    staged: list[tuple[Path, bytes, str]] = []
     remaining = MAX_ZIP_TOTAL_BYTES
     allowed_top = {
         app_config.CONFIG_PATH.name,
@@ -685,25 +762,33 @@ def restore_profile_backup_zip(
                     target = app_config.DOWNLOADS_PATH
                 elif rel.name == "passwords.aveor":
                     target = data_dir / rel.name
-                    if raw.startswith(_ENC_MAGIC) or raw.startswith(b"AVEOR_ENC_V2"):
+                    if raw.startswith(_ENC_MAGIC) or raw.startswith(_ENC_V2_MAGIC):
                         if not password:
                             raise ValueError("Для восстановления зашифрованных паролей из ZIP требуется пароль")
                         plain = decrypt_bytes_with_password(raw, password)
                         raw = protect_local_vault(plain)
+                    elif not (raw.startswith(_DPAPI_MAGIC) or raw.startswith(_LOCAL_FALLBACK_MAGIC)):
+                        raise ValueError("Повреждённый формат passwords.aveor в архиве")
                 else:
                     target = data_dir / rel.name
             else:
                 continue
-            app_config.atomic_write_bytes(target, raw)
-            restored.append(info.filename)
+            staged.append((target, raw, info.filename))
+
+    app_config.backup_profile_files()
+    restored: list[str] = []
+    for target, raw, fname in staged:
+        app_config.atomic_write_bytes(target, raw)
+        restored.append(fname)
+    reload_live_security_managers()
     return restored
 
 
 def export_sync_bundle(dest_file: Path, password: str) -> Path:
     """Export an encrypted .aveor sync package containing config, bookmarks, passwords, rules, and custom scripts."""
     cfg = app_config.BrowserConfig.load()
-    pw_mgr = PasswordManager()
-    rules_mgr = DomainRulesManager()
+    pw_mgr = get_shared_password_manager()
+    rules_mgr = get_shared_domain_rules_manager()
     ext_dir = app_config.DATA_DIR / "extensions"
     ext_files: dict[str, str] = {}
     if ext_dir.exists():
@@ -752,7 +837,6 @@ def _load_sync_payload(src_file: Path, password: str, migrate_v1: bool = False) 
 def inspect_sync_bundle(src_file: Path, password: str) -> dict[str, object]:
     """Decrypt and summarize a .aveor sync bundle without modifying local files."""
     payload = _load_sync_payload(src_file, password, migrate_v1=True)
-    app_config.backup_profile_files()
     inc_cfg = payload.get("config", {})
     proxy_enabled = False
     allow_permissions: list[str] = []
@@ -761,7 +845,7 @@ def inspect_sync_bundle(src_file: Path, password: str) -> dict[str, object]:
         perms = inc_cfg.get("permission_defaults")
         if isinstance(perms, dict):
             allow_permissions = [str(k) for k, v in perms.items() if v == "allow"]
-    pw_mgr = PasswordManager()
+    pw_mgr = get_shared_password_manager()
     existing_keys = {(pw_mgr._entry_origin_key(e), e.get("username", "")) for e in pw_mgr.entries}
     pw_new = 0
     pw_replace = 0
@@ -812,6 +896,17 @@ def import_sync_bundle(
 ) -> dict[str, int]:
     """Decrypt and import a .aveor sync bundle into the current profile."""
     payload = _load_sync_payload(src_file, password, migrate_v1=True)
+
+    pw_mgr = get_shared_password_manager()
+    pw_list = payload.get("passwords", [])
+    if isinstance(pw_list, list) and pw_list and pw_mgr.read_only:
+        raise RuntimeError(pw_mgr.load_error or "Хранилище паролей повреждено — импорт заблокирован")
+
+    rules_mgr = get_shared_domain_rules_manager()
+    rules_dict = payload.get("domain_rules", {})
+    if include_domain_rules and isinstance(rules_dict, dict) and rules_dict and rules_mgr.read_only:
+        raise RuntimeError(rules_mgr.load_error or "Файл правил доменов повреждён — импорт заблокирован")
+
     app_config.backup_profile_files()
 
     cfg = app_config.BrowserConfig.load()
@@ -849,16 +944,10 @@ def import_sync_bundle(
                 }
         cfg.save()
 
-    pw_mgr = PasswordManager()
-    pw_list = payload.get("passwords", [])
     pw_count = 0
     if isinstance(pw_list, list):
-        before_count = len(pw_mgr.entries)
-        pw_mgr.import_entries(pw_list, merge=merge, replace_existing=replace_passwords)
-        pw_count = len(pw_mgr.entries) if not merge else max(len(pw_list), len(pw_mgr.entries) - before_count)
+        pw_count = pw_mgr.import_entries(pw_list, merge=merge, replace_existing=replace_passwords)
 
-    rules_mgr = DomainRulesManager()
-    rules_dict = payload.get("domain_rules", {})
     rules_count = 0
     if include_domain_rules and isinstance(rules_dict, dict):
         if not merge:

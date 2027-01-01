@@ -438,7 +438,49 @@ RU_TO_EN: dict[str, str] = {
     "Вместить целиком (contain)": "Fit inside (contain)",
     "По центру (оригинал)": "Centered (original)",
     "Аппаратное ускорение GPU (нужен перезапуск)": "GPU hardware acceleration (restart required)",
+    "Настройка прокси сохранена (для применения в CEF требуется перезапуск браузера).": "Proxy setting saved (restart browser to apply in CEF).",
+    "Укажите корректный адрес прокси вида http://host:port.": "Enter a valid proxy address like http://host:port.",
+    "Прокси отключён.": "Proxy disabled.",
+    "Все cookie-файлы очищены.": "All cookies cleared.",
+    "Очистка HTTP-кэша…": "Clearing HTTP cache…",
+    "Очистка cookie и HTTP-кэша…": "Clearing cookies and HTTP cache…",
+    "Cookie-файлы и HTTP-кэш очищены.": "Cookies and HTTP cache cleared.",
+    "HTTP-кэш очищен.": "HTTP cache cleared.",
+    "Cookie-файлы очищены; открытый HTTP-кэш Chromium будет сброшен после перезапуска.": "Cookies cleared; open Chromium HTTP cache will reset after restart.",
+    "Открытый HTTP-кэш Chromium нельзя полностью очистить на лету в cefpython3 — перезапустите браузер.": "Open Chromium HTTP cache cannot be fully cleared live in cefpython3 — restart the browser.",
+    "Зарегистрировано в HKCU. Выберите Aveor в Параметрах Windows.": "Registered in HKCU. Select Aveor in Windows Settings.",
+    "Запись Aveor удалена из реестра пользователя.": "Aveor entry removed from user registry.",
+    "Экспорт отменён: нужен пароль для защиты паролей.": "Export cancelled: password required to protect passwords.",
+    "Введите парольную фразу для шифрования.": "Enter passphrase for encryption.",
+    "Введите парольную фразу для расшифровки.": "Enter passphrase for decryption.",
+    "Не поддерживается текущей версией движка cefpython3 147 (нет PermissionHandler).": "Not supported by cefpython3 147 engine (no PermissionHandler).",
 }
+
+
+_DYNAMIC_PREFIXES_EN = (
+    ("Фон: ", "Background: "),
+    ("Свой цвет: ", "Custom color: "),
+    ("Ошибка регистрации: ", "Registration error: "),
+    ("Ошибка чтения архива: ", "Archive read error: "),
+    ("Ошибка восстановления: ", "Restore error: "),
+    ("Ошибка экспорта: ", "Export error: "),
+    ("Ошибка импорта: ", "Import error: "),
+    ("Ошибка: ", "Error: "),
+    ("Резервная копия сохранена: ", "Backup saved: "),
+    ("Восстановлено файлов: ", "Files restored: "),
+    ("Пакет синхронизации экспортирован: ", "Sync bundle exported: "),
+)
+
+
+def translate_dynamic_status(ru_text: str, lang: str = "ru") -> str:
+    if not ru_text or not (lang or "ru").lower().startswith("en"):
+        return ru_text
+    if ru_text in RU_TO_EN:
+        return RU_TO_EN[ru_text]
+    for ru_pref, en_pref in _DYNAMIC_PREFIXES_EN:
+        if ru_text.startswith(ru_pref):
+            return en_pref + ru_text[len(ru_pref) :]
+    return ru_text
 
 
 def tr(key: str, lang: str = "ru", default: str | None = None) -> str:

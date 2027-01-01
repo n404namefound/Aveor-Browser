@@ -17,6 +17,8 @@ class BrowserSessionsMixin:
 
     def _collect_session_snapshot(self) -> dict | None:
         tabs_data = []
+        cur_stack_idx = self.stack.currentIndex()
+        active_snap_idx = 0
         for i in range(self.stack.count()):
             pane = self.stack.widget(i)
             if not isinstance(pane, TabPaneContainer) or pane.is_internal():
@@ -34,6 +36,8 @@ class BrowserSessionsMixin:
                 or (self.h_tab_strip.pills[i].title_lbl.text().strip() if i < len(self.h_tab_strip.pills) else "")
                 or "Вкладка"
             )
+            if i == cur_stack_idx:
+                active_snap_idx = len(tabs_data)
             tabs_data.append(
                 {
                     "url": url,
@@ -46,7 +50,7 @@ class BrowserSessionsMixin:
             return None
         return {
             "workspace": self.current_workspace,
-            "active_index": self.stack.currentIndex(),
+            "active_index": active_snap_idx,
             "tabs": tabs_data,
         }
 

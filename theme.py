@@ -17,6 +17,7 @@ _PIXMAP_CACHE: dict[tuple[str, str, int], QPixmap] = {}
 _APP_FONT_FAMILY: str | None = None
 _LOADED_FONT_FAMILIES: list[str] = []
 _STYLESHEET_CACHE: dict[tuple[str, str, str, str, int], str] = {}
+_PALETTE_CACHE: dict[tuple[str, str], dict[str, str]] = {}
 
 THEME_PRESETS = [
     {"id": "easy_lavender", "name": "Easy Lavender", "mode": "dark", "accent": "#d8c8fa"},
@@ -319,6 +320,10 @@ def apply_windows_dwm_style(hwnd: int, dark: bool = True) -> None:
 def build_m3_palette(mode: str, accent: str) -> dict[str, str]:
     """Generate official Material 3 5-key tonal palette (Neutral, NeutralVariant, Primary, Secondary, Tertiary)."""
     seed = _normalize_hex(accent)
+    cache_key = ("light" if mode == "light" else "dark", seed)
+    cached = _PALETTE_CACHE.get(cache_key)
+    if cached is not None:
+        return dict(cached)
     _seed_t, seed_c, seed_h = _hex_to_lch(seed)
 
     p_chroma = max(36.0, min(seed_c, 72.0)) if seed_c >= 6.0 else 0.0
@@ -354,7 +359,7 @@ def build_m3_palette(mode: str, accent: str) -> dict[str, str]:
         on_error = "#ffffff"
         error_container = "#f9dedc"
         on_error_container = "#410e0b"
-        return {
+        pal = {
             "shell": surf_med,
             "titlebar": surf_med,
             "surface": surface,
@@ -390,6 +395,10 @@ def build_m3_palette(mode: str, accent: str) -> dict[str, str]:
             "danger": error,
             "danger_container": error_container,
         }
+        if len(_PALETTE_CACHE) > 64:
+            _PALETTE_CACHE.clear()
+        _PALETTE_CACHE[cache_key] = pal
+        return dict(pal)
 
     surf_lowest = _tone_to_hex(seed_h, n_chroma, 4.0)
     surface = _tone_to_hex(seed_h, n_chroma, 6.0)
@@ -416,7 +425,7 @@ def build_m3_palette(mode: str, accent: str) -> dict[str, str]:
     on_error = "#601410"
     error_container = "#8c1d18"
     on_error_container = "#f9dedc"
-    return {
+    pal = {
         "shell": surf_med,
         "titlebar": surf_med,
         "surface": surface,
@@ -452,6 +461,10 @@ def build_m3_palette(mode: str, accent: str) -> dict[str, str]:
         "danger": error,
         "danger_container": error_container,
     }
+    if len(_PALETTE_CACHE) > 64:
+        _PALETTE_CACHE.clear()
+    _PALETTE_CACHE[cache_key] = pal
+    return dict(pal)
 
 
 def get_shape_tokens(shape_style: str) -> dict[str, int]:

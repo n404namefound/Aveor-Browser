@@ -7,16 +7,17 @@ from urllib.parse import parse_qs, quote_plus
 
 from PySide6.QtCore import QUrl
 from PySide6.QtGui import QIcon
-from PySide6.QtWebEngineCore import (
-    QWebEngineCertificateError,
-    QWebEngineLoadingInfo,
-    QWebEnginePage,
-    QWebEngineScript,
-)
-from PySide6.QtWebEngineWidgets import QWebEngineView
 
 import config as app_config
 from config import NEWTAB_WALLPAPERS, SEARCH_ENGINES
+from engine import (
+    CefWebPage,
+    CefWebView,
+    EngineErrorDomain,
+    EngineLoadStatus,
+    EngineRenderProcessTerminationStatus,
+)
+from extensions import ScriptSpec
 from theme import build_m3_palette, load_m3_icon
 from widgets import TabPaneContainer, ZenTabRow
 from zenit_search import (
@@ -77,7 +78,7 @@ class BrowserNavigationMixin:
             return QUrl(zenit_backend_url(query, "duckduckgo"))
         return QUrl(zenit_backend_url(query, "google"))
 
-    def _search_url(self, query: str, page: QWebEnginePage | None = None) -> QUrl:
+    def _search_url(self, query: str, page: CefWebPage | None = None) -> QUrl:
         backend = getattr(self.config, "zenit_backend", "auto")
         if page is not None:
             self._zenit_queries[page] = query
@@ -133,7 +134,7 @@ class BrowserNavigationMixin:
             for d in ("google.com", "google.ru", "duckduckgo.com")
         )
 
-    def _is_zenit_google_active(self, page: QWebEnginePage, url: QUrl) -> bool:
+    def _is_zenit_google_active(self, page: CefWebPage, url: QUrl) -> bool:
         if not self._is_google_serp_url(url):
             return False
         if page in self._zenit_queries:
@@ -143,7 +144,7 @@ class BrowserNavigationMixin:
             and getattr(self.config, "zenit_backend", "auto") in ("auto", "google")
         )
 
-    def _inject_zenit_bar(self, view: QWebEngineView, query: str):
+    def _inject_zenit_bar(self, view: CefWebView, query: str):
         local_payload = build_local_payload(query, self.config.bookmarks, self.history_mgr.items)
         if self._is_google_serp_url(view.url()):
             js = build_zenit_google_page_js(
@@ -159,7 +160,7 @@ class BrowserNavigationMixin:
                 self.config.accent_color,
                 local_payload,
             )
-        view.page().runJavaScript(js, QWebEngineScript.ScriptWorldId.ApplicationWorld)
+        view.page().runJavaScript(js, ScriptSpec.ScriptWorldId.ApplicationWorld)
 
     def navigate_to(self, text: str):
         text = text.strip()
@@ -249,7 +250,7 @@ class BrowserNavigationMixin:
         self.navigate_to(raw)
 
 
-    def handle_aveor_action(self, url: QUrl, source_page: QWebEnginePage | None = None):
+    def handle_aveor_action(self, url: QUrl, source_page: CefWebPage | None = None):
         if source_page is None:
             view = self.current_view()
             source_page = view.page() if view is not None else None
@@ -289,7 +290,7 @@ class BrowserNavigationMixin:
 
     handle_zenith_action = handle_aveor_action
 
-    def _push_newtab_data(self, view: QWebEngineView):
+    def _push_newtab_data(self, view: CefWebView):
         if view is None or not is_local_newtab_url(view.url()):
             return
         payload = {
@@ -312,7 +313,7 @@ class BrowserNavigationMixin:
         }
         view.page().runJavaScript(f"window.renderAveorData && window.renderAveorData({json.dumps(payload, ensure_ascii=False)});")
 
-    def _push_zenit_search_data(self, view: QWebEngineView):
+    def _push_zenit_search_data(self, view: CefWebView):
         if view is None or not is_local_search_url(view.url()):
             return
         q = parse_qs(view.url().query(QUrl.ComponentFormattingOption.FullyEncoded)).get("q", [""])[0].strip()
@@ -326,7 +327,8 @@ class BrowserNavigationMixin:
             return
         from browser import ZenitSearchWorker
 
-        worker = ZenitSearchWorker(q, self)
+        # Leave worker unparented so closing the window cannot destroy a running QThread.
+        worker = ZenitSearchWorker(q, None)
         self._search_workers.append(worker)
 
         def on_live(res_q: str, data: dict):
@@ -373,12 +375,14 @@ class BrowserNavigationMixin:
 
     def _reload_or_stop(self):
         view = self.current_view()
+        if view is None:
+            return
         if self._is_loading:
             view.stop()
         else:
             view.reload()
 
-    def _on_url_changed(self, url: QUrl, view: QWebEngineView):
+    def _on_url_changed(self, url: QUrl, view: CefWebView):
         page = view.page()
         new_origin = (url.scheme().lower(), url.host().lower(), url.port(-1))
         kept = []
@@ -398,7 +402,7 @@ class BrowserNavigationMixin:
             self._update_nav_buttons(view)
             self._update_bookmark_star()
 
-    def _on_title_changed(self, title: str, view: QWebEngineView):
+    def _on_title_changed(self, title: str, view: CefWebView):
         idx = self._find_pane_index_for_view(view)
         if idx != -1:
             clean = title or "Новая вкладка"
@@ -417,7 +421,7 @@ class BrowserNavigationMixin:
             self.lbl_zen_title.setText(title or "Aveor Browser")
             self.setWindowTitle(f"{title or 'Aveor Browser'} — Aveor")
 
-    def _on_icon_changed(self, icon: QIcon, view: QWebEngineView):
+    def _on_icon_changed(self, icon: QIcon, view: CefWebView):
         idx = self._find_pane_index_for_view(view)
         if idx == -1:
             return
@@ -428,7 +432,7 @@ class BrowserNavigationMixin:
             if isinstance(w, ZenTabRow):
                 w.set_favicon(icon)
 
-    def _find_pane_for_view(self, view: QWebEngineView) -> TabPaneContainer | None:
+    def _find_pane_for_view(self, view: CefWebView) -> TabPaneContainer | None:
         for i in range(self.stack.count()):
             pane = self.stack.widget(i)
             if isinstance(pane, TabPaneContainer) and (
@@ -439,18 +443,19 @@ class BrowserNavigationMixin:
 
     def _on_render_process_terminated(
         self,
-        status: QWebEnginePage.RenderProcessTerminationStatus,
+        status,
         exit_code: int,
-        view: QWebEngineView,
+        view: CefWebView,
     ):
-        if status == QWebEnginePage.RenderProcessTerminationStatus.NormalTerminationStatus:
+        status_name = getattr(status, "name", "")
+        if status_name == EngineRenderProcessTerminationStatus.NormalTerminationStatus.name:
             return
         reason_map = {
-            QWebEnginePage.RenderProcessTerminationStatus.AbnormalTerminationStatus: "Процесс вкладки завершился некорректно",
-            QWebEnginePage.RenderProcessTerminationStatus.CrashedTerminationStatus: "Процесс вкладки аварийно завершился",
-            QWebEnginePage.RenderProcessTerminationStatus.KilledTerminationStatus: "Процесс вкладки был принудительно остановлен",
+            EngineRenderProcessTerminationStatus.AbnormalTerminationStatus.name: "Процесс вкладки завершился некорректно",
+            EngineRenderProcessTerminationStatus.CrashedTerminationStatus.name: "Процесс вкладки аварийно завершился",
+            EngineRenderProcessTerminationStatus.KilledTerminationStatus.name: "Процесс вкладки был принудительно остановлен",
         }
-        reason = reason_map.get(status, "Вкладка потеряла связь с процессом отрисовки")
+        reason = reason_map.get(status_name, "Вкладка потеряла связь с процессом отрисовки")
         pane = self._find_pane_for_view(view)
         if pane is not None:
             pane.show_crash(view, reason, exit_code, self.config.theme_mode, self.config.accent_color)
@@ -461,7 +466,7 @@ class BrowserNavigationMixin:
             p = build_m3_palette(self.config.theme_mode, self.config.accent_color)
             self.btn_reload.setIcon(load_m3_icon("refresh", p["on_surface"]))
 
-    def _reload_crashed_view(self, view: QWebEngineView):
+    def _reload_crashed_view(self, view: CefWebView):
         if view is None:
             return
         pane = self._find_pane_for_view(view)
@@ -469,7 +474,7 @@ class BrowserNavigationMixin:
             pane.hide_crash(view)
         view.reload()
 
-    def _home_crashed_view(self, view: QWebEngineView):
+    def _home_crashed_view(self, view: CefWebView):
         if view is None:
             return
         pane = self._find_pane_for_view(view)
@@ -477,14 +482,14 @@ class BrowserNavigationMixin:
             pane.hide_crash(view)
         view.setUrl(self._new_tab_url())
 
-    def _reject_pending_cert(self, view: QWebEngineView, suppress: bool = False):
+    def _reject_pending_cert(self, view: CefWebView, suppress: bool = False):
         cert_err = self._pending_cert_errors.pop(view, None)
         if cert_err is not None:
             if suppress:
                 self._suppress_fail_urls.setdefault(view, set()).add(cert_err.url().toString())
             cert_err.rejectCertificate()
 
-    def _on_certificate_error(self, cert_err: QWebEngineCertificateError, view: QWebEngineView):
+    def _on_certificate_error(self, cert_err, view: CefWebView):
         if not cert_err.isMainFrame():
             cert_err.rejectCertificate()
             return
@@ -527,22 +532,23 @@ class BrowserNavigationMixin:
             self._update_security_pill("error")
 
     @staticmethod
-    def _describe_loading_error(info: QWebEngineLoadingInfo) -> tuple[str, str, bool]:
+    def _describe_loading_error(info) -> tuple[str, str, bool]:
         domain = info.errorDomain()
+        dom_name = getattr(domain, "name", "")
         code = info.errorCode()
-        if domain == QWebEngineLoadingInfo.ErrorDomain.CertificateErrorDomain:
+        if dom_name == EngineErrorDomain.CertificateErrorDomain.name:
             return (
                 "Подключение не защищено",
                 "Сертификат сервера не прошёл проверку безопасности.",
                 True,
             )
-        if domain == QWebEngineLoadingInfo.ErrorDomain.DnsErrorDomain or code == -105:
+        if dom_name == EngineErrorDomain.DnsErrorDomain.name or code == -105:
             return (
                 "Не удаётся найти сайт",
                 "Сервер не найден. Проверьте адрес, DNS или подключение к сети.",
                 False,
             )
-        if domain == QWebEngineLoadingInfo.ErrorDomain.ConnectionErrorDomain:
+        if dom_name == EngineErrorDomain.ConnectionErrorDomain.name:
             conn_msgs = {
                 -106: ("Нет подключения к интернету", "Проверьте Wi-Fi, сетевой кабель или настройки прокси."),
                 -102: ("Сервер отклонил подключение", "Удалённый сервер отказал в соединении или недоступен."),
@@ -554,9 +560,9 @@ class BrowserNavigationMixin:
             }
             t, d = conn_msgs.get(code, ("Ошибка соединения", "Не удалось установить безопасное или стабильное соединение с сервером."))
             return (t, d, False)
-        if domain in (
-            QWebEngineLoadingInfo.ErrorDomain.HttpErrorDomain,
-            QWebEngineLoadingInfo.ErrorDomain.HttpStatusCodeDomain,
+        if dom_name in (
+            EngineErrorDomain.HttpErrorDomain.name,
+            EngineErrorDomain.HttpStatusCodeDomain.name,
         ):
             if code == 429:
                 return (
@@ -571,20 +577,21 @@ class BrowserNavigationMixin:
             )
         return ("Не удалось открыть страницу", "Во время загрузки страницы произошла ошибка.", False)
 
-    def _on_loading_changed(self, info: QWebEngineLoadingInfo, view: QWebEngineView):
+    def _on_loading_changed(self, info, view: CefWebView):
         status = info.status()
+        status_name = getattr(status, "name", "")
         url_str = info.url().toString()
         pane = self._find_pane_for_view(view)
-        if status == QWebEngineLoadingInfo.LoadStatus.LoadStartedStatus:
+        if status_name == EngineLoadStatus.LoadStartedStatus.name:
             if pane is not None and pane.is_error_shown(view):
                 pane.hide_error(view)
             return
-        if status == QWebEngineLoadingInfo.LoadStatus.LoadSucceededStatus:
+        if status_name == EngineLoadStatus.LoadSucceededStatus.name:
             self._pending_cert_errors.pop(view, None)
             if pane is not None and pane.is_error_shown(view):
                 pane.hide_error(view)
             return
-        if status != QWebEngineLoadingInfo.LoadStatus.LoadFailedStatus:
+        if status_name != EngineLoadStatus.LoadFailedStatus.name:
             return
         if info.isDownload() or info.errorCode() == -3:
             return
@@ -608,22 +615,8 @@ class BrowserNavigationMixin:
                 or (self.config.search_engine == "Zenit" and self._is_google_sorry_url(info.url()))
             )
         ):
-            fb_q = (
-                self._extract_serp_query(info.url())
-                or self._extract_sorry_query(info.url())
-                or self._zenit_queries.get(view.page(), "")
-            )
-            if fb_q:
-                if (view.page(), fb_q) not in self._zenit_fallback_attempted:
-                    self._zenit_fallback_attempted.add((view.page(), fb_q))
-                    self._suppress_fail_urls.setdefault(view, set()).add(url_str)
-                    view.setUrl(QUrl(zenit_backend_url(fb_q, "duckduckgo")))
-                    return
-                if (view.page(), fb_q, "local") not in self._zenit_fallback_attempted:
-                    self._zenit_fallback_attempted.add((view.page(), fb_q, "local"))
-                    self._suppress_fail_urls.setdefault(view, set()).add(url_str)
-                    view.setUrl(self._local_search_url(fb_q))
-                    return
+            if self._try_zenit_serp_fallback(view, info.url()):
+                return
         host = info.url().host() or url_str
         if host and not is_cert:
             desc = f"{desc}\nРесурс: {host}"
@@ -648,7 +641,7 @@ class BrowserNavigationMixin:
             self.url_bar.setText(url_str)
             self._update_security_pill("error")
 
-    def _retry_error_view(self, view: QWebEngineView, failed_url: str):
+    def _retry_error_view(self, view: CefWebView, failed_url: str):
         if view is None:
             return
         self._reject_pending_cert(view, suppress=True)
@@ -660,7 +653,7 @@ class BrowserNavigationMixin:
         else:
             view.reload()
 
-    def _back_error_view(self, view: QWebEngineView):
+    def _back_error_view(self, view: CefWebView):
         if view is None:
             return
         self._reject_pending_cert(view, suppress=True)
@@ -672,7 +665,7 @@ class BrowserNavigationMixin:
         else:
             view.setUrl(self._new_tab_url())
 
-    def _home_error_view(self, view: QWebEngineView):
+    def _home_error_view(self, view: CefWebView):
         if view is None:
             return
         self._reject_pending_cert(view, suppress=True)
@@ -681,7 +674,7 @@ class BrowserNavigationMixin:
             pane.hide_error(view)
         view.setUrl(self._new_tab_url())
 
-    def _proceed_unsafe_error_view(self, view: QWebEngineView):
+    def _proceed_unsafe_error_view(self, view: CefWebView):
         if view is None:
             return
         cert_err = self._pending_cert_errors.pop(view, None)
@@ -692,13 +685,39 @@ class BrowserNavigationMixin:
             cert_err.acceptCertificate()
             self._show_toast("Предупреждение: небезопасное подключение", "alert")
 
-    def _on_load_started(self, view: QWebEngineView):
+    def _try_zenit_serp_fallback(self, view: CefWebView, url: QUrl) -> bool:
+        """Switch Zenit search to DuckDuckGo or local search when Google errors or shows /sorry."""
+        page = view.page()
+        url_str = url.toString()
+        fb_q = (
+            self._extract_serp_query(url)
+            or self._extract_sorry_query(url)
+            or self._zenit_queries.get(page, "")
+        )
+        if not fb_q:
+            return False
+        if (page, fb_q) not in self._zenit_fallback_attempted:
+            self._zenit_fallback_attempted.add((page, fb_q))
+            self._suppress_fail_urls.setdefault(view, set()).add(url_str)
+            view.setUrl(QUrl(zenit_backend_url(fb_q, "duckduckgo")))
+            return True
+        if (page, fb_q, "local") not in self._zenit_fallback_attempted:
+            self._zenit_fallback_attempted.add((page, fb_q, "local"))
+            self._suppress_fail_urls.setdefault(view, set()).add(url_str)
+            view.setUrl(self._local_search_url(fb_q))
+            return True
+        return False
+
+    def _on_load_started(self, view: CefWebView):
         self._zenit_injected_stage.pop(view.page(), None)
         if self._blocked_popups.pop(view.page(), None) is not None:
             self._refresh_popup_banner()
         pane = self._find_pane_for_view(view)
-        if pane is not None and pane.is_crashed(view):
-            pane.hide_crash(view)
+        if pane is not None:
+            if pane.is_crashed(view):
+                pane.hide_crash(view)
+            if pane.is_error_shown(view):
+                pane.hide_error(view)
         if view == self.current_view():
             self._is_loading = True
             p = build_m3_palette(self.config.theme_mode, self.config.accent_color)
@@ -706,7 +725,7 @@ class BrowserNavigationMixin:
             self.progress_bar.setVisible(True)
             self.progress_bar.setValue(12)
 
-    def _on_load_progress(self, progress: int, view: QWebEngineView):
+    def _on_load_progress(self, progress: int, view: CefWebView):
         if view == self.current_view():
             self.progress_bar.setVisible(True)
             self.progress_bar.setValue(progress)
@@ -723,10 +742,19 @@ class BrowserNavigationMixin:
                     self._zenit_queries[page] = live_q
                 self._inject_zenit_bar(view, live_q)
 
-    def _on_load_finished(self, ok: bool, view: QWebEngineView):
+    def _on_load_finished(self, ok: bool, view: CefWebView):
         if ok:
+            self._pending_cert_errors.pop(view, None)
+            pane_ok = self._find_pane_for_view(view)
+            if pane_ok is not None and pane_ok.is_error_shown(view):
+                pane_ok.hide_error(view)
             page = view.page()
             cur_url = view.url()
+            if self._is_google_sorry_url(cur_url) and (
+                page in self._zenit_queries or self.config.search_engine == "Zenit"
+            ):
+                if self._try_zenit_serp_fallback(view, cur_url):
+                    return
             if is_local_newtab_url(cur_url):
                 self._zenit_queries.pop(page, None)
                 self._push_newtab_data(view)

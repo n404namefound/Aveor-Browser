@@ -1,9 +1,11 @@
 import json
+import threading
 import time
 import urllib.request
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus
+import weakref
 
 from PySide6.QtCore import QCoreApplication, QThread, QTimer, Signal
 
@@ -12,6 +14,27 @@ import config as app_config
 HISTORY_PATH = app_config.DATA_DIR / "history.json"
 
 _SUGGEST_CACHE: dict[tuple[str, str], list[str]] = {}
+_SUGGEST_CACHE_LOCK = threading.Lock()
+_SHARED_HISTORY_MANAGERS: weakref.WeakValueDictionary[str, "HistoryManager"] = weakref.WeakValueDictionary()
+_LIVE_HISTORY_MANAGERS: weakref.WeakSet["HistoryManager"] = weakref.WeakSet()
+
+
+def _resolve_hist_key(path: Path) -> str:
+    try:
+        return str(path.resolve())
+    except (OSError, ValueError):
+        return str(path)
+
+
+def get_shared_history_manager(path: Path | None = None, limit: int = 500) -> "HistoryManager":
+    target = path if path is not None else HISTORY_PATH
+    key = _resolve_hist_key(target)
+    existing = _SHARED_HISTORY_MANAGERS.get(key)
+    if existing is not None:
+        return existing
+    mgr = HistoryManager(path=path, limit=limit)
+    _SHARED_HISTORY_MANAGERS[key] = mgr
+    return mgr
 
 
 def _fetch_opensearch_list(url: str, timeout: float = 2.0) -> list[str]:
@@ -22,7 +45,7 @@ def _fetch_opensearch_list(url: str, timeout: float = 2.0) -> list[str]:
             "Accept": "application/json, text/javascript, */*; q=0.01",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with app_config.urlopen_with_proxy(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     if isinstance(data, list) and len(data) > 1 and isinstance(data[1], list):
         return [str(item).strip() for item in data[1] if str(item).strip()]
@@ -30,7 +53,10 @@ def _fetch_opensearch_list(url: str, timeout: float = 2.0) -> list[str]:
 
 
 def get_cached_suggestions(query: str, engine: str = "Google") -> list[str] | None:
-    return _SUGGEST_CACHE.get((engine, query.strip().lower()))
+    key = (engine, query.strip().lower())
+    with _SUGGEST_CACHE_LOCK:
+        cached = _SUGGEST_CACHE.get(key)
+        return list(cached) if cached is not None else None
 
 
 def fetch_search_suggestions(query: str, engine: str = "Google", limit: int = 7) -> list[str]:
@@ -40,8 +66,9 @@ def fetch_search_suggestions(query: str, engine: str = "Google", limit: int = 7)
         return []
 
     cache_key = (engine, q.lower())
-    if cache_key in _SUGGEST_CACHE:
-        return _SUGGEST_CACHE[cache_key][:limit]
+    with _SUGGEST_CACHE_LOCK:
+        if cache_key in _SUGGEST_CACHE:
+            return list(_SUGGEST_CACHE[cache_key][:limit])
 
     encoded = quote_plus(q)
     endpoints = {
@@ -67,10 +94,11 @@ def fetch_search_suggestions(query: str, engine: str = "Google", limit: int = 7)
                         deduped.append(s)
                     if len(deduped) >= limit:
                         break
-                if len(_SUGGEST_CACHE) > 250:
-                    _SUGGEST_CACHE.clear()
-                _SUGGEST_CACHE[cache_key] = deduped
-                return deduped
+                with _SUGGEST_CACHE_LOCK:
+                    if len(_SUGGEST_CACHE) > 250:
+                        _SUGGEST_CACHE.clear()
+                    _SUGGEST_CACHE[cache_key] = list(deduped)
+                return list(deduped)
         except Exception:
             continue
     return []
@@ -85,6 +113,7 @@ class HistoryManager:
         self.items: list[dict[str, Any]] = self._load()
         self._dirty: bool = False
         self._save_timer: QTimer | None = None
+        _LIVE_HISTORY_MANAGERS.add(self)
 
     def _load(self) -> list[dict[str, Any]]:
         if not self.path.exists():
@@ -94,6 +123,19 @@ class HistoryManager:
             return data if isinstance(data, list) else []
         except (OSError, json.JSONDecodeError):
             return []
+
+    def _sync_siblings(self, *, cleared: bool = False) -> None:
+        key = _resolve_hist_key(self.path)
+        for mgr in list(_LIVE_HISTORY_MANAGERS):
+            if mgr is self or _resolve_hist_key(mgr.path) != key:
+                continue
+            if cleared:
+                mgr._dirty = False
+                if mgr._save_timer is not None and mgr._save_timer.isActive():
+                    mgr._save_timer.stop()
+                mgr.items.clear()
+            else:
+                mgr.items = [dict(x) for x in self.items]
 
     def _save(self) -> None:
         self._dirty = False
@@ -105,6 +147,7 @@ class HistoryManager:
                 json.dumps(self.items, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
+            self._sync_siblings(cleared=False)
         except OSError:
             pass
 
@@ -150,9 +193,13 @@ class HistoryManager:
         self._save()
 
     def clear(self) -> None:
+        self._dirty = False
+        if self._save_timer is not None and self._save_timer.isActive():
+            self._save_timer.stop()
         self.items.clear()
         if self.path.exists():
             self.path.unlink(missing_ok=True)
+        self._sync_siblings(cleared=True)
 
     def match(self, query: str, limit: int = 4) -> list[dict[str, Any]]:
         q = query.lower().strip()
@@ -194,8 +241,11 @@ class SuggestWorker(QThread):
         self.engine = engine
 
     def run(self):
+        if self.isInterruptionRequested():
+            return
         q = self.query.strip()
         if not q:
             return
         suggestions = fetch_search_suggestions(q, engine=self.engine, limit=7)
-        self.results_ready.emit(q, suggestions)
+        if not self.isInterruptionRequested():
+            self.results_ready.emit(q, suggestions)

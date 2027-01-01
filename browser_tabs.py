@@ -3,11 +3,9 @@ from __future__ import annotations
 
 from PySide6.QtCore import QPoint, QSize, QUrl
 from PySide6.QtGui import QAction
-from PySide6.QtWebEngineCore import QWebEngineNewWindowRequest, QWebEnginePage, QWebEnginePermission
-from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QListWidgetItem
 
-from engine import CefWebView
+from engine import CefWebPage, CefWebView, EngineDestinationType, EnginePermission
 from i18n import tr
 from theme import build_m3_palette, load_m3_icon
 from widgets import M3Menu, TabPaneContainer, ZenTabRow, permission_request_phrase
@@ -22,20 +20,26 @@ class BrowserTabsMixin:
         url = self._closed_tabs.pop()
         self.add_new_tab(QUrl(url), label="Восстановлено")
 
-    def clone_tab(self, index: int | None = None) -> QWebEngineView | None:
+    def clone_tab(self, index: int | None = None) -> CefWebView | None:
         if index is None:
             index = self.stack.currentIndex()
         pane = self.stack.widget(index)
         if not isinstance(pane, TabPaneContainer) or pane.is_internal():
             return None
         src_view = pane.primary_view
-        src_url = src_view.url()
+        pending_url = self._pending_tab_urls.get(pane)
+        src_url = pending_url if (pending_url is not None and pending_url.isValid()) else src_view.url()
         if not src_url.isValid() or src_url.toString() == "about:blank":
             src_url = self._new_tab_url()
+        src_title = (
+            self.h_tab_strip.pills[index].title_lbl.text().strip()
+            if pane in self._pending_tab_urls and index < len(self.h_tab_strip.pills)
+            else src_view.title()
+        ) or "Копия"
         src_ws = self._pane_workspace.get(pane, self.current_workspace)
         prev_ws = self.current_workspace
         self.current_workspace = src_ws
-        new_view = self.add_new_tab(src_url, label=src_view.title() or "Копия", switch=True)
+        new_view = self.add_new_tab(src_url, label=src_title, switch=True)
         new_view.setZoomFactor(src_view.zoomFactor())
         new_idx = self._find_pane_index_for_view(new_view)
         if new_idx != -1 and index + 1 < new_idx:
@@ -73,7 +77,7 @@ class BrowserTabsMixin:
         w = self.stack.currentWidget()
         return w if isinstance(w, TabPaneContainer) else None
 
-    def current_view(self) -> QWebEngineView:
+    def current_view(self) -> CefWebView:
         pane = self.current_pane()
         if pane is not None:
             return pane.active_view()
@@ -117,7 +121,7 @@ class BrowserTabsMixin:
         label: str = "Новая вкладка",
         switch: bool = True,
         lazy_url: QUrl | None = None,
-    ) -> QWebEngineView:
+    ) -> CefWebView:
         view = self._create_web_view()
         pane = TabPaneContainer(view, self.stack)
         pane.update_theme(self.config.theme_mode, self.config.accent_color)
@@ -128,6 +132,7 @@ class BrowserTabsMixin:
         pane.error_back_requested.connect(self._back_error_view)
         pane.error_home_requested.connect(self._home_error_view)
         pane.error_proceed_unsafe_requested.connect(self._proceed_unsafe_error_view)
+        pane.panes_swapped.connect(lambda p=pane: self._on_panes_swapped(p))
         pane.split_closing.connect(
             lambda v: (
                 self._reject_pending_cert(v, suppress=True),
@@ -166,7 +171,7 @@ class BrowserTabsMixin:
         self._schedule_session_save()
         return view
 
-    def _on_pane_active_view_changed(self, view: QWebEngineView):
+    def _on_pane_active_view_changed(self, view: CefWebView):
         if view == self.current_view():
             pane = self._find_pane_for_view(view)
             if pane is not None and pane.is_error_shown(view):
@@ -182,15 +187,14 @@ class BrowserTabsMixin:
             self._refresh_popup_banner()
 
     def _on_new_window_requested(
-        self, request: QWebEngineNewWindowRequest, source_page: QWebEnginePage
+        self, request, source_page: CefWebPage
     ):
         rule = self.domain_rules.match(source_page.url().host()) if hasattr(self, "domain_rules") else None
         popup_policy = rule.get("popups", "default") if rule else "default"
         if popup_policy == "allow" or (popup_policy != "block" and request.isUserInitiated()):
-            switch = (
-                request.destination()
-                != QWebEngineNewWindowRequest.DestinationType.InNewBackgroundTab
-            )
+            dest = request.destination() if hasattr(request, "destination") else EngineDestinationType.InNewTab
+            dest_val = getattr(dest, "value", dest)
+            switch = dest_val != EngineDestinationType.InNewBackgroundTab.value
             new_view = self.add_new_tab(switch=switch)
             request.openIn(new_view.page())
             return
@@ -228,21 +232,22 @@ class BrowserTabsMixin:
             self._blocked_popups.pop(v.page(), None)
         self.popup_banner.hide()
 
-    def _on_permission_requested(self, page: QWebEnginePage, permission: QWebEnginePermission):
+    def _on_permission_requested(self, page: CefWebPage, permission: EnginePermission):
         if not permission.isValid():
             return
         ptype = permission.permissionType()
-        if ptype == QWebEnginePermission.PermissionType.Unsupported:
+        ptype_name = getattr(ptype, "name", "")
+        if ptype_name == "Unsupported":
             permission.deny()
             return
         perm_key_map = {
-            QWebEnginePermission.PermissionType.Notifications: "notifications",
-            QWebEnginePermission.PermissionType.Geolocation: "geolocation",
-            QWebEnginePermission.PermissionType.MediaVideoCapture: "camera",
-            QWebEnginePermission.PermissionType.MediaAudioCapture: "microphone",
-            QWebEnginePermission.PermissionType.ClipboardReadWrite: "clipboard",
+            "Notifications": "notifications",
+            "Geolocation": "geolocation",
+            "MediaVideoCapture": "camera",
+            "MediaAudioCapture": "microphone",
+            "ClipboardReadWrite": "clipboard",
         }
-        p_key = perm_key_map.get(ptype)
+        p_key = perm_key_map.get(ptype_name)
         if p_key:
             default_policy = getattr(self.config, "permission_defaults", {}).get(p_key, "ask")
             if default_policy == "deny":
@@ -311,7 +316,7 @@ class BrowserTabsMixin:
                 perm.reset()
         self._refresh_permission_banner()
 
-    def _purge_page_permissions(self, page: QWebEnginePage):
+    def _purge_page_permissions(self, page: CefWebPage):
         kept = []
         for pg, pm in self._pending_permissions:
             if pg is page:
@@ -322,23 +327,48 @@ class BrowserTabsMixin:
         self._pending_permissions = kept
         self._refresh_permission_banner()
 
+    def _on_panes_swapped(self, pane: TabPaneContainer):
+        idx = self.stack.indexOf(pane)
+        if idx == -1:
+            return
+        if pane.secondary_view in self._pinned and pane.primary_view not in self._pinned:
+            self._pinned.discard(pane.secondary_view)
+            self._pinned.add(pane.primary_view)
+            self.h_tab_strip.set_tab_pinned(idx, True)
+        self._on_title_changed(pane.primary_view.title(), pane.primary_view)
+        self._on_icon_changed(pane.primary_view.icon(), pane.primary_view)
+        self._on_audible_changed(pane.primary_view.page().recentlyAudible(), pane.primary_view)
+        self._schedule_session_save()
+
     def _move_tab(self, from_idx: int, to_idx: int):
         if from_idx == to_idx or self._syncing_tabs:
             return
         if not (0 <= from_idx < self.stack.count()) or not (0 <= to_idx < self.stack.count()):
             return
+        cur_pane = self.stack.currentWidget()
+        was_active = self.stack.currentIndex() == from_idx
         self._syncing_tabs = True
         pane = self.stack.widget(from_idx)
         self.stack.removeWidget(pane)
         self.stack.insertWidget(to_idx, pane)
         self.h_tab_strip.move_tab(from_idx, to_idx)
 
+        cur_item = self.v_tab_list.item(from_idx)
+        old_w = self.v_tab_list.itemWidget(cur_item) if cur_item is not None else None
+        preserved_title = old_w.label.text() if isinstance(old_w, ZenTabRow) else ""
+        if cur_item is not None and old_w is not None:
+            self.v_tab_list.removeItemWidget(cur_item)
+            old_w.deleteLater()
         v_item = self.v_tab_list.takeItem(from_idx)
-        old_w = self.v_tab_list.itemWidget(v_item)
         self.v_tab_list.insertItem(to_idx, v_item)
         if isinstance(pane, TabPaneContainer):
+            tab_title = (
+                preserved_title
+                if pane in self._pending_tab_urls and preserved_title
+                else (pane.primary_view.title() or preserved_title or "Вкладка")
+            )
             row_w = ZenTabRow(
-                pane.primary_view.title() or "Вкладка",
+                tab_title,
                 self.config.theme_mode,
                 self.config.accent_color,
                 lambda _=False, p_ref=pane: self.close_tab(self.stack.indexOf(p_ref)),
@@ -346,22 +376,26 @@ class BrowserTabsMixin:
             )
             row_w.set_pinned(pane.primary_view in self._pinned)
             row_w.set_muted(pane.primary_view.page().isAudioMuted())
+            row_w.set_audible(pane.primary_view.page().recentlyAudible())
             row_w.set_favicon(pane.primary_view.icon())
             row_w.set_compact(self.config.sidebar_compact)
             self.v_tab_list.setItemWidget(v_item, row_w)
-        if old_w is not None:
-            old_w.deleteLater()
         self._syncing_tabs = False
-        self._select_tab(to_idx)
+        if was_active:
+            self._select_tab(to_idx)
+        else:
+            keep_idx = self.stack.indexOf(cur_pane) if cur_pane is not None else -1
+            if keep_idx >= 0:
+                self._select_tab(keep_idx)
 
-    def _find_pane_index_for_view(self, view: QWebEngineView) -> int:
+    def _find_pane_index_for_view(self, view: CefWebView) -> int:
         for i in range(self.stack.count()):
             pane = self.stack.widget(i)
             if isinstance(pane, TabPaneContainer) and pane.primary_view is view:
                 return i
         return -1
 
-    def _on_audible_changed(self, audible: bool, view: QWebEngineView):
+    def _on_audible_changed(self, audible: bool, view: CefWebView):
         idx = self._find_pane_index_for_view(view)
         if idx == -1:
             return
@@ -378,11 +412,14 @@ class BrowserTabsMixin:
         if isinstance(pane, TabPaneContainer):
             self._toggle_mute_view(pane.primary_view)
 
-    def _toggle_mute_view(self, view: QWebEngineView):
+    def _toggle_mute_view(self, view: CefWebView):
         if view is None:
             return
         muted = not view.page().isAudioMuted()
         view.page().setAudioMuted(muted)
+        if muted and hasattr(view.page(), "supportsNativeMute") and not view.page().supportsNativeMute():
+            if hasattr(self, "_show_toast"):
+                self._show_toast("Звук отключён для HTML5 media (ограничение cefpython3)", "volume_off")
         idx = self._find_pane_index_for_view(view)
         if idx != -1:
             audible = view.page().recentlyAudible()
@@ -573,7 +610,12 @@ class BrowserTabsMixin:
             return
         if pane.primary_view in self._pinned:
             return
-        url_str = pane.primary_view.url().toString()
+        pending_url = self._pending_tab_urls.get(pane)
+        url_str = (
+            pending_url.toString()
+            if (pending_url is not None and pending_url.isValid())
+            else pane.primary_view.url().toString()
+        )
         if url_str and not url_str.startswith("file://"):
             self._closed_tabs.append(url_str)
 
@@ -596,8 +638,6 @@ class BrowserTabsMixin:
         if remaining:
             target = min(remaining, key=lambda i: abs(i - index))
             self._select_tab(target)
-        elif self.stack.count() > 0:
-            self._select_tab(min(index, self.stack.count() - 1))
         else:
             self.add_new_tab(self._new_tab_url())
 
